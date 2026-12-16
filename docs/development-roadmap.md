@@ -8,16 +8,16 @@
 - [x] `GET /health` and `GET /ready` endpoints
 - [x] Initial Pytest suite
 
-## Milestone 1: Agent Execution Core & Provider Abstraction (Current)
+## Milestone 1: Agent Execution Core & Provider Abstraction
 - [x] Design and implement `AgentDefinition` and `AgentRun` domain models + Alembic migrations
 - [x] Integrate PydanticAI with LLM provider abstraction (`test`, `openai`, `anthropic`) and structured output schemas
 - [x] Implement `POST/GET /api/v1/agents` and `POST/GET /api/v1/agents/runs` with pagination
 - [x] Enforce per-run timeout, input size limits, and token budget limits
 
-## Milestone 2: Execution Tracing & Cost Accounting
-- Instrument agent steps, LLM calls, and tool invocations with OpenTelemetry.
-- Persist structured execution traces and token/cost breakdowns in PostgreSQL.
-- Expose trace query endpoints for step-by-step inspection.
+## Milestone 2: Execution Tracing & Cost Accounting (Current)
+- [x] Persist structured `ExecutionTrace` and hierarchical `ExecutionSpan` records per run
+- [x] Implement versioned `ModelPricing` cost accounting without fabricated pricing
+- [x] Expose authenticated `/api/v1/observability/*` trace, cost, and reliability metrics endpoints
 
 ## Milestone 3: Tool Permission & Security Guardrails
 - Implement default-deny tool registry and per-agent permission policies.

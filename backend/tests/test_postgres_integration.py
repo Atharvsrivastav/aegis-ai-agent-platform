@@ -142,7 +142,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0002_agent_definitions_and_runs"
+            assert version == "0003_observability_and_pricing"
         finally:
             engine.dispose()
 
@@ -235,6 +235,79 @@ def test_postgres_agent_and_run_persistence(
         try:
             with engine.begin() as conn:
                 if run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE id = :rid"),
+                        {"rid": run_id},
+                    )
+                if agent_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE id = :aid"),
+                        {"aid": agent_id},
+                    )
+        finally:
+            engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_observability_and_pricing_persistence(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ExecutionTrace, ExecutionSpan, and ModelPricing persistence on PostgreSQL."""
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    get_settings.cache_clear()
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+
+    app = create_app(pg_settings)
+    agent_id: str | None = None
+    run_id: str | None = None
+    try:
+        with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            agent_resp = client.post(
+                "/api/v1/agents",
+                json={
+                    "name": "pg-obs-agent",
+                    "description": "PG observability test",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Be concise.",
+                },
+            )
+            assert agent_resp.status_code == 201
+            agent_id = agent_resp.json()["id"]
+
+            run_resp = client.post(
+                "/api/v1/agents/runs",
+                json={
+                    "agent_id": agent_id,
+                    "input": {"prompt": "Trace on PostgreSQL."},
+                },
+            )
+            assert run_resp.status_code == 201
+            run_id = run_resp.json()["id"]
+
+            trace_resp = client.get(f"/api/v1/observability/runs/{run_id}")
+            assert trace_resp.status_code == 200
+            trace_data = trace_resp.json()
+            assert trace_data["run_id"] == run_id
+            assert len(trace_data["spans"]) >= 6
+
+            overview_resp = client.get(
+                f"/api/v1/observability/overview?agent_id={agent_id}"
+            )
+            assert overview_resp.status_code == 200
+            assert overview_resp.json()["total_executions"] == 1
+    finally:
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.begin() as conn:
+                if run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_traces WHERE run_id = :rid"),
+                        {"rid": run_id},
+                    )
                     conn.execute(
                         text("DELETE FROM agent_runs WHERE id = :rid"),
                         {"rid": run_id},

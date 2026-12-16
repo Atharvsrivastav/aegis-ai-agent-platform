@@ -1,17 +1,21 @@
-"""Service operations for executing and querying AgentRuns."""
+"""Service operations for executing and querying AgentRuns with telemetry."""
 
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models.agent import AgentRun
+from app.models.observability import ExecutionSpan, ExecutionTrace
 from app.runtime.executor import AgentExecutor
-from app.runtime.schemas import AgentConfiguration
+from app.runtime.schemas import AgentConfiguration, ExecutionResult, RunError
 from app.schemas.agent import AgentRunCreateRequest
 from app.services.agent_service import get_agent
+from app.telemetry.pricing import CostBreakdown, calculate_cost_for_execution
+from app.telemetry.tracer import ExecutionTracer
 
 
 class AgentRunNotFoundError(Exception):
@@ -23,7 +27,7 @@ async def execute_agent_run(
     settings: Settings,
     payload: AgentRunCreateRequest,
 ) -> AgentRun:
-    """Create, execute, and persist an AgentRun with explicit lifecycle transitions."""
+    """Create, execute, and persist an AgentRun alongside its ExecutionTrace and spans."""
     if len(payload.input.prompt) > settings.max_input_chars:
         raise ValueError(
             f"Prompt length exceeds maximum of {settings.max_input_chars} characters."
@@ -46,6 +50,7 @@ async def execute_agent_run(
     db.commit()
     db.refresh(run)
 
+    tracer = ExecutionTracer()
     executor = AgentExecutor(settings)
     try:
         result = await executor.execute(
@@ -55,28 +60,95 @@ async def execute_agent_run(
             config=config,
             prompt=payload.input.prompt,
             context=payload.input.context,
+            tracer=tracer,
         )
     except Exception:
         db.rollback()
-        run.status = "failed"
-        run.error = {
-            "category": "internal_error",
-            "message": "Agent execution failed unexpectedly.",
-            "retryable": False,
-        }
-        run.completed_at = datetime.now(UTC)
-        db.commit()
-        db.refresh(run)
-        return run
+        result = ExecutionResult(
+            status="failed",
+            error=RunError(
+                category="internal_error",
+                message="Agent execution failed unexpectedly.",
+                retryable=False,
+            ),
+        )
 
-    run.status = result.status
-    run.output = result.output.model_dump(mode="json") if result.output else None
-    run.error = result.error.model_dump(mode="json") if result.error else None
-    run.token_usage = (
-        result.token_usage.model_dump(mode="json") if result.token_usage else None
+    cost_breakdown = CostBreakdown()
+    if result.token_usage is not None:
+        with tracer.span(
+            "cost_calculation",
+            metadata={"provider": agent.model_provider, "model": agent.model_name},
+        ) as cost_meta:
+            cost_breakdown = calculate_cost_for_execution(
+                db,
+                provider=agent.model_provider,
+                model_name=agent.model_name,
+                input_tokens=result.token_usage.input_tokens,
+                output_tokens=result.token_usage.output_tokens,
+            )
+            cost_meta["pricing_version"] = cost_breakdown.pricing_version
+            cost_meta["cost_available"] = cost_breakdown.total_estimated_cost is not None
+
+    with tracer.span("database_persistence"):
+        run.status = result.status
+        run.output = result.output.model_dump(mode="json") if result.output else None
+        run.error = result.error.model_dump(mode="json") if result.error else None
+        run.token_usage = (
+            result.token_usage.model_dump(mode="json") if result.token_usage else None
+        )
+        run.estimated_cost = cost_breakdown.total_estimated_cost
+        run.completed_at = datetime.now(UTC)
+
+    root_status: Literal["ok", "error"] = (
+        "ok" if result.status == "completed" else "error"
     )
-    run.estimated_cost = result.estimated_cost
-    run.completed_at = datetime.now(UTC)
+    ended_at, total_duration_ms, spans = tracer.finalize_root_span(
+        status=root_status,
+        metadata={"run_status": result.status},
+    )
+
+    input_tokens = result.token_usage.input_tokens if result.token_usage else 0
+    output_tokens = result.token_usage.output_tokens if result.token_usage else 0
+    total_tokens = result.token_usage.total_tokens if result.token_usage else 0
+
+    trace = ExecutionTrace(
+        trace_id=tracer.trace_id,
+        run_id=run.id,
+        agent_id=agent.id,
+        provider=agent.model_provider,
+        model=agent.model_name,
+        status=result.status,
+        started_at=tracer.started_at,
+        ended_at=ended_at,
+        duration_ms=total_duration_ms,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+        error_category=result.error.category if result.error else None,
+        retry_count=0,
+        pricing_source=cost_breakdown.pricing_source,
+        pricing_version=cost_breakdown.pricing_version,
+        estimated_input_cost=cost_breakdown.estimated_input_cost,
+        estimated_output_cost=cost_breakdown.estimated_output_cost,
+        total_estimated_cost=cost_breakdown.total_estimated_cost,
+        currency=cost_breakdown.currency,
+        metadata_={"agent_name": agent.name, "environment": settings.environment},
+    )
+    db.add(trace)
+    for span in spans:
+        db.add(
+            ExecutionSpan(
+                span_id=span.span_id,
+                parent_span_id=span.parent_span_id,
+                trace_id=span.trace_id,
+                operation_name=span.operation_name,
+                started_at=span.started_at,
+                ended_at=span.ended_at,
+                duration_ms=span.duration_ms,
+                status=span.status,
+                metadata_=span.metadata,
+            )
+        )
 
     db.commit()
     db.refresh(run)

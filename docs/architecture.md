@@ -33,15 +33,16 @@ AEGIS is designed as a **modular monolith** in its initial phase, separating dom
                                                     +---------------+
 ```
 
-## 2. Implemented Module Boundaries (Milestone 0 & Milestone 1)
+## 2. Implemented Module Boundaries (Milestone 0, 1 & 2)
 
-- **`app/core/`**: Application configuration via `pydantic-settings` (`Settings`), environment validation, `SecretStr` provider keys, and centralized constants.
+- **`app/core/`**: Application configuration via `pydantic-settings` (`Settings`), `X-API-Key` authentication (`security.py`), `SecretStr` provider keys, and centralized constants.
 - **`app/db/`**: SQLAlchemy 2.0 `Engine` and `sessionmaker` lifecycle management, declarative `Base`, and database health-check utilities.
-- **`app/models/`**: SQLAlchemy 2.0 ORM models (`AgentDefinition`, `AgentRun`) with PostgreSQL JSONB / portable JSON support, indexes, and foreign-key constraints.
-- **`app/schemas/`**: Strict Pydantic v2 request/response schemas decoupled from ORM models (`health`, `agent`, `run`).
+- **`app/models/`**: SQLAlchemy 2.0 ORM models (`AgentDefinition`, `AgentRun`, `ExecutionTrace`, `ExecutionSpan`, `ModelPricing`) with PostgreSQL JSONB / portable JSON support, indexes, and foreign-key constraints.
+- **`app/schemas/`**: Strict Pydantic v2 request/response schemas decoupled from ORM models (`health`, `agent`, `observability`).
 - **`app/runtime/`**: PydanticAI-based execution engine (`executor.py`), LLM provider abstraction (`providers.py`), structured output contracts (`schemas.py`), error classification, and timeout/token-budget enforcement.
-- **`app/services/`**: Domain service layer (`agent_service.py`, `run_service.py`) coordinating persistence and runtime execution.
-- **`app/api/`**: FastAPI routers (`/health`, `/ready`, and `/api/v1/agents/...`).
+- **`app/telemetry/`**: In-process trace/span collector (`tracer.py`) and versioned `ModelPricing` cost calculator (`pricing.py`).
+- **`app/services/`**: Domain service layer (`agent_service.py`, `run_service.py`, `observability_service.py`) coordinating persistence, runtime execution, telemetry, and metrics aggregation.
+- **`app/api/`**: FastAPI routers (`/health`, `/ready`, `/api/v1/agents/...`, and `/api/v1/observability/...`).
 - **`app/main.py`**: Application factory (`create_app()`), lifespan management (disposing database connection pools on shutdown), and router registration.
 
 ### Agent Execution Lifecycle (Milestone 1)

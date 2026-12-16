@@ -166,7 +166,9 @@ def claim_next_jobs(
         else []
     )
 
-    fetch_limit = min(max(limit * 8, 32), 200)
+    fetch_limit = (
+        limit if max_concurrent_jobs_per_org is None else min(max(limit * 4, 16), 100)
+    )
     stmt = (
         select(ExecutionJob)
         .where(

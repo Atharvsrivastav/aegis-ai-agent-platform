@@ -1487,7 +1487,7 @@ def test_postgres_worker_tenant_isolation_fairness_and_fencing(
                 job_row.cancelled_at = later
             db.commit()
 
-            # Submit a job in Org B pointing to Org A's agent_a_id
+            # Submit a job in Org B pointing to Org A's agent_a_id (scheduled_at <= wall clock)
             bad_job, _ = enqueue_job(
                 db,
                 JobSubmitRequest(
@@ -1496,7 +1496,7 @@ def test_postgres_worker_tenant_isolation_fairness_and_fencing(
                 ),
                 organization_id=org_b_id,
                 validate_resources=False,
-                now=later,
+                now=now,
             )
             bad_job_id = bad_job.id
 

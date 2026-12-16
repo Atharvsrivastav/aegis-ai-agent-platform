@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     worker_id: str | None = Field(default=None, min_length=1, max_length=128)
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0.0, le=60.0)
     worker_max_concurrent_jobs: int = Field(default=4, ge=1, le=64)
+    worker_max_concurrent_jobs_per_org: int = Field(default=2, ge=1, le=64)
     worker_lease_duration_seconds: int = Field(default=60, ge=5, le=3600)
     worker_heartbeat_interval_seconds: float = Field(default=15.0, gt=0.0, le=300.0)
     worker_shutdown_grace_seconds: float = Field(default=30.0, gt=0.0, le=300.0)

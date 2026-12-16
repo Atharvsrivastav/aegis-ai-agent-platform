@@ -47,6 +47,6 @@
 ## Milestone 7: Multi-Tenant Identity, Isolation & Production Readiness (In Progress)
 - [x] **M7.1 Identity & Organization Foundation** ([ADR-0013](adr/0013-identity-and-organization-foundation.md), [Verification Report](m7-1-verification-report.md)): `Organization`, `User`, `OrganizationMembership` (`0011_identity_organization_foundation`), Argon2id password hashing, `/api/v1/auth/*`, `ConsoleShell` organization switcher, and initial Owner bootstrap CLI
 - [x] **M7.2 Authorization & Tenant Isolation**: `organization_id` scoping on domain models, service-level isolation, and cross-tenant IDOR test suite (`docs/adr/0014-authorization-and-tenant-isolation.md`, `docs/m7-2-verification-report.md`)
-- [ ] **M7.3 Background Job Isolation**: Tenant-aware `ExecutionJob` claiming, `idempotency_key` scoping, and worker ownership revalidation
+- [x] **M7.3 Background Job Isolation** ([ADR-0015](adr/0015-worker-tenant-isolation-and-fairness.md), [Verification Report](m7-3-verification-report.md)): Worker-side tenant/resource preflight verification, per-organization concurrency caps, fair round-robin `SKIP LOCKED` scheduling, and adversarial worker isolation tests
 - [ ] **M7.4 Frontend Organization Experience**: Member management, role-based navigation, and multi-org Playwright E2E
 - [ ] **M7.5 Production Deployment Readiness**: `frontend/Dockerfile`, structured JSON logging, backup/restore & migration runbooks

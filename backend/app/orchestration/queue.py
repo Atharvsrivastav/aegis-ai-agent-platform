@@ -137,13 +137,36 @@ def claim_next_jobs(
     worker_id: str,
     limit: int = 1,
     lease_duration_seconds: int = 60,
+    max_concurrent_jobs_per_org: int | None = None,
     now: datetime | None = None,
 ) -> list[ExecutionJob]:
-    """Atomically claim eligible jobs using FOR UPDATE SKIP LOCKED on PostgreSQL."""
+    """Atomically claim eligible jobs with per-org concurrency caps and fair scheduling."""
     if limit <= 0:
         return []
+    if max_concurrent_jobs_per_org is not None and max_concurrent_jobs_per_org < 1:
+        raise ValueError("max_concurrent_jobs_per_org must be >= 1.")
 
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+
+    running_counts: dict[uuid.UUID, int] = {
+        org_id: int(count)
+        for org_id, count in db.execute(
+            select(ExecutionJob.organization_id, func.count(ExecutionJob.id))
+            .where(ExecutionJob.status == "running")
+            .group_by(ExecutionJob.organization_id)
+        ).all()
+    }
+    saturated_orgs = (
+        [
+            org_id
+            for org_id, count in running_counts.items()
+            if count >= max_concurrent_jobs_per_org
+        ]
+        if max_concurrent_jobs_per_org is not None
+        else []
+    )
+
+    fetch_limit = min(max(limit * 8, 32), 200)
     stmt = (
         select(ExecutionJob)
         .where(
@@ -156,8 +179,10 @@ def claim_next_jobs(
             ExecutionJob.scheduled_at.asc(),
             ExecutionJob.created_at.asc(),
         )
-        .limit(limit)
+        .limit(fetch_limit)
     )
+    if saturated_orgs:
+        stmt = stmt.where(ExecutionJob.organization_id.notin_(saturated_orgs))
     if db.bind is not None and db.bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
 
@@ -165,8 +190,42 @@ def claim_next_jobs(
     if not candidates:
         return []
 
-    lease_expires = ref_now + timedelta(seconds=lease_duration_seconds)
+    # Group candidates by organization, preserving priority/schedule order within each org
+    by_org: dict[uuid.UUID, list[ExecutionJob]] = {}
     for job in candidates:
+        by_org.setdefault(job.organization_id, []).append(job)
+
+    # Order orgs by lowest active running count first for fairness, breaking ties by queue order
+    org_order = sorted(by_org.keys(), key=lambda oid: running_counts.get(oid, 0))
+
+    selected: list[ExecutionJob] = []
+    while len(selected) < limit and org_order:
+        next_round: list[uuid.UUID] = []
+        for oid in org_order:
+            if len(selected) >= limit:
+                break
+            current_running = running_counts.get(oid, 0)
+            if max_concurrent_jobs_per_org is not None and (
+                current_running >= max_concurrent_jobs_per_org
+            ):
+                continue
+            org_queue = by_org[oid]
+            if org_queue:
+                selected.append(org_queue.pop(0))
+                running_counts[oid] = current_running + 1
+            if org_queue and (
+                max_concurrent_jobs_per_org is None
+                or running_counts[oid] < max_concurrent_jobs_per_org
+            ):
+                next_round.append(oid)
+        org_order = next_round
+
+    if not selected:
+        db.commit()
+        return []
+
+    lease_expires = ref_now + timedelta(seconds=lease_duration_seconds)
+    for job in selected:
         validate_job_transition(job.status, "running")
         job.status = "running"
         job.attempts += 1
@@ -177,9 +236,9 @@ def claim_next_jobs(
         job.lease_expires_at = lease_expires
 
     db.commit()
-    for job in candidates:
+    for job in selected:
         db.refresh(job)
-    return candidates
+    return selected
 
 
 def renew_lease(

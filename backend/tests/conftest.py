@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.db.base import Base
 from app.main import create_app
+
+TEST_API_KEY = "test-aegis-api-key"
 
 
 @pytest.fixture
@@ -22,6 +25,7 @@ def test_settings(tmp_path: Path) -> Settings:
         debug=False,
         log_level="WARNING",
         database_url=f"sqlite:///{db_path.as_posix()}",
+        api_key=SecretStr(TEST_API_KEY),
     )
 
 
@@ -30,5 +34,6 @@ def client(test_settings: Settings) -> Iterator[TestClient]:
     """Provide a FastAPI TestClient with active lifespan and initialized schema."""
     app = create_app(test_settings)
     with TestClient(app) as test_client:
+        test_client.headers.update({"X-API-Key": TEST_API_KEY})
         Base.metadata.create_all(bind=app.state.engine)
         yield test_client

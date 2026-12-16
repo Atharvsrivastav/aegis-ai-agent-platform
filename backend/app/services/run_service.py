@@ -47,14 +47,27 @@ async def execute_agent_run(
     db.refresh(run)
 
     executor = AgentExecutor(settings)
-    result = await executor.execute(
-        model_provider=agent.model_provider,
-        model_name=agent.model_name,
-        system_prompt=agent.system_prompt,
-        config=config,
-        prompt=payload.input.prompt,
-        context=payload.input.context,
-    )
+    try:
+        result = await executor.execute(
+            model_provider=agent.model_provider,
+            model_name=agent.model_name,
+            system_prompt=agent.system_prompt,
+            config=config,
+            prompt=payload.input.prompt,
+            context=payload.input.context,
+        )
+    except Exception:
+        db.rollback()
+        run.status = "failed"
+        run.error = {
+            "category": "internal_error",
+            "message": "Agent execution failed unexpectedly.",
+            "retryable": False,
+        }
+        run.completed_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(run)
+        return run
 
     run.status = result.status
     run.output = result.output.model_dump(mode="json") if result.output else None

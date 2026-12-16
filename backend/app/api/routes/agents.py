@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.core.security import require_api_key
 from app.db.session import get_db
 from app.schemas.agent import (
     AgentCreateRequest,
@@ -30,7 +31,11 @@ from app.services.run_service import (
     list_runs_for_agent,
 )
 
-router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
+router = APIRouter(
+    prefix="/api/v1/agents",
+    tags=["agents"],
+    dependencies=[Depends(require_api_key)],
+)
 
 
 @router.post(
@@ -96,7 +101,7 @@ async def create_agent_run(
         ) from exc
     except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
     return AgentRunResponse.model_validate(run)

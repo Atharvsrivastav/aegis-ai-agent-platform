@@ -40,6 +40,7 @@ jobs:
       DATABASE_URL: postgresql+psycopg://aegis:aegis_ci_password@localhost:5432/aegis
       AEGIS_TEST_POSTGRES_URL: postgresql+psycopg://aegis:aegis_ci_password@localhost:5432/aegis
       AEGIS_REQUIRE_POSTGRES_TESTS: "1"
+      API_KEY: aegis_ci_test_api_key
       ENVIRONMENT: test
 
     steps:

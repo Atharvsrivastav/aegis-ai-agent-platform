@@ -2,8 +2,11 @@
 
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
 
 from app.core.config import Settings
 from app.db.base import Base
@@ -235,9 +238,11 @@ def test_execute_run_input_size_limit(tmp_path: Path) -> None:
         environment="test",
         database_url=f"sqlite:///{db_path.as_posix()}",
         max_input_chars=100,
+        api_key=SecretStr("limit-key"),
     )
     app = create_app(settings)
     with TestClient(app) as limited_client:
+        limited_client.headers.update({"X-API-Key": "limit-key"})
         Base.metadata.create_all(bind=app.state.engine)
         agent = limited_client.post(
             "/api/v1/agents",
@@ -248,3 +253,116 @@ def test_execute_run_input_size_limit(tmp_path: Path) -> None:
             json={"agent_id": agent["id"], "input": {"prompt": "x" * 101}},
         )
         assert resp.status_code == 422
+
+
+def test_unauthenticated_and_invalid_api_key_rejected(test_settings: Settings) -> None:
+    """Requests to /api/v1/agents* without a valid X-API-Key must fail with 401."""
+    app = create_app(test_settings)
+    with TestClient(app) as unauth_client:
+        Base.metadata.create_all(bind=app.state.engine)
+
+        assert unauth_client.get("/api/v1/agents").status_code == 401
+        assert (
+            unauth_client.post("/api/v1/agents", json=_agent_payload("unauth")).status_code
+            == 401
+        )
+        assert (
+            unauth_client.post(
+                "/api/v1/agents/runs",
+                json={"agent_id": str(uuid.uuid4()), "input": {"prompt": "hi"}},
+            ).status_code
+            == 401
+        )
+
+        bad_headers = {"X-API-Key": "wrong-key"}
+        assert unauth_client.get("/api/v1/agents", headers=bad_headers).status_code == 401
+
+
+def test_unconfigured_api_key_fails_closed_with_503(tmp_path: Path) -> None:
+    """Server with no API_KEY configured must fail closed (503) on protected routes."""
+    db_path = tmp_path / "no_key.db"
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        api_key=None,
+    )
+    app = create_app(settings)
+    with TestClient(app) as no_key_client:
+        Base.metadata.create_all(bind=app.state.engine)
+        resp = no_key_client.get("/api/v1/agents", headers={"X-API-Key": "anything"})
+        assert resp.status_code == 503
+
+
+def test_production_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Staging and production must reject startup when API_KEY is missing."""
+    monkeypatch.delenv("API_KEY", raising=False)
+    with pytest.raises(ValidationError, match="API_KEY"):
+        Settings(
+            _env_file=None,
+            environment="production",
+            database_url="postgresql+psycopg://prod:strong@db.internal:5432/aegis",
+        )
+
+
+def test_test_behavior_rejected_for_live_providers(client: TestClient) -> None:
+    """test_behavior must be rejected when model_provider is openai or anthropic."""
+    resp = client.post(
+        "/api/v1/agents",
+        json=_agent_payload(
+            "bad-live-config",
+            model_provider="openai",
+            model_name="gpt-4o-mini",
+            configuration={"test_behavior": "slow"},
+        ),
+    )
+    assert resp.status_code == 422
+
+
+def test_global_token_ceiling_overrides_agent_budget(tmp_path: Path) -> None:
+    """Settings.max_allowed_total_tokens must cap per-agent max_total_tokens."""
+    db_path = tmp_path / "ceiling.db"
+    settings = Settings(
+        environment="test",
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        api_key=SecretStr("ceiling-key"),
+        max_allowed_total_tokens=40,
+    )
+    app = create_app(settings)
+    with TestClient(app) as capped_client:
+        capped_client.headers.update({"X-API-Key": "ceiling-key"})
+        Base.metadata.create_all(bind=app.state.engine)
+        agent = capped_client.post(
+            "/api/v1/agents",
+            json=_agent_payload(
+                "capped-agent",
+                configuration={"max_total_tokens": 4096},
+            ),
+        ).json()
+        run = capped_client.post(
+            "/api/v1/agents/runs",
+            json={"agent_id": agent["id"], "input": {"prompt": "Test ceiling"}},
+        ).json()
+        assert run["status"] == "failed"
+        assert run["error"]["category"] == "budget_exceeded"
+
+
+def test_unexpected_executor_crash_persists_failed_run(client: TestClient) -> None:
+    """If AgentExecutor.execute raises unexpectedly, AgentRun must not stay running."""
+    agent = client.post("/api/v1/agents", json=_agent_payload("crash-agent")).json()
+
+    with patch(
+        "app.services.run_service.AgentExecutor.execute",
+        new=AsyncMock(side_effect=RuntimeError("unhandled crash")),
+    ):
+        run_resp = client.post(
+            "/api/v1/agents/runs",
+            json={"agent_id": agent["id"], "input": {"prompt": "Crash safely"}},
+        )
+
+    assert run_resp.status_code == 201
+    run = run_resp.json()
+    assert run["status"] == "failed"
+    assert run["error"]["category"] == "internal_error"
+    assert "unhandled crash" not in run["error"]["message"]
+    assert run["completed_at"] is not None

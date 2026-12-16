@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import text
 from starlette.requests import Request
 
@@ -48,6 +49,7 @@ def pg_settings() -> Settings:
         log_level="WARNING",
         database_url=POSTGRES_URL,
         db_connect_timeout=2,
+        api_key=SecretStr("pg-integration-api-key"),
     )
 
 
@@ -201,6 +203,7 @@ def test_postgres_agent_and_run_persistence(
     run_id: str | None = None
     try:
         with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-integration-api-key"})
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={

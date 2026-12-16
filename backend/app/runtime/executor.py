@@ -56,6 +56,10 @@ class AgentExecutor:
             config.timeout_seconds,
             self._settings.max_execution_timeout_seconds,
         )
+        effective_token_budget = min(
+            config.max_total_tokens,
+            self._settings.max_allowed_total_tokens,
+        )
 
         try:
             model = resolve_model(
@@ -85,7 +89,7 @@ class AgentExecutor:
             temperature=config.temperature,
             max_tokens=config.max_tokens,
         )
-        usage_limits = UsageLimits(total_tokens_limit=config.max_total_tokens)
+        usage_limits = UsageLimits(total_tokens_limit=effective_token_budget)
 
         try:
             run_result = await asyncio.wait_for(
@@ -112,7 +116,7 @@ class AgentExecutor:
                 error=RunError(
                     category="budget_exceeded",
                     message=(
-                        f"Execution exceeded token budget of {config.max_total_tokens} tokens."
+                        f"Execution exceeded token budget of {effective_token_budget} tokens."
                     ),
                     retryable=False,
                 ),
@@ -147,7 +151,7 @@ class AgentExecutor:
             total_tokens=total_tokens,
         )
 
-        if token_usage.total_tokens > config.max_total_tokens:
+        if token_usage.total_tokens > effective_token_budget:
             return ExecutionResult(
                 status="failed",
                 token_usage=token_usage,
@@ -155,7 +159,7 @@ class AgentExecutor:
                     category="budget_exceeded",
                     message=(
                         f"Token usage ({token_usage.total_tokens}) exceeded "
-                        f"budget ({config.max_total_tokens})."
+                        f"budget ({effective_token_budget})."
                     ),
                     retryable=False,
                 ),

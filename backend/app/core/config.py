@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     db_connect_timeout: int = Field(default=5, ge=1, le=60)
     db_echo: bool = False
 
+    # API authentication (environment-only, fail-closed when unset)
+    api_key: SecretStr | None = None
+
     # LLM provider credentials (environment-only, never stored in DB)
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
@@ -43,19 +46,23 @@ class Settings(BaseSettings):
     # Execution safety limits
     default_execution_timeout_seconds: int = Field(default=30, ge=1, le=300)
     max_execution_timeout_seconds: int = Field(default=60, ge=1, le=300)
+    max_allowed_total_tokens: int = Field(default=16_384, ge=1, le=128_000)
     max_input_chars: int = Field(default=32_000, ge=100, le=200_000)
 
     @model_validator(mode="after")
     def validate_non_dev_database_url(self) -> Self:
-        """Prevent staging/production deployments from using the default local dev DSN."""
-        if (
-            self.environment in {"staging", "production"}
-            and self.database_url == _DEFAULT_DEV_DATABASE_URL
-        ):
-            raise ValueError(
-                "DATABASE_URL must be explicitly configured for staging and "
-                "production environments."
-            )
+        """Prevent staging/production deployments from using insecure defaults."""
+        if self.environment in {"staging", "production"}:
+            if self.database_url == _DEFAULT_DEV_DATABASE_URL:
+                raise ValueError(
+                    "DATABASE_URL must be explicitly configured for staging and "
+                    "production environments."
+                )
+            if self.api_key is None or not self.api_key.get_secret_value():
+                raise ValueError(
+                    "API_KEY must be explicitly configured for staging and "
+                    "production environments."
+                )
         return self
 
 

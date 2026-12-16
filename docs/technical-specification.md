@@ -32,6 +32,8 @@ Configuration is loaded via `app.core.config.Settings` (`pydantic_settings.BaseS
 | `DB_MAX_OVERFLOW` | `int` | `10` | Max overflow connections beyond `DB_POOL_SIZE` |
 | `DB_CONNECT_TIMEOUT` | `int` | `5` | PostgreSQL connection timeout in seconds |
 | `DB_ECHO` | `bool` | `false` | Log SQL statements (development debugging only) |
+| `API_KEY` | `SecretStr \| None` | `None` | Required `X-API-Key` secret for `/api/v1/*` endpoints (fail-closed if unset; required in `staging`/`production`) |
+| `MAX_ALLOWED_TOTAL_TOKENS` | `int` | `16384` | Global server-side ceiling capping per-agent `max_total_tokens` |
 
 ## 4. API Contract
 

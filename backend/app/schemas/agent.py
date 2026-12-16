@@ -4,9 +4,9 @@ import json
 import uuid
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.runtime.schemas import (
     AgentConfiguration,
@@ -29,6 +29,18 @@ class AgentCreateRequest(BaseModel):
     model_name: str = Field(min_length=1, max_length=120)
     system_prompt: str = Field(min_length=1, max_length=16000)
     configuration: AgentConfiguration = Field(default_factory=AgentConfiguration)
+
+    @model_validator(mode="after")
+    def validate_provider_configuration(self) -> Self:
+        """Disallow test_behavior on non-test providers."""
+        if (
+            self.model_provider != "test"
+            and self.configuration.test_behavior is not None
+        ):
+            raise ValueError(
+                "test_behavior is only supported when model_provider is 'test'."
+            )
+        return self
 
 
 class AgentResponse(BaseModel):

@@ -1,6 +1,7 @@
 """Safe, deterministic built-in tools (no shell, eval, or network I/O)."""
 
 import ast
+import math
 import operator
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -86,6 +87,11 @@ def _eval_ast_node(node: ast.AST) -> float:
 
 def run_safe_math(args: SafeMathArgs) -> dict[str, Any]:
     """Safely evaluate basic arithmetic (+, -, *, /) using a restricted AST."""
-    parsed = ast.parse(args.expression, mode="eval")
+    try:
+        parsed = ast.parse(args.expression, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError("Invalid arithmetic syntax.") from exc
     result = _eval_ast_node(parsed)
+    if not math.isfinite(result):
+        raise ValueError("Arithmetic result is not finite.")
     return {"expression": args.expression, "result": round(result, 6)}

@@ -186,6 +186,13 @@ def test_blocked_substring_and_explicit_deny_and_schema_validation(
     assert blocked_run["status"] == "failed"
     assert blocked_run["error"]["category"] == "tool_permission_denied"
 
+    audits = client.get(
+        f"/api/v1/tools/audit-logs?run_id={blocked_run['id']}"
+    ).json()
+    assert audits["total"] == 1
+    assert "FORBIDDEN_TOKEN" not in str(audits["items"][0]["arguments_summary"])
+    assert audits["items"][0]["arguments_summary"]["keys"] == ["message"]
+
     # Explicit deny overrides
     client.put(
         f"/api/v1/agents/{agent_id}/tool-policies/echo",

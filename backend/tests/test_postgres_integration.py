@@ -1531,3 +1531,244 @@ def test_postgres_worker_tenant_isolation_fairness_and_fencing(
                 conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid})
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_postgres_atomic_tenant_concurrency_and_release(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M7.3.1 atomic per-org concurrency cap (1 & 2), barrier races, and slot release."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+    from threading import Barrier
+
+    from sqlalchemy import func, select
+
+    from app.db.session import create_session_factory
+    from app.models.agent import AgentDefinition
+    from app.models.identity import Organization
+    from app.orchestration.cancellation import finalize_cancelled_job, request_job_cancellation
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.queue import (
+        claim_next_jobs,
+        complete_job,
+        enqueue_job,
+        fail_or_retry_job,
+    )
+    from app.orchestration.recovery import recover_expired_leases
+    from app.orchestration.retry import RetryPolicy
+    from app.orchestration.schemas import JobSubmitRequest
+
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", "pg-m731-key")
+    get_settings.cache_clear()
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    suffix = uuid.uuid4().hex[:8]
+    created_org_ids: list[uuid.UUID] = []
+
+    try:
+        with session_factory() as db:
+            org_a = Organization(
+                name=f"M731 Org A {suffix}", slug=f"m731-a-{suffix}", status="active"
+            )
+            org_b = Organization(
+                name=f"M731 Org B {suffix}", slug=f"m731-b-{suffix}", status="active"
+            )
+            db.add_all([org_a, org_b])
+            db.flush()
+            created_org_ids.extend([org_a.id, org_b.id])
+
+            agent_a = AgentDefinition(
+                organization_id=org_a.id,
+                name=f"m731-agent-a-{suffix}",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Alpha",
+                configuration={},
+            )
+            agent_b = AgentDefinition(
+                organization_id=org_b.id,
+                name=f"m731-agent-b-{suffix}",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Beta",
+                configuration={},
+            )
+            db.add_all([agent_a, agent_b])
+            db.commit()
+            org_a_id, org_b_id = org_a.id, org_b.id
+            agent_a_id, agent_b_id = agent_a.id, agent_b.id
+
+        now = datetime.now(UTC)
+        with session_factory() as db:
+            for i in range(8):
+                enqueue_job(
+                    db,
+                    JobSubmitRequest(
+                        job_type="agent_execution",
+                        payload={"agent_id": str(agent_a_id), "prompt": f"a-{i}"},
+                        priority=20,
+                    ),
+                    organization_id=org_a_id,
+                    now=now,
+                )
+            for i in range(4):
+                enqueue_job(
+                    db,
+                    JobSubmitRequest(
+                        job_type="agent_execution",
+                        payload={"agent_id": str(agent_b_id), "prompt": f"b-{i}"},
+                        priority=0,
+                    ),
+                    organization_id=org_b_id,
+                    now=now,
+                )
+
+        def _running_count(oid: uuid.UUID) -> int:
+            with session_factory() as cdb:
+                return int(
+                    cdb.scalar(
+                        select(func.count(ExecutionJob.id)).where(
+                            ExecutionJob.organization_id == oid,
+                            ExecutionJob.status == "running",
+                        )
+                    )
+                    or 0
+                )
+
+        # 1. Concurrency limit = 1 across 4 simultaneous workers (Barrier race)
+        barrier1 = Barrier(4)
+
+        def _race_claim_limit1(wid: str) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            barrier1.wait(timeout=10)
+            with session_factory() as wdb:
+                jobs = claim_next_jobs(
+                    wdb,
+                    worker_id=wid,
+                    limit=2,
+                    max_concurrent_jobs_per_org=1,
+                    lease_duration_seconds=30,
+                    now=now,
+                )
+                return [(j.id, j.organization_id) for j in jobs]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches1 = list(pool.map(_race_claim_limit1, [f"w1-{i}" for i in range(4)]))
+
+        all_claimed1 = [pair for b in batches1 for pair in b]
+        assert len({jid for jid, _ in all_claimed1}) == len(all_claimed1)
+        assert _running_count(org_a_id) == 1
+        assert _running_count(org_b_id) == 1
+
+        # 2. Complete Org A's job and cancel Org B's job -> slots released immediately
+        a_job1 = next(jid for jid, oid in all_claimed1 if oid == org_a_id)
+        b_job1 = next(jid for jid, oid in all_claimed1 if oid == org_b_id)
+        a_worker1 = next(
+            f"w1-{idx}" for idx, batch in enumerate(batches1) if any(j == a_job1 for j, _ in batch)
+        )
+        b_worker1 = next(
+            f"w1-{idx}" for idx, batch in enumerate(batches1) if any(j == b_job1 for j, _ in batch)
+        )
+        with session_factory() as db:
+            assert complete_job(db, job_id=a_job1, worker_id=a_worker1, now=now) is True
+            request_job_cancellation(db, b_job1, organization_id=org_b_id, now=now)
+            assert finalize_cancelled_job(db, job_id=b_job1, worker_id=b_worker1, now=now) is True
+        assert _running_count(org_a_id) == 0
+        assert _running_count(org_b_id) == 0
+
+        # 3. Concurrency limit = 2 across 4 simultaneous workers (Barrier race)
+        barrier2 = Barrier(4)
+
+        def _race_claim_limit2(wid: str) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            barrier2.wait(timeout=10)
+            with session_factory() as wdb:
+                jobs = claim_next_jobs(
+                    wdb,
+                    worker_id=wid,
+                    limit=2,
+                    max_concurrent_jobs_per_org=2,
+                    lease_duration_seconds=30,
+                    now=now,
+                )
+                return [(j.id, j.organization_id) for j in jobs]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches2 = list(pool.map(_race_claim_limit2, [f"w2-{i}" for i in range(4)]))
+
+        all_claimed2 = [pair for b in batches2 for pair in b]
+        assert len({jid for jid, _ in all_claimed2}) == len(all_claimed2)
+        assert _running_count(org_a_id) <= 2
+        assert _running_count(org_b_id) <= 2
+        assert _running_count(org_a_id) == 2
+        assert _running_count(org_b_id) == 2
+
+        # 4. Retry transition on Org A job releases slot; lease expiry on remaining releases slot
+        a_job2 = next(jid for jid, oid in all_claimed2 if oid == org_a_id)
+        a_worker2 = next(
+            f"w2-{idx}" for idx, batch in enumerate(batches2) if any(j == a_job2 for j, _ in batch)
+        )
+        with session_factory() as db:
+            new_status = fail_or_retry_job(
+                db,
+                job_id=a_job2,
+                worker_id=a_worker2,
+                error_category="transient_provider_error",
+                error_message="upstream 503",
+                retry_policy=RetryPolicy(base_delay_seconds=1.0, jitter_ratio=0.0),
+                now=now,
+            )
+            assert new_status == "retrying"
+        assert _running_count(org_a_id) == 1
+
+        later = now + timedelta(seconds=60)
+        with session_factory() as db:
+            recovered = recover_expired_leases(
+                db,
+                retry_policy=RetryPolicy(base_delay_seconds=1.0, jitter_ratio=0.0),
+                now=later,
+            )
+            assert len(recovered) == 3  # 1 remaining from Org A + 2 from Org B
+        assert _running_count(org_a_id) == 0
+        assert _running_count(org_b_id) == 0
+
+        # 5. Sustained concurrent worker loop: cap=2 never exceeded for either org
+        def _sustained_worker(wid: str) -> None:
+            for step in range(5):
+                with session_factory() as wdb:
+                    claimed = claim_next_jobs(
+                        wdb,
+                        worker_id=wid,
+                        limit=2,
+                        max_concurrent_jobs_per_org=2,
+                        lease_duration_seconds=30,
+                        now=later + timedelta(seconds=step),
+                    )
+                    assert _running_count(org_a_id) <= 2
+                    assert _running_count(org_b_id) <= 2
+                    for j in claimed:
+                        complete_job(
+                            wdb,
+                            job_id=j.id,
+                            worker_id=wid,
+                            now=later + timedelta(seconds=step),
+                        )
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(_sustained_worker, ["ws-1", "ws-2", "ws-3"]))
+
+        assert _running_count(org_a_id) == 0
+        assert _running_count(org_b_id) == 0
+    finally:
+        with engine.begin() as conn:
+            for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM execution_jobs WHERE organization_id = :oid"), {"oid": oid}
+                )
+                conn.execute(
+                    text("DELETE FROM agent_definitions WHERE organization_id = :oid"), {"oid": oid}
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid})
+        engine.dispose()
+        get_settings.cache_clear()

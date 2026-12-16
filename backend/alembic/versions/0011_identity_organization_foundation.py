@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0011_identity_organization_foundation"
+revision: str = "0011_identity_org_foundation"
 down_revision: str | Sequence[str] | None = "0010_console_auth_state"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

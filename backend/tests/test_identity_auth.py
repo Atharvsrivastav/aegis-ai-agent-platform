@@ -356,7 +356,7 @@ def test_bootstrap_cli_and_migration_0010_to_0011(
     finally:
         engine.dispose()
 
-    command.upgrade(alembic_cfg, "0011_identity_organization_foundation")
+    command.upgrade(alembic_cfg, "0011_identity_org_foundation")
 
     # Verify pre-M7 anonymous sessions were invalidated and legacy org created
     engine = create_engine(db_url)

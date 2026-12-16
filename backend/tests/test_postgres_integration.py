@@ -1,0 +1,186 @@
+"""PostgreSQL integration tests requiring a live PostgreSQL 16 instance.
+
+Set AEGIS_TEST_POSTGRES_URL (e.g.
+postgresql+psycopg://aegis:aegis_local_dev_password@localhost:5432/aegis)
+to execute these tests against a real PostgreSQL server.
+"""
+
+import contextlib
+import os
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from starlette.requests import Request
+
+from alembic import command
+from app.core.config import Settings, get_settings
+from app.db.session import check_database_connection, create_db_engine, get_db
+from app.main import create_app
+
+POSTGRES_URL = os.environ.get("AEGIS_TEST_POSTGRES_URL")
+REQUIRE_POSTGRES = os.environ.get("AEGIS_REQUIRE_POSTGRES_TESTS") == "1"
+
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        not POSTGRES_URL and not REQUIRE_POSTGRES,
+        reason="AEGIS_TEST_POSTGRES_URL is not set; live PostgreSQL required.",
+    ),
+]
+
+
+@pytest.fixture
+def pg_settings() -> Settings:
+    """Provide Settings configured for the live PostgreSQL test database."""
+    if not POSTGRES_URL:
+        pytest.fail(
+            "AEGIS_TEST_POSTGRES_URL must be set when AEGIS_REQUIRE_POSTGRES_TESTS=1."
+        )
+    return Settings(
+        app_name="AEGIS",
+        app_version="0.1.0",
+        environment="test",
+        debug=False,
+        log_level="WARNING",
+        database_url=POSTGRES_URL,
+        db_connect_timeout=2,
+    )
+
+
+def _alembic_config() -> Config:
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "alembic"))
+    return cfg
+
+
+def test_postgres_connectivity(pg_settings: Settings) -> None:
+    """Verify genuine TCP/SQL connectivity against PostgreSQL."""
+    engine = create_db_engine(pg_settings)
+    try:
+        assert check_database_connection(engine) is True
+        with engine.connect() as conn:
+            result: int = conn.execute(text("SELECT 1")).scalar_one()
+            version: str = conn.execute(text("SHOW server_version")).scalar_one()
+        assert result == 1
+        assert isinstance(version, str) and len(version) > 0
+    finally:
+        engine.dispose()
+
+
+def test_postgres_session_lifecycle(pg_settings: Settings) -> None:
+    """Verify get_db yields an operational PostgreSQL Session and closes cleanly."""
+    app = create_app(pg_settings)
+    with TestClient(app):
+        mock_request = MagicMock(spec=Request)
+        mock_request.app = app
+
+        gen = get_db(mock_request)
+        session = next(gen)
+        assert session.execute(text("SELECT 1")).scalar_one() == 1
+        with pytest.raises(StopIteration):
+            next(gen)
+
+
+def test_postgres_transaction_rollback(pg_settings: Settings) -> None:
+    """Verify get_db rolls back uncommitted writes when an exception occurs."""
+    app = create_app(pg_settings)
+    engine = create_db_engine(pg_settings)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS _aegis_rollback_probe "
+                    "(id INTEGER PRIMARY KEY)"
+                )
+            )
+            conn.execute(text("DELETE FROM _aegis_rollback_probe"))
+
+        with TestClient(app):
+            mock_request = MagicMock(spec=Request)
+            mock_request.app = app
+
+            with pytest.raises(RuntimeError, match="trigger rollback"):
+                with contextlib.contextmanager(get_db)(mock_request) as session:
+                    session.execute(
+                        text("INSERT INTO _aegis_rollback_probe (id) VALUES (42)")
+                    )
+                    raise RuntimeError("trigger rollback")
+
+        with engine.connect() as conn:
+            count: int = conn.execute(
+                text("SELECT COUNT(*) FROM _aegis_rollback_probe")
+            ).scalar_one()
+        assert count == 0
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DROP TABLE IF EXISTS _aegis_rollback_probe"))
+        engine.dispose()
+
+
+def test_postgres_migration_upgrade_and_consistency(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Alembic upgrade, schema check, and downgrade against PostgreSQL."""
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    get_settings.cache_clear()
+    try:
+        cfg = _alembic_config()
+        command.upgrade(cfg, "head")
+        command.check(cfg)
+
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.connect() as conn:
+                version: str = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+            assert version == "0001_baseline"
+        finally:
+            engine.dispose()
+
+        command.downgrade(cfg, "base")
+        command.upgrade(cfg, "head")
+    finally:
+        get_settings.cache_clear()
+
+
+def test_postgres_readiness_endpoint(pg_settings: Settings) -> None:
+    """GET /ready should return 200 when connected to live PostgreSQL."""
+    app = create_app(pg_settings)
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "ready"
+    assert data["service"] == "AEGIS"
+    assert data["checks"] == {"database": "ok"}
+
+
+def test_postgres_connection_failure_handling() -> None:
+    """GET /ready should return 503 without leaking credentials on PG failure."""
+    unreachable_settings = Settings(
+        app_name="AEGIS",
+        app_version="0.1.0",
+        environment="test",
+        debug=False,
+        log_level="WARNING",
+        database_url="postgresql+psycopg://aegis:secret_pg_pass@127.0.0.1:59999/aegis",
+        db_connect_timeout=1,
+    )
+    app = create_app(unreachable_settings)
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    data = response.json()
+    assert data["status"] == "not_ready"
+    assert data["checks"] == {"database": "unavailable"}
+    assert "secret_pg_pass" not in response.text
+    assert "59999" not in response.text

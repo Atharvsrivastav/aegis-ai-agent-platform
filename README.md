@@ -1,0 +1,131 @@
+# AEGIS
+
+**AI Agent Reliability, Security & Observability Platform**
+
+AEGIS is a production-oriented platform for executing AI agents, inspecting execution traces, evaluating outputs, controlling tool permissions, analyzing failures, and monitoring execution costs.
+
+> **Current Status:** Milestone 0 (Backend Foundation). Only the core FastAPI service, configuration, PostgreSQL/Alembic database layer, health/readiness endpoints, and initial automated tests are implemented. Agent execution, tracing, policy enforcement, evaluation, and the Next.js frontend are planned in the [Development Roadmap](docs/development-roadmap.md).
+
+## Technology Stack
+
+- **Backend:** Python 3.12+, FastAPI, Pydantic v2, pydantic-settings, SQLAlchemy 2.0, Alembic, psycopg 3, Pytest
+- **Frontend (Planned):** Next.js, TypeScript, Tailwind CSS, shadcn/ui
+- **AI Layer (Planned):** PydanticAI, LLM provider abstraction, structured outputs
+- **Infrastructure:** Docker, Docker Compose, PostgreSQL 16, OpenTelemetry (planned), Redis (deferred until needed)
+
+## Repository Structure
+
+```text
+AEGIS/
+├── README.md
+├── .env.example
+├── docker-compose.yml
+├── docs/
+│   ├── architecture.md
+│   ├── technical-specification.md
+│   ├── development-roadmap.md
+│   └── adr/
+│       ├── 0001-modular-monolith-backend.md
+│       ├── 0002-postgresql-sqlalchemy-alembic.md
+│       └── 0003-pydantic-settings-and-strict-typing.md
+└── backend/
+    ├── pyproject.toml
+    ├── alembic.ini
+    ├── alembic/
+    │   ├── env.py
+    │   ├── script.py.mako
+    │   └── versions/
+    ├── app/
+    │   ├── __init__.py
+    │   ├── main.py
+    │   ├── api/
+    │   │   ├── __init__.py
+    │   │   └── routes/
+    │   │       ├── __init__.py
+    │   │       └── health.py
+    │   ├── core/
+    │   │   ├── __init__.py
+    │   │   └── config.py
+    │   ├── db/
+    │   │   ├── __init__.py
+    │   │   ├── base.py
+    │   │   └── session.py
+    │   └── schemas/
+    │       ├── __init__.py
+    │       └── health.py
+    └── tests/
+        ├── __init__.py
+        ├── conftest.py
+        └── test_health.py
+```
+
+## Local Setup
+
+### 1. Configure Environment Variables
+
+Copy `.env.example` to `.env` at the repository root (and/or `backend/.env` if running commands directly inside `backend/`):
+
+```bash
+cp .env.example .env
+```
+
+Review `.env` and set `DATABASE_URL` and any environment-specific settings. Never commit `.env` or real credentials.
+
+### 2. Start PostgreSQL with Docker Compose
+
+```bash
+docker compose up -d postgres
+```
+
+### 3. Install Backend Dependencies
+
+Using `uv` (recommended):
+
+```bash
+cd backend
+uv venv
+uv pip install -e ".[dev]"
+```
+
+Or using `pip`:
+
+```bash
+cd backend
+python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+### 4. Run Database Migrations
+
+```bash
+cd backend
+alembic upgrade head
+```
+
+### 5. Run the API Server
+
+```bash
+cd backend
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+Verify the endpoints:
+- `GET http://localhost:8000/health` — Service liveness information
+- `GET http://localhost:8000/ready` — Application and PostgreSQL readiness check
+- `GET http://localhost:8000/docs` — Interactive OpenAPI documentation (enabled in non-production environments)
+
+### 6. Run Tests
+
+```bash
+cd backend
+pytest
+```
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Technical Specification](docs/technical-specification.md)
+- [Development Roadmap](docs/development-roadmap.md)
+- [Architecture Decision Records](docs/adr/)

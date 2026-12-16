@@ -1,0 +1,51 @@
+"""FastAPI application factory and entrypoint."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.routes.health import router as health_router
+from app.core.config import Settings, get_settings
+from app.db.session import create_db_engine, create_session_factory
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the AEGIS FastAPI application."""
+    resolved_settings = settings or get_settings()
+
+    logging.basicConfig(
+        level=getattr(logging, resolved_settings.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        engine = create_db_engine(resolved_settings)
+        app_instance.state.engine = engine
+        app_instance.state.session_factory = create_session_factory(engine)
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    docs_url = None if resolved_settings.environment == "production" else "/docs"
+    redoc_url = None if resolved_settings.environment == "production" else "/redoc"
+
+    application = FastAPI(
+        title=resolved_settings.app_name,
+        version=resolved_settings.app_version,
+        debug=resolved_settings.debug and resolved_settings.environment != "production",
+        docs_url=docs_url,
+        redoc_url=redoc_url,
+        lifespan=lifespan,
+    )
+
+    application.dependency_overrides[get_settings] = lambda: resolved_settings
+    application.include_router(health_router)
+
+    return application
+
+
+app = create_app()

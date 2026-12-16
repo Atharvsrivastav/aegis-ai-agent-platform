@@ -1,0 +1,32 @@
+"""Pytest fixtures for AEGIS backend tests."""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import Settings
+from app.main import create_app
+
+
+@pytest.fixture
+def test_settings(tmp_path: Path) -> Settings:
+    """Provide isolated test settings backed by a temporary SQLite database."""
+    db_path = tmp_path / "test_aegis.db"
+    return Settings(
+        app_name="AEGIS",
+        app_version="0.1.0",
+        environment="test",
+        debug=False,
+        log_level="WARNING",
+        database_url=f"sqlite:///{db_path.as_posix()}",
+    )
+
+
+@pytest.fixture
+def client(test_settings: Settings) -> Iterator[TestClient]:
+    """Provide a FastAPI TestClient with active lifespan."""
+    app = create_app(test_settings)
+    with TestClient(app) as test_client:
+        yield test_client

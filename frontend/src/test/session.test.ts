@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createSessionToken,
+  hashClientIp,
+  hashSessionId,
   isConsoleAuthConfigured,
+  parseAndVerifySessionToken,
   verifyOperatorPassphrase,
   verifySessionToken,
 } from "@/lib/auth/session";
@@ -23,14 +26,20 @@ describe("operator console session gate", () => {
     expect(verifySessionToken("invalid.token")).toBe(false);
   });
 
-  it("creates and verifies HMAC-signed session tokens and rejects tampering", () => {
+  it("creates and verifies HMAC-signed session tokens with jti and rejects tampering", () => {
     process.env.AEGIS_CONSOLE_ACCESS_SECRET = "super-secret-operator-passphrase";
     expect(isConsoleAuthConfigured()).toBe(true);
     expect(verifyOperatorPassphrase("super-secret-operator-passphrase")).toBe(true);
     expect(verifyOperatorPassphrase("wrong")).toBe(false);
 
-    const token = createSessionToken();
-    expect(verifySessionToken(token)).toBe(true);
+    const { token, jti } = createSessionToken();
+    const parsed = parseAndVerifySessionToken(token);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.jti).toBe(jti);
+    expect(hashSessionId(jti)).toHaveLength(64);
+    expect(hashClientIp("127.0.0.1")).toHaveLength(64);
+
     expect(verifySessionToken(`${token}tampered`)).toBe(false);
+    expect(verifySessionToken("not-a-jwt")).toBe(false);
   });
 });

@@ -111,7 +111,7 @@ export default async function ExecutionDetailPage({
               {JSON.stringify(run.output, null, 2)}
             </pre>
           ) : (
-            <p className="text-xs text-zinc-500">
+            <p className="text-xs text-zinc-400">
               No structured output produced for this execution.
             </p>
           )}

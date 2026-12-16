@@ -47,7 +47,7 @@ export function DatasetActionsClient({
           case_key: caseKey,
           input_prompt: inputPrompt,
           input_context: {},
-          assertions: { required_substrings: substrings },
+          assertions: { required_keywords: substrings },
         }),
       });
       const data = (await res.json().catch(() => ({}))) as { detail?: string };

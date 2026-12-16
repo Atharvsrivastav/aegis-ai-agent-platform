@@ -176,7 +176,7 @@ export function TraceTreeViewer({
               ))}
             </div>
           ) : (
-            <p className="p-4 text-xs text-zinc-500">No spans recorded for this trace.</p>
+            <p className="p-4 text-xs text-zinc-400">No spans recorded for this trace.</p>
           )}
         </div>
 
@@ -185,38 +185,38 @@ export function TraceTreeViewer({
           {selected ? (
             <div className="mt-3 space-y-2.5 text-xs">
               <div>
-                <span className="text-zinc-500">Operation</span>
+                <span className="text-zinc-400">Operation</span>
                 <p className="font-mono text-zinc-100">{selected.operation_name}</p>
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <span className="text-zinc-500">Duration</span>
+                  <span className="text-zinc-400">Duration</span>
                   <p className="font-mono text-zinc-200">
                     {formatDurationMs(selected.duration_ms)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-zinc-500">Status</span>
+                  <span className="text-zinc-400">Status</span>
                   <div className="mt-0.5">
                     <StatusBadge status={selected.status} />
                   </div>
                 </div>
               </div>
               <div>
-                <span className="text-zinc-500">Start / End</span>
+                <span className="text-zinc-400">Start / End</span>
                 <p className="font-mono text-[11px] text-zinc-300">
                   {formatDateTime(selected.started_at)} → {formatDateTime(selected.ended_at)}
                 </p>
               </div>
               <div>
-                <span className="text-zinc-500">Metadata</span>
+                <span className="text-zinc-400">Metadata</span>
                 <pre className="mt-1 overflow-x-auto rounded border border-zinc-800 bg-[#09090b] p-2.5 font-mono text-[11px] text-zinc-300">
                   {JSON.stringify(selected.metadata, null, 2)}
                 </pre>
               </div>
             </div>
           ) : (
-            <p className="mt-2 text-xs text-zinc-500">Select a span to inspect metadata.</p>
+            <p className="mt-2 text-xs text-zinc-400">Select a span to inspect metadata.</p>
           )}
         </div>
       </div>

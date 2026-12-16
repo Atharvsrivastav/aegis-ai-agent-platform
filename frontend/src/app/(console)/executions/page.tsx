@@ -61,6 +61,7 @@ export default async function ExecutionsPage({
         <div>
           <label className="block text-[11px] text-zinc-400">Status</label>
           <select
+            aria-label="Filter by status"
             name="status"
             defaultValue={sp.status ?? ""}
             className="mt-1 rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-200"
@@ -75,6 +76,7 @@ export default async function ExecutionsPage({
         <div>
           <label className="block text-[11px] text-zinc-400">Agent</label>
           <select
+            aria-label="Filter by agent"
             name="agent_id"
             defaultValue={sp.agent_id ?? ""}
             className="mt-1 rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-200"
@@ -90,6 +92,7 @@ export default async function ExecutionsPage({
         <div>
           <label className="block text-[11px] text-zinc-400">Provider</label>
           <select
+            aria-label="Filter by provider"
             name="provider"
             defaultValue={sp.provider ?? ""}
             className="mt-1 rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-200"

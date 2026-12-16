@@ -100,7 +100,7 @@ export default async function AgentDetailPage({
                 >
                   <div>
                     <span className="font-mono text-zinc-100">{p.tool_name}</span>
-                    <span className="ml-2 text-zinc-500">
+                    <span className="ml-2 text-zinc-400">
                       max {p.max_calls_per_run} calls/run
                     </span>
                   </div>
@@ -109,7 +109,7 @@ export default async function AgentDetailPage({
               ))}
             </div>
           ) : (
-            <p className="text-xs text-zinc-500">
+            <p className="text-xs text-zinc-400">
               No explicit tool policies configured (default-deny applies to all tools).
             </p>
           )}
@@ -154,7 +154,7 @@ export default async function AgentDetailPage({
               </table>
             </div>
           ) : (
-            <p className="text-xs text-zinc-500">No runs executed for this agent yet.</p>
+            <p className="text-xs text-zinc-400">No runs executed for this agent yet.</p>
           )}
         </div>
       </div>

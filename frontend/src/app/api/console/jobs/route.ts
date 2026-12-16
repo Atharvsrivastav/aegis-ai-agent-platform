@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { submitJob } from "@/lib/api/jobs.api";
-import { handleBffError, requireConsoleApiAuth } from "@/lib/auth/bff";
+import {
+  handleBffError,
+  parseBoundedJson,
+  requireConsoleApiAuth,
+} from "@/lib/auth/bff";
 
 const jobSchema = z.object({
   job_type: z.enum(["agent_execution", "evaluation_execution"]),
@@ -12,11 +16,13 @@ const jobSchema = z.object({
 });
 
 export async function POST(request: Request): Promise<NextResponse> {
-  const authErr = await requireConsoleApiAuth();
+  const authErr = await requireConsoleApiAuth(request);
   if (authErr) return authErr;
 
   try {
-    const parsed = jobSchema.safeParse(await request.json());
+    const bodyRes = await parseBoundedJson(request);
+    if (!bodyRes.ok) return bodyRes.response;
+    const parsed = jobSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return NextResponse.json(
         { detail: parsed.error.issues[0]?.message ?? "Invalid job payload." },

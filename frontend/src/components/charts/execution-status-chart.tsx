@@ -18,7 +18,7 @@ export interface ActivityBucket {
 export function ExecutionStatusChart({ data }: { data: ActivityBucket[] }) {
   if (data.length === 0) {
     return (
-      <div className="flex h-52 items-center justify-center text-xs text-zinc-500">
+      <div className="flex h-52 items-center justify-center text-xs text-zinc-400">
         No execution telemetry recorded yet.
       </div>
     );

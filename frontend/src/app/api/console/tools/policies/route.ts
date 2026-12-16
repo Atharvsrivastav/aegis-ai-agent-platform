@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { deleteAgentToolPolicy, upsertAgentToolPolicy } from "@/lib/api/tools.api";
-import { handleBffError, requireConsoleApiAuth } from "@/lib/auth/bff";
+import {
+  handleBffError,
+  parseBoundedJson,
+  requireConsoleApiAuth,
+} from "@/lib/auth/bff";
 
 const upsertSchema = z.object({
   agent_id: z.string().uuid(),
@@ -11,9 +15,8 @@ const upsertSchema = z.object({
   max_calls_per_run: z.number().int().min(1).max(50).default(5),
   argument_constraints: z
     .object({
-      allowed_keys: z.array(z.string()).default([]),
       blocked_substrings: z.array(z.string()).default([]),
-      max_string_length: z.number().int().min(1).max(10000).default(1000),
+      max_arg_bytes: z.number().int().min(64).max(32768).default(4096),
     })
     .optional(),
 });
@@ -24,11 +27,13 @@ const deleteSchema = z.object({
 });
 
 export async function PUT(request: Request): Promise<NextResponse> {
-  const authErr = await requireConsoleApiAuth();
+  const authErr = await requireConsoleApiAuth(request);
   if (authErr) return authErr;
 
   try {
-    const parsed = upsertSchema.safeParse(await request.json());
+    const bodyRes = await parseBoundedJson(request);
+    if (!bodyRes.ok) return bodyRes.response;
+    const parsed = upsertSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return NextResponse.json(
         { detail: parsed.error.issues[0]?.message ?? "Invalid policy payload." },
@@ -44,11 +49,13 @@ export async function PUT(request: Request): Promise<NextResponse> {
 }
 
 export async function DELETE(request: Request): Promise<NextResponse> {
-  const authErr = await requireConsoleApiAuth();
+  const authErr = await requireConsoleApiAuth(request);
   if (authErr) return authErr;
 
   try {
-    const parsed = deleteSchema.safeParse(await request.json());
+    const bodyRes = await parseBoundedJson(request);
+    if (!bodyRes.ok) return bodyRes.response;
+    const parsed = deleteSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return NextResponse.json(
         { detail: parsed.error.issues[0]?.message ?? "Invalid delete payload." },

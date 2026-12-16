@@ -63,7 +63,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 setToasts((prev) => prev.filter((item) => item.id !== toast.id))
               }
               aria-label="Dismiss notification"
-              className="text-zinc-500 hover:text-zinc-200"
+              className="text-zinc-400 hover:text-zinc-200"
             >
               <X className="h-3.5 w-3.5" />
             </button>

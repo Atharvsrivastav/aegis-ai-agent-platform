@@ -112,7 +112,7 @@ export default async function EvaluationRunDetailPage({
                       run:{truncateId(res.agent_run_id)}
                     </Link>
                   ) : (
-                    <span className="text-zinc-500">not executed</span>
+                    <span className="text-zinc-400">not executed</span>
                   )}
                   {res.trace_id ? (
                     <Link

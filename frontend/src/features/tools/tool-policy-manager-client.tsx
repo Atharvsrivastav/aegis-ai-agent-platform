@@ -40,12 +40,11 @@ export function ToolPolicyManagerClient({
           is_active: true,
           max_calls_per_run: Number(maxCalls),
           argument_constraints: {
-            allowed_keys: [],
             blocked_substrings: blockedSubstrings
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean),
-            max_string_length: 1000,
+            max_arg_bytes: 4096,
           },
         }),
       });

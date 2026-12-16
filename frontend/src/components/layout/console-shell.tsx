@@ -68,7 +68,7 @@ export function ConsoleShell({
                 <p className="truncate text-sm font-semibold tracking-tight text-zinc-100">
                   AEGIS
                 </p>
-                <p className="truncate text-[10px] text-zinc-500">Agent Reliability</p>
+                <p className="truncate text-[10px] text-zinc-400">Agent Reliability</p>
               </div>
             ) : null}
           </Link>
@@ -137,11 +137,11 @@ export function ConsoleShell({
         {!collapsed ? (
           <div className="rounded-md border border-zinc-800/80 bg-[#09090b] p-2.5 text-[11px]">
             <div className="flex items-center justify-between">
-              <span className="text-zinc-500">Backend API</span>
+              <span className="text-zinc-400">Backend API</span>
               <StatusBadge status={backendStatus} />
             </div>
             <div className="mt-1.5 flex items-center justify-between">
-              <span className="text-zinc-500">Env</span>
+              <span className="text-zinc-400">Env</span>
               <span className="font-mono text-zinc-300">{environment}</span>
             </div>
           </div>
@@ -197,7 +197,7 @@ export function ConsoleShell({
               <Menu className="h-4 w-4" />
             </button>
             <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-xs">
-              <Link href="/overview" className="text-zinc-500 hover:text-zinc-300">
+              <Link href="/overview" className="text-zinc-400 hover:text-zinc-300">
                 AEGIS
               </Link>
               {segments.map((seg, idx) => {

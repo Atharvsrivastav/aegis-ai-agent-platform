@@ -78,7 +78,7 @@ export default async function CostsPage() {
                 <p className="mt-1 font-mono text-base font-semibold text-zinc-100">
                   {formatEstimatedCost(ccy.total_estimated_cost, ccy.currency)}
                 </p>
-                <p className="mt-1 text-zinc-500">
+                <p className="mt-1 text-zinc-400">
                   {ccy.priced_successful_executions} priced successful · avg{" "}
                   {formatEstimatedCost(
                     ccy.cost_per_priced_successful_execution,

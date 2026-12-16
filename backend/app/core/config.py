@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     job_retry_base_delay_seconds: float = Field(default=2.0, gt=0.0, le=300.0)
     job_retry_max_delay_seconds: float = Field(default=60.0, gt=1.0, le=3600.0)
 
+    # Console login rate limiting (PostgreSQL-backed)
+    console_login_max_attempts: int = Field(default=5, ge=1, le=100)
+    console_login_window_seconds: int = Field(default=60, ge=5, le=3600)
+
     @model_validator(mode="after")
     def validate_non_dev_database_url(self) -> Self:
         """Prevent staging/production deployments from using insecure defaults."""

@@ -13,7 +13,7 @@ export function EmptyState({
 }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-[#111114] px-6 py-12 text-center">
-      <Icon className="mb-3 h-7 w-7 text-zinc-500" />
+      <Icon className="mb-3 h-7 w-7 text-zinc-400" />
       <h3 className="text-sm font-medium text-zinc-200">{title}</h3>
       <p className="mt-1 max-w-md text-xs text-zinc-400">{description}</p>
       {action ? <div className="mt-4">{action}</div> : null}

@@ -67,6 +67,7 @@ export default async function JobsPage({
         <div>
           <label className="block text-[11px] text-zinc-400">Status</label>
           <select
+            aria-label="Filter by job status"
             name="status"
             defaultValue={sp.status ?? ""}
             className="mt-1 rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-200"
@@ -85,6 +86,7 @@ export default async function JobsPage({
         <div>
           <label className="block text-[11px] text-zinc-400">Job Type</label>
           <select
+            aria-label="Filter by job type"
             name="job_type"
             defaultValue={sp.job_type ?? ""}
             className="mt-1 rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-200"

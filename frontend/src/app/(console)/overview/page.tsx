@@ -100,7 +100,7 @@ export default async function OverviewPage() {
             <Server className="h-4 w-4 text-zinc-400" />
             <div>
               <p className="text-xs font-medium text-zinc-200">API Liveness</p>
-              <p className="text-[11px] text-zinc-500">/health</p>
+              <p className="text-[11px] text-zinc-400">/health</p>
             </div>
           </div>
           <StatusBadge status={healthRes.data?.status ?? "unavailable"} />
@@ -111,7 +111,7 @@ export default async function OverviewPage() {
             <Activity className="h-4 w-4 text-zinc-400" />
             <div>
               <p className="text-xs font-medium text-zinc-200">Database Readiness</p>
-              <p className="text-[11px] text-zinc-500">/ready</p>
+              <p className="text-[11px] text-zinc-400">/ready</p>
             </div>
           </div>
           <StatusBadge status={readyRes.data?.checks.database ?? "unavailable"} />
@@ -122,7 +122,7 @@ export default async function OverviewPage() {
             <Cpu className="h-4 w-4 text-zinc-400" />
             <div>
               <p className="text-xs font-medium text-zinc-200">Orchestration Fleet</p>
-              <p className="text-[11px] text-zinc-500">
+              <p className="text-[11px] text-zinc-400">
                 {orchRes.data
                   ? `${orchRes.data.healthy_workers} healthy worker(s)`
                   : "/health/orchestration"}
@@ -236,7 +236,7 @@ export default async function OverviewPage() {
               </div>
             </dl>
           ) : (
-            <p className="text-xs text-zinc-500">Job queue metrics unavailable.</p>
+            <p className="text-xs text-zinc-400">Job queue metrics unavailable.</p>
           )}
         </div>
       </div>
@@ -304,7 +304,7 @@ export default async function OverviewPage() {
                     <p className="font-mono text-zinc-200">
                       run:{truncateId(fail.run_id)} · {fail.error_category ?? "failed"}
                     </p>
-                    <p className="text-[11px] text-zinc-500">
+                    <p className="text-[11px] text-zinc-400">
                       {formatDateTime(fail.created_at)}
                     </p>
                   </div>

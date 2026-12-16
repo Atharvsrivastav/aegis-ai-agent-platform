@@ -1,7 +1,12 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { updateAgent } from "@/lib/api/agents.api";
-import { handleBffError, requireConsoleApiAuth } from "@/lib/auth/bff";
+import {
+  handleBffError,
+  parseBoundedJson,
+  requireConsoleApiAuth,
+  validateUuidParam,
+} from "@/lib/auth/bff";
 
 const updateAgentSchema = z.object({
   description: z.string().max(2000).nullable().optional(),
@@ -23,12 +28,16 @@ export async function PATCH(
   request: Request,
   context: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
-  const authErr = await requireConsoleApiAuth();
+  const authErr = await requireConsoleApiAuth(request);
   if (authErr) return authErr;
 
   try {
     const { id } = await context.params;
-    const parsed = updateAgentSchema.safeParse(await request.json());
+    const uuidErr = validateUuidParam(id);
+    if (uuidErr) return uuidErr;
+    const bodyRes = await parseBoundedJson(request);
+    if (!bodyRes.ok) return bodyRes.response;
+    const parsed = updateAgentSchema.safeParse(bodyRes.data);
     if (!parsed.success) {
       return NextResponse.json(
         { detail: parsed.error.issues[0]?.message ?? "Invalid update payload." },

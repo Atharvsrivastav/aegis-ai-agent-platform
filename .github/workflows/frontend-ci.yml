@@ -10,12 +10,28 @@ on:
     branches: [main, master]
     paths:
       - "frontend/**"
+      - "backend/**"
       - ".github/workflows/frontend-ci.yml"
 
 jobs:
   frontend-ci:
-    name: Frontend Typecheck, Lint, Test & Build
+    name: Frontend Typecheck, Lint, Test, Build & Playwright E2E
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16-alpine
+        env:
+          POSTGRES_USER: aegis
+          POSTGRES_PASSWORD: aegis_ci_password
+          POSTGRES_DB: aegis_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U aegis -d aegis_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
 
     defaults:
       run:
@@ -32,7 +48,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: "frontend/package-lock.json"
 
-      - name: Install dependencies
+      - name: Install frontend dependencies
         run: npm ci
 
       - name: Run TypeScript check
@@ -46,3 +62,72 @@ jobs:
 
       - name: Run Next.js production build
         run: npm run build
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Install Playwright Chromium browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E against FastAPI + PostgreSQL 16
+        working-directory: .
+        env:
+          APP_ENV: development
+          DATABASE_URL: postgresql+psycopg://aegis:aegis_ci_password@localhost:5432/aegis_e2e
+          API_KEY: aegis-ci-e2e-backend-key-1234567890
+          AEGIS_BACKEND_URL: http://127.0.0.1:18000
+          AEGIS_API_KEY: aegis-ci-e2e-backend-key-1234567890
+          AEGIS_CONSOLE_ACCESS_SECRET: aegis-ci-e2e-passphrase-1234567890
+          AEGIS_COOKIE_SECURE: "false"
+          E2E_OPERATOR_PASSPHRASE: aegis-ci-e2e-passphrase-1234567890
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:13000
+          PYDANTIC_AI_NO_BANNER: "1"
+        run: |
+          set -euo pipefail
+          cd backend
+          uv run --no-sync alembic upgrade head
+          uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 18000 &
+          BACKEND_PID=$!
+          trap "kill $BACKEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18000/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          cd ../frontend
+          npx next start -H 127.0.0.1 -p 13000 &
+          FRONTEND_PID=$!
+          trap "kill $FRONTEND_PID $BACKEND_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:13000/login >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          npx playwright test
+
+      - name: Upload Playwright report and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-playwright-e2e
+          path: |
+            frontend/playwright-report
+            docs/screenshots/m6-1
+          retention-days: 7

@@ -89,13 +89,13 @@ export function AgentsRegistryClient({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-1 flex-wrap items-center gap-2">
           <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
-            <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-zinc-500" />
+            <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-zinc-400" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search agents or models..."
-              className="w-full rounded-md border border-zinc-800 bg-[#111114] py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-indigo-500 focus:outline-none"
+              className="w-full rounded-md border border-zinc-800 bg-[#111114] py-1.5 pr-3 pl-8 text-xs text-zinc-100 placeholder:text-zinc-400 focus:border-indigo-500 focus:outline-none"
             />
           </div>
           <select
@@ -131,7 +131,7 @@ export function AgentsRegistryClient({
               <label className="block text-xs text-zinc-400">Name</label>
               <input
                 required
-                pattern="^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+                pattern="^[a-zA-Z0-9][a-zA-Z0-9._\-]*$"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="support-triage-agent"
@@ -268,7 +268,7 @@ export function AgentsRegistryClient({
                     >
                       {agent.name}
                     </Link>
-                    <p className="font-mono text-[11px] text-zinc-500">
+                    <p className="font-mono text-[11px] text-zinc-400">
                       {truncateId(agent.id)}
                     </p>
                   </td>

@@ -127,7 +127,7 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000` and sign in with `AEGIS_CONSOLE_ACCESS_SECRET` (see [Frontend Development Guide](docs/frontend-development.md)).
+Open `http://localhost:3000` and sign in with `AEGIS_CONSOLE_ACCESS_SECRET` (see [Frontend Development Guide](docs/frontend-development.md) and [M6.1 Verification Report](docs/m6-1-verification-report.md)). Console login enforces PostgreSQL-backed rate limiting (`0010_console_auth_state`), server-side session revocation, and `Origin`/`Host` CSRF protection.
 
 Verify the endpoints:
 - `GET http://localhost:8000/health` — Service liveness information

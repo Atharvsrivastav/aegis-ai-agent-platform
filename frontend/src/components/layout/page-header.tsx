@@ -45,7 +45,7 @@ export function MetricCard({
       </p>
       <p className="mt-1.5 font-mono text-xl font-semibold text-zinc-100">{value}</p>
       {sublabel ? (
-        <p className="mt-1 text-xs text-zinc-500">{sublabel}</p>
+        <p className="mt-1 text-xs text-zinc-400">{sublabel}</p>
       ) : null}
     </div>
   );

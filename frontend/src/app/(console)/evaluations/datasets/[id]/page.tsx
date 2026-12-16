@@ -59,7 +59,7 @@ export default async function DatasetDetailPage({
                 <span className="font-mono font-medium text-indigo-300">
                   {c.case_key}
                 </span>
-                <span className="font-mono text-[11px] text-zinc-500">{c.id}</span>
+                <span className="font-mono text-[11px] text-zinc-400">{c.id}</span>
               </div>
               <p className="mt-1.5 text-zinc-200">{c.input_prompt}</p>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">

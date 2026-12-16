@@ -42,4 +42,4 @@
 - [x] Next.js App Router, TypeScript strict mode, Tailwind CSS, dark-first operator UI ([ADR-0011](adr/0011-web-console-architecture.md))
 - [x] Server-side BFF `X-API-Key` isolation and HMAC-signed `HttpOnly` operator session gate (`/login`)
 - [x] Implemented all operational views: `/overview`, `/agents`, `/executions`, `/traces`, `/evaluations`, `/tools`, `/jobs`, `/jobs/workers`, `/costs`, and `/settings`
-- [x] Added `PATCH /api/v1/agents/{agent_id}`, Vitest unit/security tests, live FastAPI+Next.js E2E verification, and `frontend-ci.yml`
+- [x] **M6.1 Security Hardening & Browser E2E Verification** ([ADR-0012](adr/0012-console-security-hardening.md), [Verification Report](m6-1-verification-report.md)): PostgreSQL-backed login rate limiting (`429` + `Retry-After`), server-side `console_sessions` revocation (`0010_console_auth_state`), `Origin`/`Host` CSRF + bounded JSON BFF validation, real-browser Playwright E2E, responsive viewports, and `@axe-core/playwright` WCAG 2.1 AA verification

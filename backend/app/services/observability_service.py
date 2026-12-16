@@ -12,6 +12,7 @@ from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
 from app.schemas.observability import (
     CostBreakdownItem,
     CostSummaryResponse,
+    CurrencyCostSummary,
     ObservabilityHealthResponse,
     ReliabilityMetricsResponse,
 )
@@ -67,6 +68,67 @@ def _percentile(sorted_values: list[float], pct: float) -> float | None:
     return round(interpolated, 3)
 
 
+def _compute_costs_by_currency(
+    db: Session,
+    *,
+    start_date: datetime | None = None,
+    end_date: datetime | None = None,
+    agent_id: uuid.UUID | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    status: str | None = None,
+) -> list[CurrencyCostSummary]:
+    """Aggregate priced execution costs grouped strictly by currency."""
+    stmt = (
+        select(
+            ExecutionTrace.currency,
+            func.count(ExecutionTrace.id),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (ExecutionTrace.status == "completed", 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.sum(ExecutionTrace.total_estimated_cost),
+        )
+        .where(ExecutionTrace.total_estimated_cost.is_not(None))
+        .group_by(ExecutionTrace.currency)
+        .order_by(ExecutionTrace.currency.asc())
+    )
+    stmt = _apply_trace_filters(
+        stmt,
+        start_date=start_date,
+        end_date=end_date,
+        agent_id=agent_id,
+        provider=provider,
+        model=model,
+        status=status,
+    )
+    summaries: list[CurrencyCostSummary] = []
+    for row in db.execute(stmt).all():
+        priced_count = int(row[1] or 0)
+        priced_success_count = int(row[2] or 0)
+        total_cost = Decimal(str(row[3])).quantize(_QUANTIZE_6)
+        per_priced_success = (
+            (total_cost / Decimal(priced_success_count)).quantize(_QUANTIZE_6)
+            if priced_success_count > 0
+            else None
+        )
+        summaries.append(
+            CurrencyCostSummary(
+                currency=str(row[0]),
+                priced_executions=priced_count,
+                priced_successful_executions=priced_success_count,
+                total_estimated_cost=total_cost,
+                cost_per_priced_successful_execution=per_priced_success,
+            )
+        )
+    return summaries
+
+
 def compute_reliability_metrics(
     db: Session,
     *,
@@ -77,7 +139,7 @@ def compute_reliability_metrics(
     model: str | None = None,
     status: str | None = None,
 ) -> ReliabilityMetricsResponse:
-    """Aggregate reliability, latency, token, and cost metrics from ExecutionTrace."""
+    """Aggregate reliability, latency, token, and currency-safe cost metrics."""
     agg_stmt = select(
         func.count(ExecutionTrace.id),
         func.coalesce(
@@ -109,7 +171,19 @@ def compute_reliability_metrics(
             ),
             0,
         ),
-        func.sum(ExecutionTrace.total_estimated_cost),
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        (ExecutionTrace.status == "completed")
+                        & (ExecutionTrace.total_estimated_cost.is_not(None)),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        ),
     )
     agg_stmt = _apply_trace_filters(
         agg_stmt,
@@ -130,7 +204,7 @@ def compute_reliability_metrics(
     total_tokens = int(row[5] or 0)
     avg_tokens_raw = row[6]
     priced_executions = int(row[7] or 0)
-    total_cost_raw = row[8]
+    priced_successful_executions = int(row[8] or 0)
 
     if total_executions == 0:
         return ReliabilityMetricsResponse(
@@ -143,6 +217,7 @@ def compute_reliability_metrics(
             total_tokens=0,
             priced_executions=0,
             unpriced_executions=0,
+            priced_successful_executions=0,
         )
 
     durations_stmt = select(ExecutionTrace.duration_ms).order_by(
@@ -159,16 +234,16 @@ def compute_reliability_metrics(
     )
     sorted_durations = [float(val) for val in db.scalars(durations_stmt).all()]
 
-    total_estimated_cost: Decimal | None = (
-        Decimal(str(total_cost_raw)).quantize(_QUANTIZE_6)
-        if total_cost_raw is not None
-        else None
+    costs_by_currency = _compute_costs_by_currency(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        agent_id=agent_id,
+        provider=provider,
+        model=model,
+        status=status,
     )
-    cost_per_success: Decimal | None = None
-    if total_estimated_cost is not None and successful_executions > 0:
-        cost_per_success = (
-            total_estimated_cost / Decimal(successful_executions)
-        ).quantize(_QUANTIZE_6)
+    single_currency = costs_by_currency[0] if len(costs_by_currency) == 1 else None
 
     return ReliabilityMetricsResponse(
         total_executions=total_executions,
@@ -188,8 +263,17 @@ def compute_reliability_metrics(
         else None,
         priced_executions=priced_executions,
         unpriced_executions=total_executions - priced_executions,
-        total_estimated_cost=total_estimated_cost,
-        cost_per_successful_execution=cost_per_success,
+        priced_successful_executions=priced_successful_executions,
+        costs_by_currency=costs_by_currency,
+        total_estimated_cost=(
+            single_currency.total_estimated_cost if single_currency else None
+        ),
+        cost_per_priced_successful_execution=(
+            single_currency.cost_per_priced_successful_execution
+            if single_currency
+            else None
+        ),
+        currency=single_currency.currency if single_currency else None,
     )
 
 
@@ -323,7 +407,6 @@ def get_cost_summary(
     rows = db.execute(stmt).all()
 
     items: list[CostBreakdownItem] = []
-    grand_total_cost: Decimal | None = None
     grand_total_tokens = 0
     grand_priced = 0
     grand_unpriced = 0
@@ -352,19 +435,27 @@ def get_cost_summary(
         grand_total_tokens += total_tok
         grand_priced += priced_count
         grand_unpriced += run_count - priced_count
-        if row_cost is not None:
-            grand_total_cost = (
-                row_cost
-                if grand_total_cost is None
-                else (grand_total_cost + row_cost).quantize(_QUANTIZE_6)
-            )
+
+    totals_by_currency = _compute_costs_by_currency(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        agent_id=agent_id,
+        provider=provider,
+        model=model,
+    )
+    single_currency = totals_by_currency[0] if len(totals_by_currency) == 1 else None
 
     return CostSummaryResponse(
         items=items,
-        total_estimated_cost=grand_total_cost,
+        totals_by_currency=totals_by_currency,
+        total_estimated_cost=(
+            single_currency.total_estimated_cost if single_currency else None
+        ),
         total_tokens=grand_total_tokens,
         priced_executions=grand_priced,
         unpriced_executions=grand_unpriced,
+        currency=single_currency.currency if single_currency else None,
     )
 
 

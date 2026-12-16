@@ -70,8 +70,18 @@ class ObservabilityRunListResponse(BaseModel):
     offset: int = Field(ge=0)
 
 
+class CurrencyCostSummary(BaseModel):
+    """Partial cost aggregation scoped to a single currency."""
+
+    currency: str
+    priced_executions: int = Field(ge=0)
+    priced_successful_executions: int = Field(ge=0)
+    total_estimated_cost: Decimal
+    cost_per_priced_successful_execution: Decimal | None = None
+
+
 class ReliabilityMetricsResponse(BaseModel):
-    """Aggregated reliability, latency, token, and cost metrics."""
+    """Aggregated reliability, latency, token, and currency-safe cost metrics."""
 
     total_executions: int = Field(ge=0)
     successful_executions: int = Field(ge=0)
@@ -86,9 +96,11 @@ class ReliabilityMetricsResponse(BaseModel):
     avg_tokens_per_execution: float | None = None
     priced_executions: int = Field(ge=0)
     unpriced_executions: int = Field(ge=0)
+    priced_successful_executions: int = Field(ge=0)
+    costs_by_currency: list[CurrencyCostSummary] = Field(default_factory=list)
     total_estimated_cost: Decimal | None = None
-    cost_per_successful_execution: Decimal | None = None
-    currency: str = "USD"
+    cost_per_priced_successful_execution: Decimal | None = None
+    currency: str | None = None
 
 
 class CostBreakdownItem(BaseModel):
@@ -107,14 +119,15 @@ class CostBreakdownItem(BaseModel):
 
 
 class CostSummaryResponse(BaseModel):
-    """Aggregated cost intelligence breakdown."""
+    """Aggregated currency-safe cost intelligence breakdown."""
 
     items: list[CostBreakdownItem]
+    totals_by_currency: list[CurrencyCostSummary] = Field(default_factory=list)
     total_estimated_cost: Decimal | None = None
     total_tokens: int = Field(ge=0)
     priced_executions: int = Field(ge=0)
     unpriced_executions: int = Field(ge=0)
-    currency: str = "USD"
+    currency: str | None = None
 
 
 class ObservabilityHealthResponse(BaseModel):

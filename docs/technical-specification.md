@@ -175,14 +175,16 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 
 ### Cost Accounting & Pricing Limitations
 - The `test` provider records deterministic `0.000000` USD (`pricing_source="test_deterministic"`, `pricing_version="test-v1"`).
-- Live providers (`openai`, `anthropic`) look up the latest active `ModelPricing` row by `(provider, model_name)` ordered by `effective_from DESC`. If no row exists, cost fields remain `null` (estimated costs are never fabricated and are distinct from actual provider billing).
+- Live providers (`openai`, `anthropic`) look up the latest active `ModelPricing` row by `(provider, model_name)` where `effective_from <= calculation_timestamp` ordered by `effective_from DESC`. Future-dated pricing rules are excluded. If no active effective row exists, cost fields remain `null` (estimated costs are never fabricated and are distinct from actual provider billing).
 - Traces snapshot `pricing_version`, `pricing_source`, `estimated_input_cost`, `estimated_output_cost`, and `total_estimated_cost` at execution time.
+- Aggregations (`overview`, `agents/{agent_id}/metrics`, `costs`) never sum across different currencies: `costs_by_currency` and `totals_by_currency` report partial cost totals per currency. Top-level `total_estimated_cost` and `currency` are populated only when all priced runs share a single currency (`None` otherwise).
 
 ### Reliability Metrics Formulas
 - `success_rate = successful_executions / total_executions` (`0.0` if `total_executions == 0`)
 - `failure_rate = failed_executions / total_executions` (where `failed_executions` includes `failed` and `timed_out`)
 - `p50_latency_ms` & `p95_latency_ms`: linear interpolation on sorted `duration_ms` (`None` on empty dataset)
-- `cost_per_successful_execution = total_estimated_cost / successful_executions` (`None` if unpriced or 0 successes)
+- `priced_successful_executions`: count of executions with `status == "completed"` and non-null `total_estimated_cost`
+- `cost_per_priced_successful_execution = total_estimated_cost / priced_successful_executions` (per currency; `None` if `priced_successful_executions == 0`)
 
 ### Observability Endpoints (`/api/v1/observability`, `X-API-Key` required)
 - `GET /api/v1/observability/overview` — Platform reliability, latency, token, and cost metrics (filterable by `start_date`, `end_date`, `agent_id`, `provider`, `model`, `status`)

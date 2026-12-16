@@ -226,6 +226,52 @@ def test_versioned_pricing_unknown_models_and_historical_preservation(
             assert c_v2.pricing_version == "2026-12-v2"
             assert c_v2.total_estimated_cost == Decimal("0.900000")
 
+            # Future-dated pricing rule must be excluded until effective_from <= now
+            p_future = ModelPricing(
+                provider="openai",
+                model_name="gpt-4o-mini",
+                pricing_version="2027-01-future",
+                pricing_source="configured_catalog",
+                input_cost_per_1m_tokens=Decimal("9.990000"),
+                output_cost_per_1m_tokens=Decimal("9.990000"),
+                effective_from=datetime.now(UTC) + timedelta(days=7),
+            )
+            db.add(p_future)
+            db.commit()
+
+            c_now = calculate_cost_for_execution(
+                db,
+                provider="openai",
+                model_name="gpt-4o-mini",
+                input_tokens=1_000_000,
+                output_tokens=500_000,
+            )
+            assert c_now.pricing_version == "2026-12-v2"
+            assert c_now.total_estimated_cost == Decimal("0.900000")
+
+            # Model with ONLY a future-dated pricing rule returns null cost
+            p_only_future = ModelPricing(
+                provider="anthropic",
+                model_name="claude-future",
+                pricing_version="2027-01-v1",
+                pricing_source="configured_catalog",
+                input_cost_per_1m_tokens=Decimal("3.000000"),
+                output_cost_per_1m_tokens=Decimal("15.000000"),
+                effective_from=datetime.now(UTC) + timedelta(days=2),
+            )
+            db.add(p_only_future)
+            db.commit()
+
+            c_future_only = calculate_cost_for_execution(
+                db,
+                provider="anthropic",
+                model_name="claude-future",
+                input_tokens=1000,
+                output_tokens=1000,
+            )
+            assert c_future_only.total_estimated_cost is None
+            assert c_future_only.pricing_version is None
+
 
 def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
     test_settings: Settings,
@@ -310,7 +356,12 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
         assert metrics["avg_tokens_per_execution"] == 30.0
         assert metrics["priced_executions"] == 3
         assert metrics["unpriced_executions"] == 2
+        assert metrics["priced_successful_executions"] == 2
         assert metrics["total_estimated_cost"] == "0.350000"
+        # 0.350000 / 2 priced_successful_executions = 0.175000 (not diluted by unpriced)
+        assert metrics["cost_per_priced_successful_execution"] == "0.175000"
+        assert metrics["currency"] == "USD"
+        assert len(metrics["costs_by_currency"]) == 1
 
         # Date-range filtering: only last 2 items (index 3 and 4 -> 40ms, 100ms)
         start = (now - timedelta(hours=2, minutes=30)).isoformat()
@@ -342,3 +393,87 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
         assert cost_resp["total_estimated_cost"] == "0.350000"
         assert cost_resp["priced_executions"] == 3
         assert cost_resp["unpriced_executions"] == 2
+        assert cost_resp["currency"] == "USD"
+        assert len(cost_resp["totals_by_currency"]) == 1
+
+
+def test_multi_currency_costs_never_summed_together(
+    test_settings: Settings,
+) -> None:
+    """Overview and cost summary must separate totals by currency without mixing."""
+    app = create_app(test_settings)
+    with TestClient(app) as client:
+        client.headers.update({"X-API-Key": "test-aegis-api-key"})
+        Base.metadata.create_all(bind=app.state.engine)
+        sf = app.state.session_factory
+        now = datetime.now(UTC)
+
+        with sf() as db:
+            agent = AgentDefinition(
+                name="multi-ccy-agent",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Prompt",
+                configuration={},
+            )
+            db.add(agent)
+            db.commit()
+            db.refresh(agent)
+
+            entries = [
+                ("USD", Decimal("1.250000"), "completed"),
+                ("EUR", Decimal("2.500000"), "completed"),
+                ("EUR", Decimal("0.500000"), "failed"),
+            ]
+            for idx, (ccy, cost, st) in enumerate(entries):
+                run = AgentRun(
+                    agent_id=agent.id,
+                    status=st,
+                    input={"prompt": f"ccy-{idx}"},
+                    created_at=now,
+                )
+                db.add(run)
+                db.flush()
+                db.add(
+                    ExecutionTrace(
+                        trace_id=f"ccy{idx:029x}",
+                        run_id=run.id,
+                        agent_id=agent.id,
+                        provider="openai",
+                        model="gpt-4o-mini",
+                        status=st,
+                        started_at=now,
+                        ended_at=now,
+                        duration_ms=10.0,
+                        input_tokens=100,
+                        output_tokens=50,
+                        total_tokens=150,
+                        pricing_version="v1",
+                        total_estimated_cost=cost,
+                        currency=ccy,
+                        metadata_={},
+                    )
+                )
+            db.commit()
+
+        overview = client.get("/api/v1/observability/overview").json()
+        # Top-level single-currency fields must be None when multiple currencies exist
+        assert overview["total_estimated_cost"] is None
+        assert overview["cost_per_priced_successful_execution"] is None
+        assert overview["currency"] is None
+
+        by_ccy = {c["currency"]: c for c in overview["costs_by_currency"]}
+        assert set(by_ccy.keys()) == {"EUR", "USD"}
+        assert by_ccy["USD"]["total_estimated_cost"] == "1.250000"
+        assert by_ccy["USD"]["priced_successful_executions"] == 1
+        assert by_ccy["USD"]["cost_per_priced_successful_execution"] == "1.250000"
+        assert by_ccy["EUR"]["total_estimated_cost"] == "3.000000"
+        assert by_ccy["EUR"]["priced_successful_executions"] == 1
+        assert by_ccy["EUR"]["cost_per_priced_successful_execution"] == "3.000000"
+
+        costs = client.get("/api/v1/observability/costs").json()
+        assert costs["total_estimated_cost"] is None
+        assert costs["currency"] is None
+        cost_ccy = {c["currency"]: c for c in costs["totals_by_currency"]}
+        assert cost_ccy["USD"]["total_estimated_cost"] == "1.250000"
+        assert cost_ccy["EUR"]["total_estimated_cost"] == "3.000000"

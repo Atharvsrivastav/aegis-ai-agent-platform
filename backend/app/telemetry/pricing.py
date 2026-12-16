@@ -1,5 +1,6 @@
 """Versioned model pricing lookup and cost calculation."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel
@@ -30,6 +31,7 @@ def calculate_cost_for_execution(
     model_name: str,
     input_tokens: int,
     output_tokens: int,
+    as_of: datetime | None = None,
 ) -> CostBreakdown:
     """Calculate estimated cost using active versioned pricing, or return nulls."""
     if provider == "test":
@@ -43,12 +45,14 @@ def calculate_cost_for_execution(
             currency="USD",
         )
 
+    effective_at = as_of or datetime.now(UTC)
     pricing = db.scalar(
         select(ModelPricing)
         .where(
             ModelPricing.provider == provider,
             ModelPricing.model_name == model_name,
             ModelPricing.is_active.is_(True),
+            ModelPricing.effective_from <= effective_at,
         )
         .order_by(
             ModelPricing.effective_from.desc(),

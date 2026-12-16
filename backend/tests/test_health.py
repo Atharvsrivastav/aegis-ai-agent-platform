@@ -73,13 +73,14 @@ def test_settings_rejects_invalid_environment() -> None:
         Settings.model_validate({"environment": "invalid"})
 
 
-def test_production_rejects_default_dev_database_url() -> None:
+def test_production_rejects_default_dev_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     """Staging and production must reject the default local dev database URL."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     with pytest.raises(ValidationError, match="DATABASE_URL"):
-        Settings(environment="production", debug=False)
+        Settings(_env_file=None, environment="production", debug=False)
 
     with pytest.raises(ValidationError, match="DATABASE_URL"):
-        Settings(environment="staging", debug=False)
+        Settings(_env_file=None, environment="staging", debug=False)
 
 
 def test_production_disables_openapi_docs_and_debug() -> None:

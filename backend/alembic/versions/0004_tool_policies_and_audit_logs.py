@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 # revision identifiers, used by Alembic.
-revision: str = "0004_tool_policies_and_audit_logs"
+revision: str = "0004_tool_policies_audit"
 down_revision: str | Sequence[str] | None = "0003_observability_and_pricing"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

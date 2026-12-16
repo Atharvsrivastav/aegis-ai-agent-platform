@@ -236,6 +236,10 @@ def test_postgres_agent_and_run_persistence(
             with engine.begin() as conn:
                 if run_id is not None:
                     conn.execute(
+                        text("DELETE FROM execution_traces WHERE run_id = :rid"),
+                        {"rid": run_id},
+                    )
+                    conn.execute(
                         text("DELETE FROM agent_runs WHERE id = :rid"),
                         {"rid": run_id},
                     )

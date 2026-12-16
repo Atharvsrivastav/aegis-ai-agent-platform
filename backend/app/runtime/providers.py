@@ -85,6 +85,10 @@ def resolve_model(
 ) -> Model:
     """Resolve a PydanticAI Model instance from provider configuration and env secrets."""
     if provider == "test":
+        if settings.environment in {"staging", "production"}:
+            raise ProviderConfigurationError(
+                "The 'test' model provider is disabled in staging and production."
+            )
         return _build_test_model(model_name, config)
 
     if provider == "openai":

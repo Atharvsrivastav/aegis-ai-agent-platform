@@ -79,8 +79,14 @@ class AgentRunInput(BaseModel):
     @field_validator("context")
     @classmethod
     def validate_context_size(cls, value: dict[str, Any]) -> dict[str, Any]:
-        """Bound serialized context size to prevent oversized payloads."""
-        if len(json.dumps(value)) > 32_000:
+        """Bound serialized UTF-8 byte length deterministically."""
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        if len(serialized.encode("utf-8")) > 32_000:
             raise ValueError("Run context exceeds maximum serialized size of 32000 bytes.")
         return value
 

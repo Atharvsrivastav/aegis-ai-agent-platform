@@ -267,15 +267,82 @@ def test_unauthenticated_and_invalid_api_key_rejected(test_settings: Settings) -
             == 401
         )
         assert (
+            unauth_client.get(f"/api/v1/agents/{uuid.uuid4()}").status_code == 401
+        )
+        assert (
             unauth_client.post(
                 "/api/v1/agents/runs",
                 json={"agent_id": str(uuid.uuid4()), "input": {"prompt": "hi"}},
             ).status_code
             == 401
         )
+        assert (
+            unauth_client.get(f"/api/v1/agents/runs/{uuid.uuid4()}").status_code == 401
+        )
+        assert (
+            unauth_client.get(f"/api/v1/agents/{uuid.uuid4()}/runs").status_code == 401
+        )
 
         bad_headers = {"X-API-Key": "wrong-key"}
         assert unauth_client.get("/api/v1/agents", headers=bad_headers).status_code == 401
+
+
+def test_context_size_validation_counts_utf8_bytes(client: TestClient) -> None:
+    """Multibyte UTF-8 context exceeding 32000 bytes must fail with 422."""
+    agent = client.post("/api/v1/agents", json=_agent_payload("utf8-agent")).json()
+
+    # 8001 * 4-byte emoji = 32004 UTF-8 bytes (< 32000 characters, > 32000 bytes)
+    oversized_resp = client.post(
+        "/api/v1/agents/runs",
+        json={
+            "agent_id": agent["id"],
+            "input": {"prompt": "Check UTF-8", "context": {"data": "🚀" * 8001}},
+        },
+    )
+    assert oversized_resp.status_code == 422
+
+    # 7990 * 4-byte emoji = 31960 UTF-8 bytes + JSON overhead < 32000 bytes
+    ok_resp = client.post(
+        "/api/v1/agents/runs",
+        json={
+            "agent_id": agent["id"],
+            "input": {"prompt": "Check UTF-8", "context": {"data": "🚀" * 7990}},
+        },
+    )
+    assert ok_resp.status_code == 201
+
+
+@pytest.mark.parametrize(
+    ("env_name", "expected_status"),
+    [
+        ("development", 201),
+        ("test", 201),
+        ("staging", 422),
+        ("production", 422),
+    ],
+)
+def test_test_provider_restricted_by_environment(
+    tmp_path: Path,
+    env_name: str,
+    expected_status: int,
+) -> None:
+    """The 'test' provider is allowed in development/test and rejected in staging/prod."""
+    db_path = tmp_path / f"{env_name}.db"
+    settings = Settings(
+        _env_file=None,
+        environment=env_name,
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        api_key=SecretStr("env-test-api-key"),
+    )
+    app = create_app(settings)
+    with TestClient(app) as env_client:
+        env_client.headers.update({"X-API-Key": "env-test-api-key"})
+        Base.metadata.create_all(bind=app.state.engine)
+        resp = env_client.post(
+            "/api/v1/agents",
+            json=_agent_payload(f"test-prov-{env_name}"),
+        )
+        assert resp.status_code == expected_status
 
 
 def test_unconfigured_api_key_fails_closed_with_503(tmp_path: Path) -> None:

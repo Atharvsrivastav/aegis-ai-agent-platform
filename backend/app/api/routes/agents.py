@@ -47,8 +47,17 @@ router = APIRouter(
 def register_agent(
     payload: AgentCreateRequest,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgentResponse:
     """Create and persist a new AgentDefinition."""
+    if (
+        payload.model_provider == "test"
+        and settings.environment in {"staging", "production"}
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The 'test' model provider is not permitted in staging or production.",
+        )
     try:
         agent = create_agent(db, payload)
     except AgentNameConflictError as exc:

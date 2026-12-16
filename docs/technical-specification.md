@@ -165,7 +165,19 @@ Fetch a persisted `AgentRun` (`200 OK` or `404 Not Found`).
 ### `GET /api/v1/agents/{agent_id}/runs?limit=20&offset=0`
 List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agent_id` does not exist).
 
-## 7. Testing Strategy
+## 7. Security, Key Rotation & Rate Limiting Plan
+
+### Authentication & Key Rotation
+- All `/api/v1/agents*` endpoints require `X-API-Key` validated with constant-time comparison (`secrets.compare_digest`).
+- If `API_KEY` is unset, protected endpoints fail closed with `503 Service Unavailable`. `staging` and `production` reject startup when `API_KEY` or a non-default `DATABASE_URL` is missing.
+- **Rotation Procedure (Single-Key Model)**: Until multi-key / per-tenant RBAC is introduced, rotate `API_KEY` by updating the secret in the deployment secret manager, rolling the backend pods/containers, and updating authorized clients. Never log `API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`.
+- **Deployment Requirements**: Terminate TLS at the ingress/reverse proxy so `X-API-Key` is encrypted in transit; inject all secrets via environment/secret manager; disable `/docs` and `/redoc` (`ENVIRONMENT=production`).
+
+### Rate Limiting Plan (Deferred to Redis Introduction)
+- An in-memory per-process rate limiter is intentionally omitted because it is bypassed across multiple Uvicorn workers or horizontally scaled replicas.
+- When Redis is introduced (per ADR-0002), implement a distributed sliding-window or token-bucket rate limiter (keyed by API key hash / client IP) as a FastAPI dependency on `/api/v1/agents/runs` and `/api/v1/agents`, returning `429 Too Many Requests` with `Retry-After`.
+
+## 8. Testing Strategy
 
 - Tests live in `backend/tests/`.
 - `GET /health` is tested for status code, required fields, and valid ISO-8601 UTC timestamp.

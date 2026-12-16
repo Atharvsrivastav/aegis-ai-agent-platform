@@ -38,6 +38,8 @@
 - [x] **M5.1 Production Readiness & Reliability Hardening** ([ADR-0009](adr/0009-production-deployment-and-reliability.md)): resumable `EvaluationRun` retries, idempotent `AgentRun` retry short-circuit, `worker_heartbeats` (`0008_worker_heartbeats`), `/health/orchestration`, `/api/v1/jobs/workers`, multi-stage `backend/Dockerfile`, and independent-process PostgreSQL 16 E2E tests
 - [x] **M5.2 Evaluation Budget Integrity & Recovery Edge Cases** ([ADR-0010](adr/0010-evaluation-budget-and-recovery-semantics.md)): persistent `EvaluationRun.deadline_at` & `recovery_count` (`0009_eval_deadline_and_recovery`), judge token/deadline pre-checks, non-retryable expired suite deadlines, and deterministic-clock / concurrent PG 16 recovery tests
 
-## Milestone 6: Web Console (Next.js)
-- Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.
-- Build trace timeline viewer, cost analytics, and tool policy management views.
+## Milestone 6: Web Console (Completed)
+- [x] Next.js App Router, TypeScript strict mode, Tailwind CSS, dark-first operator UI ([ADR-0011](adr/0011-web-console-architecture.md))
+- [x] Server-side BFF `X-API-Key` isolation and HMAC-signed `HttpOnly` operator session gate (`/login`)
+- [x] Implemented all operational views: `/overview`, `/agents`, `/executions`, `/traces`, `/evaluations`, `/tools`, `/jobs`, `/jobs/workers`, `/costs`, and `/settings`
+- [x] Added `PATCH /api/v1/agents/{agent_id}`, Vitest unit/security tests, live FastAPI+Next.js E2E verification, and `frontend-ci.yml`

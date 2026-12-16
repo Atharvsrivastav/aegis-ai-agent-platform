@@ -118,6 +118,17 @@ cd backend
 uv run python -m app.orchestration.worker
 ```
 
+### 7. Run the Enterprise Web Console (`frontend/`)
+
+```bash
+cd frontend
+cp .env.example .env.local
+npm ci
+npm run dev
+```
+
+Open `http://localhost:3000` and sign in with `AEGIS_CONSOLE_ACCESS_SECRET` (see [Frontend Development Guide](docs/frontend-development.md)).
+
 Verify the endpoints:
 - `GET http://localhost:8000/health` — Service liveness information
 - `GET http://localhost:8000/ready` — Application and PostgreSQL readiness check

@@ -23,3 +23,10 @@ build/
 # IDEs
 .vscode/
 .idea/
+
+# Frontend
+node_modules/
+.next/
+out/
+coverage/
+*.tsbuildinfo

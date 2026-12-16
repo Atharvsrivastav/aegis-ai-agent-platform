@@ -7,7 +7,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.agent import AgentDefinition
-from app.schemas.agent import AgentCreateRequest
+from app.runtime.schemas import AgentConfiguration
+from app.schemas.agent import AgentCreateRequest, AgentUpdateRequest
 
 
 class AgentNameConflictError(Exception):
@@ -69,3 +70,44 @@ def list_agents(
         ).all()
     )
     return items, total
+
+
+def update_agent(
+    db: Session,
+    agent_id: uuid.UUID,
+    payload: AgentUpdateRequest,
+    *,
+    environment: str,
+) -> AgentDefinition:
+    """Update mutable fields of an AgentDefinition with provider/config validation."""
+    agent = get_agent(db, agent_id)
+    new_provider = payload.model_provider or agent.model_provider
+    if new_provider == "test" and environment in {"staging", "production"}:
+        raise ValueError(
+            "The 'test' model provider is not permitted in staging or production."
+        )
+
+    new_config = (
+        payload.configuration
+        if payload.configuration is not None
+        else AgentConfiguration.model_validate(agent.configuration)
+    )
+    if new_provider != "test" and new_config.test_behavior is not None:
+        raise ValueError(
+            "test_behavior is only supported when model_provider is 'test'."
+        )
+
+    if "description" in payload.model_fields_set:
+        agent.description = payload.description
+    if payload.model_provider is not None:
+        agent.model_provider = payload.model_provider
+    if payload.model_name is not None:
+        agent.model_name = payload.model_name
+    if payload.system_prompt is not None:
+        agent.system_prompt = payload.system_prompt
+    if payload.configuration is not None:
+        agent.configuration = new_config.model_dump(mode="json")
+
+    db.commit()
+    db.refresh(agent)
+    return agent

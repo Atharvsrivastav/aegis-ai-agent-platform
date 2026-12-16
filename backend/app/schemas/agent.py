@@ -59,6 +59,18 @@ class AgentResponse(BaseModel):
     updated_at: datetime
 
 
+class AgentUpdateRequest(BaseModel):
+    """Partial update payload for an existing AgentDefinition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: str | None = Field(default=None, max_length=2000)
+    model_provider: ModelProvider | None = None
+    model_name: str | None = Field(default=None, min_length=1, max_length=120)
+    system_prompt: str | None = Field(default=None, min_length=1, max_length=16000)
+    configuration: AgentConfiguration | None = None
+
+
 class AgentListResponse(BaseModel):
     """Paginated list of AgentDefinitions."""
 

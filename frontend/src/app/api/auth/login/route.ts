@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { aegisFetch } from "@/lib/api/client";
+import { AegisApiError, aegisFetch } from "@/lib/api/client";
 import { parseBoundedJson } from "@/lib/auth/bff";
 import {
   isTrustedProxyEnabled,
@@ -10,17 +10,18 @@ import {
 import {
   createSessionToken,
   hashClientIp,
+  hashSessionId,
   isConsoleAuthConfigured,
-  persistServerSession,
   SESSION_COOKIE_NAME,
   SESSION_TTL_SECONDS,
-  verifyOperatorPassphrase,
+  type UserAuthSession,
 } from "@/lib/auth/session";
 
 const MAX_LOGIN_BODY_BYTES = 4096;
 
 const loginSchema = z.object({
-  passphrase: z.string().min(1).max(512),
+  email: z.string().email().max(320),
+  password: z.string().min(1).max(128),
 });
 
 function shouldSetSecureCookie(request: Request): boolean {
@@ -49,46 +50,63 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   const parsed = loginSchema.safeParse(bodyRes.data);
   if (!parsed.success) {
-    return NextResponse.json({ detail: "Passphrase is required." }, { status: 422 });
-  }
-
-  const clientHash = hashClientIp(resolveClientIp(request));
-  const passphraseOk = verifyOperatorPassphrase(parsed.data.passphrase);
-
-  const rateRes = await aegisFetch<{
-    allowed: boolean;
-    retry_after_seconds: number;
-    remaining_attempts: number;
-  }>("/api/v1/console-auth/login-attempt", {
-    method: "POST",
-    body: { client_hash: clientHash, succeeded: passphraseOk },
-    timeoutMs: 5_000,
-  });
-
-  if (!rateRes.allowed) {
     return NextResponse.json(
-      { detail: "Too many failed login attempts. Try again later." },
-      {
-        status: 429,
-        headers: { "Retry-After": String(Math.max(1, rateRes.retry_after_seconds)) },
-      },
+      { detail: "Valid email and password are required." },
+      { status: 422 },
     );
   }
 
-  if (!passphraseOk) {
-    return NextResponse.json({ detail: "Invalid operator credentials." }, { status: 401 });
+  const clientHash = hashClientIp(resolveClientIp(request));
+  const { token, jti } = createSessionToken();
+  const sessionHash = hashSessionId(jti);
+
+  try {
+    const authRes = await aegisFetch<UserAuthSession>("/api/v1/auth/login", {
+      method: "POST",
+      body: {
+        email: parsed.data.email,
+        password: parsed.data.password,
+        session_id_hash: sessionHash,
+        session_ttl_seconds: SESSION_TTL_SECONDS,
+        client_hash: clientHash,
+      },
+      timeoutMs: 10_000,
+    });
+
+    const response = NextResponse.json(
+      {
+        authenticated: true,
+        user: authRes.user,
+        active_organization_id: authRes.active_organization_id,
+        active_organization: authRes.active_organization,
+        organizations: authRes.organizations,
+      },
+      { status: 200 },
+    );
+    response.cookies.set(SESSION_COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: shouldSetSecureCookie(request),
+      path: "/",
+      maxAge: SESSION_TTL_SECONDS,
+    });
+    return response;
+  } catch (err) {
+    if (err instanceof AegisApiError) {
+      if (err.status === 429) {
+        return NextResponse.json(
+          { detail: err.detail || "Too many login attempts. Try again later." },
+          { status: 429, headers: { "Retry-After": "60" } },
+        );
+      }
+      if (err.status === 401) {
+        return NextResponse.json({ detail: "Invalid email or password." }, { status: 401 });
+      }
+      return NextResponse.json({ detail: err.detail }, { status: err.status });
+    }
+    return NextResponse.json(
+      { detail: "Authentication service unavailable." },
+      { status: 503 },
+    );
   }
-
-  const { token, jti, expiresAtIso } = createSessionToken();
-  await persistServerSession(jti, expiresAtIso);
-
-  const response = NextResponse.json({ authenticated: true }, { status: 200 });
-  response.cookies.set(SESSION_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    secure: shouldSetSecureCookie(request),
-    path: "/",
-    maxAge: SESSION_TTL_SECONDS,
-  });
-  return response;
 }

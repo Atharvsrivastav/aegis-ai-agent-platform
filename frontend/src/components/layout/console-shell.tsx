@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { StatusBadge } from "@/components/ui/status-badge";
+import type { UserAuthSession } from "@/lib/auth/session";
 
 const PRIMARY_NAV = [
   { href: "/overview", label: "Overview", icon: LayoutDashboard },
@@ -37,17 +38,37 @@ export function ConsoleShell({
   children,
   backendStatus,
   environment,
+  session,
 }: {
   children: React.ReactNode;
   backendStatus: "ok" | "unavailable";
   environment: string;
+  session: UserAuthSession;
 }) {
   const pathname = usePathname();
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [switchingOrg, setSwitchingOrg] = useState(false);
 
   const segments = pathname.split("/").filter(Boolean);
+
+  async function handleOrganizationChange(organizationId: string) {
+    if (!organizationId || organizationId === session.active_organization_id) return;
+    setSwitchingOrg(true);
+    try {
+      const res = await fetch("/api/auth/switch-organization", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ organization_id: organizationId }),
+      });
+      if (res.ok) {
+        router.refresh();
+      }
+    } finally {
+      setSwitchingOrg(false);
+    }
+  }
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -135,12 +156,38 @@ export function ConsoleShell({
         </Link>
 
         {!collapsed ? (
-          <div className="rounded-md border border-zinc-800/80 bg-[#09090b] p-2.5 text-[11px]">
+          <div className="space-y-2 rounded-md border border-zinc-800/80 bg-[#09090b] p-2.5 text-[11px]">
+            <div>
+              <p className="truncate font-medium text-zinc-200">{session.user.full_name}</p>
+              <p className="truncate text-[10px] text-zinc-400">{session.user.email}</p>
+            </div>
+            <div>
+              <label
+                htmlFor="org-switcher"
+                className="block text-[10px] font-medium text-zinc-400"
+              >
+                Organization
+              </label>
+              <select
+                id="org-switcher"
+                aria-label="Active organization"
+                disabled={switchingOrg || session.organizations.length === 0}
+                value={session.active_organization_id ?? ""}
+                onChange={(e) => handleOrganizationChange(e.target.value)}
+                className="mt-1 w-full rounded border border-zinc-800 bg-[#111114] px-2 py-1 text-[11px] text-zinc-200 focus:border-indigo-500 focus:outline-none disabled:opacity-60"
+              >
+                {session.organizations.map((org) => (
+                  <option key={org.id} value={org.id}>
+                    {org.name} ({org.role})
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="flex items-center justify-between">
               <span className="text-zinc-400">Backend API</span>
               <StatusBadge status={backendStatus} />
             </div>
-            <div className="mt-1.5 flex items-center justify-between">
+            <div className="flex items-center justify-between">
               <span className="text-zinc-400">Env</span>
               <span className="font-mono text-zinc-300">{environment}</span>
             </div>

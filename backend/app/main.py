@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.routes.agents import router as agents_router
+from app.api.routes.auth import router as auth_router
 from app.api.routes.console_auth import router as console_auth_router
 from app.api.routes.evaluations import router as evaluations_router
 from app.api.routes.health import router as health_router
@@ -51,6 +52,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.dependency_overrides[get_settings] = lambda: resolved_settings
     application.include_router(health_router)
     application.include_router(agents_router)
+    application.include_router(auth_router)
     application.include_router(console_auth_router)
     application.include_router(evaluations_router)
     application.include_router(jobs_router)

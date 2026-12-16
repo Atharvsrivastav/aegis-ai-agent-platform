@@ -9,14 +9,18 @@ export default async function ConsoleLayout({
 }: {
   children: React.ReactNode;
 }) {
-  await requireOperatorSession();
+  const session = await requireOperatorSession();
   const health = await getApiHealth();
   const backendStatus = health.ok ? "ok" : "unavailable";
   const environment =
     health.data?.environment || process.env.AEGIS_ENVIRONMENT || "unknown";
 
   return (
-    <ConsoleShell backendStatus={backendStatus} environment={environment}>
+    <ConsoleShell
+      backendStatus={backendStatus}
+      environment={environment}
+      session={session}
+    >
       {children}
     </ConsoleShell>
   );

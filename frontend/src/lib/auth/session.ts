@@ -7,9 +7,36 @@ export const SESSION_COOKIE_NAME = "aegis_console_session";
 export const SESSION_TTL_SECONDS = 60 * 60 * 12;
 
 interface SessionPayload {
-  sub: "operator";
+  sub: "operator" | "user";
   jti: string;
   exp: number;
+}
+
+export interface OrganizationSummary {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  role: string;
+  membership_status: string;
+  is_legacy: boolean;
+}
+
+export interface UserAuthSession {
+  user: {
+    id: string;
+    email: string;
+    full_name: string;
+    status: string;
+    email_verified_at: string | null;
+    last_login_at: string | null;
+    created_at: string;
+  };
+  active_organization_id: string | null;
+  active_organization: OrganizationSummary | null;
+  organizations: OrganizationSummary[];
+  permissions: string[];
+  expires_at: string;
 }
 
 function getAccessSecret(): string | null {
@@ -19,7 +46,7 @@ function getAccessSecret(): string | null {
 }
 
 export function isConsoleAuthConfigured(): boolean {
-  return getAccessSecret() !== null;
+  return getAccessSecret() !== null && Boolean(process.env.AEGIS_API_KEY?.trim());
 }
 
 export function verifyOperatorPassphrase(candidate: string): boolean {
@@ -55,7 +82,7 @@ export function createSessionToken(jti?: string): {
   }
   const sessionJti = jti ?? crypto.randomBytes(32).toString("hex");
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  const payload: SessionPayload = { sub: "operator", jti: sessionJti, exp };
+  const payload: SessionPayload = { sub: "user", jti: sessionJti, exp };
   const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = signToken(payloadB64, secret);
   return {
@@ -84,7 +111,7 @@ export function parseAndVerifySessionToken(token: string | undefined): SessionPa
       Buffer.from(payloadB64, "base64url").toString("utf8"),
     ) as Partial<SessionPayload>;
     if (
-      parsed.sub !== "operator" ||
+      (parsed.sub !== "user" && parsed.sub !== "operator") ||
       typeof parsed.jti !== "string" ||
       parsed.jti.length < 32 ||
       typeof parsed.exp !== "number" ||
@@ -92,7 +119,7 @@ export function parseAndVerifySessionToken(token: string | undefined): SessionPa
     ) {
       return null;
     }
-    return { sub: "operator", jti: parsed.jti, exp: parsed.exp };
+    return { sub: parsed.sub, jti: parsed.jti, exp: parsed.exp };
   } catch {
     return null;
   }
@@ -102,27 +129,21 @@ export function verifySessionToken(token: string | undefined): boolean {
   return parseAndVerifySessionToken(token) !== null;
 }
 
-export async function persistServerSession(
-  jti: string,
-  expiresAtIso: string,
-): Promise<void> {
-  await aegisFetch<{ active: boolean }>("/api/v1/console-auth/sessions", {
-    method: "POST",
-    body: {
-      session_id_hash: hashSessionId(jti),
-      expires_at: expiresAtIso,
-    },
-    timeoutMs: 5_000,
-  });
+export async function getSessionHashFromCookies(): Promise<string | null> {
+  const store = await cookies();
+  const token = store.get(SESSION_COOKIE_NAME)?.value;
+  const parsed = parseAndVerifySessionToken(token);
+  if (!parsed) return null;
+  return hashSessionId(parsed.jti);
 }
 
 export async function revokeServerSession(token: string | undefined): Promise<void> {
   const parsed = parseAndVerifySessionToken(token);
   if (!parsed) return;
   try {
-    await aegisFetch<{ active: boolean }>("/api/v1/console-auth/sessions/revoke", {
+    await aegisFetch<{ revoked: boolean }>("/api/v1/auth/logout", {
       method: "POST",
-      body: { session_id_hash: hashSessionId(parsed.jti) },
+      headers: { "X-Session-Hash": hashSessionId(parsed.jti) },
       timeoutMs: 5_000,
     });
   } catch {
@@ -130,31 +151,31 @@ export async function revokeServerSession(token: string | undefined): Promise<vo
   }
 }
 
-export async function isAuthenticatedSession(): Promise<boolean> {
-  const store = await cookies();
-  const token = store.get(SESSION_COOKIE_NAME)?.value;
-  const parsed = parseAndVerifySessionToken(token);
-  if (!parsed) return false;
+export async function getVerifiedSession(): Promise<UserAuthSession | null> {
+  const sessionHash = await getSessionHashFromCookies();
+  if (!sessionHash) return null;
 
   try {
-    const res = await aegisFetch<{ active: boolean }>(
-      "/api/v1/console-auth/sessions/verify",
-      {
-        method: "POST",
-        body: { session_id_hash: hashSessionId(parsed.jti) },
-        timeoutMs: 5_000,
-      },
-    );
-    return res.active === true;
+    return await aegisFetch<UserAuthSession>("/api/v1/auth/me", {
+      method: "GET",
+      headers: { "X-Session-Hash": sessionHash },
+      timeoutMs: 5_000,
+    });
   } catch {
-    // Fail closed if backend revocation state cannot be verified
-    return false;
+    // Fail closed if session is revoked, expired, user is inactive, or backend unavailable
+    return null;
   }
 }
 
-export async function requireOperatorSession(): Promise<void> {
-  const ok = await isAuthenticatedSession();
-  if (!ok) {
+export async function isAuthenticatedSession(): Promise<boolean> {
+  const session = await getVerifiedSession();
+  return session !== null;
+}
+
+export async function requireOperatorSession(): Promise<UserAuthSession> {
+  const session = await getVerifiedSession();
+  if (!session) {
     redirect("/login");
   }
+  return session;
 }

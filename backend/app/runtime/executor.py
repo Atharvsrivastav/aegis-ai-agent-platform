@@ -1,4 +1,4 @@
-"""Bounded PydanticAI agent execution engine."""
+"""Bounded PydanticAI agent execution engine with stage span instrumentation."""
 
 import asyncio
 import json
@@ -23,6 +23,7 @@ from app.runtime.schemas import (
     StructuredAgentOutput,
     TokenUsage,
 )
+from app.telemetry.tracer import ExecutionTracer
 
 logger = logging.getLogger(__name__)
 
@@ -50,24 +51,44 @@ class AgentExecutor:
         config: AgentConfiguration,
         prompt: str,
         context: dict[str, Any],
+        tracer: ExecutionTracer | None = None,
     ) -> ExecutionResult:
-        """Execute a single agent run with bounded duration and token limits."""
-        effective_timeout = min(
-            config.timeout_seconds,
-            self._settings.max_execution_timeout_seconds,
-        )
-        effective_token_budget = min(
-            config.max_total_tokens,
-            self._settings.max_allowed_total_tokens,
-        )
+        """Execute a single agent run with bounded duration, token limits, and spans."""
+        active_tracer = tracer or ExecutionTracer()
+
+        with active_tracer.span(
+            "agent_initialization",
+            metadata={"provider": model_provider, "model": model_name},
+        ) as init_meta:
+            effective_timeout = min(
+                config.timeout_seconds,
+                self._settings.max_execution_timeout_seconds,
+            )
+            effective_token_budget = min(
+                config.max_total_tokens,
+                self._settings.max_allowed_total_tokens,
+            )
+            user_message = _format_user_input(prompt, context)
+            model_settings = ModelSettings(
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+            )
+            usage_limits = UsageLimits(total_tokens_limit=effective_token_budget)
+            init_meta["timeout_seconds"] = effective_timeout
+            init_meta["max_total_tokens"] = effective_token_budget
+            init_meta["input_chars"] = len(user_message)
 
         try:
-            model = resolve_model(
-                provider=model_provider,
-                model_name=model_name,
-                settings=self._settings,
-                config=config,
-            )
+            with active_tracer.span(
+                "provider_resolution",
+                metadata={"provider": model_provider, "model": model_name},
+            ):
+                model = resolve_model(
+                    provider=model_provider,
+                    model_name=model_name,
+                    settings=self._settings,
+                    config=config,
+                )
         except ProviderConfigurationError as exc:
             return ExecutionResult(
                 status="failed",
@@ -84,22 +105,20 @@ class AgentExecutor:
             instructions=system_prompt,
             retries=0,
         )
-        user_message = _format_user_input(prompt, context)
-        model_settings = ModelSettings(
-            temperature=config.temperature,
-            max_tokens=config.max_tokens,
-        )
-        usage_limits = UsageLimits(total_tokens_limit=effective_token_budget)
 
         try:
-            run_result = await asyncio.wait_for(
-                agent.run(
-                    user_message,
-                    model_settings=model_settings,
-                    usage_limits=usage_limits,
-                ),
-                timeout=effective_timeout,
-            )
+            with active_tracer.span(
+                "model_invocation",
+                metadata={"provider": model_provider, "model": model_name},
+            ):
+                run_result = await asyncio.wait_for(
+                    agent.run(
+                        user_message,
+                        model_settings=model_settings,
+                        usage_limits=usage_limits,
+                    ),
+                    timeout=effective_timeout,
+                )
         except TimeoutError:
             logger.warning("Agent execution timed out after %ss", effective_timeout)
             return ExecutionResult(
@@ -122,6 +141,11 @@ class AgentExecutor:
                 ),
             )
         except (UnexpectedModelBehavior, ValidationError):
+            with active_tracer.span(
+                "structured_output_validation",
+                metadata={"schema": "StructuredAgentOutput", "valid": False},
+            ):
+                pass
             return ExecutionResult(
                 status="failed",
                 error=RunError(
@@ -141,15 +165,25 @@ class AgentExecutor:
                 ),
             )
 
-        raw_usage = run_result.usage
-        input_tokens = int(raw_usage.input_tokens or 0)
-        output_tokens = int(raw_usage.output_tokens or 0)
-        total_tokens = int(raw_usage.total_tokens or (input_tokens + output_tokens))
-        token_usage = TokenUsage(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        )
+        with active_tracer.span(
+            "structured_output_validation",
+            metadata={"schema": "StructuredAgentOutput", "valid": True},
+        ):
+            validated_output = run_result.output
+
+        with active_tracer.span("token_usage_collection") as usage_meta:
+            raw_usage = run_result.usage
+            input_tokens = int(raw_usage.input_tokens or 0)
+            output_tokens = int(raw_usage.output_tokens or 0)
+            total_tokens = int(raw_usage.total_tokens or (input_tokens + output_tokens))
+            token_usage = TokenUsage(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+            )
+            usage_meta["input_tokens"] = input_tokens
+            usage_meta["output_tokens"] = output_tokens
+            usage_meta["total_tokens"] = total_tokens
 
         if token_usage.total_tokens > effective_token_budget:
             return ExecutionResult(
@@ -168,7 +202,7 @@ class AgentExecutor:
         estimated_cost = estimate_cost_usd(model_provider, model_name, token_usage)
         return ExecutionResult(
             status="completed",
-            output=run_result.output,
+            output=validated_output,
             token_usage=token_usage,
             estimated_cost=estimated_cost,
         )

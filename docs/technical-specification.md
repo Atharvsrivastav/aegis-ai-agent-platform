@@ -87,6 +87,7 @@ Purpose: Readiness probe verifying that the application and its required Postgre
 - `alembic/env.py` imports `Settings`, `app.models`, and `Base.metadata` so migrations always use the configured `DATABASE_URL`.
 - Revision `0001_baseline` establishes `alembic_version`.
 - Revision `0002_agent_definitions_and_runs` creates `agent_definitions` and `agent_runs` (JSONB on PostgreSQL, `Numeric(12, 6)` for `estimated_cost`, `RESTRICT` foreign key on `agent_runs.agent_id`, and composite index `ix_agent_runs_agent_id_created_at`).
+- Revision `0003_observability_and_pricing` creates `execution_traces` (1:1 with `agent_runs`), `execution_spans` (1:N with `execution_traces` via `trace_id`, `ON DELETE CASCADE`), and `model_pricings` (unique `(provider, model_name, pricing_version)`).
 
 ## 6. Milestone 1 API Contract (`/api/v1/agents`)
 
@@ -165,7 +166,36 @@ Fetch a persisted `AgentRun` (`200 OK` or `404 Not Found`).
 ### `GET /api/v1/agents/{agent_id}/runs?limit=20&offset=0`
 List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agent_id` does not exist).
 
-## 7. Security, Key Rotation & Rate Limiting Plan
+## 7. Milestone 2 Observability & Cost Intelligence
+
+### Trace & Span Lifecycle
+- Every `execute_agent_run` creates an `ExecutionTracer` with a 32-char hex `trace_id` and 16-char hex root `span_id` (`agent_execution`).
+- Child spans are recorded for `agent_initialization`, `provider_resolution`, `model_invocation`, `structured_output_validation`, `token_usage_collection`, `cost_calculation`, and `database_persistence`.
+- Prompts, model outputs, and API keys are never stored in trace or span metadata.
+
+### Cost Accounting & Pricing Limitations
+- The `test` provider records deterministic `0.000000` USD (`pricing_source="test_deterministic"`, `pricing_version="test-v1"`).
+- Live providers (`openai`, `anthropic`) look up the latest active `ModelPricing` row by `(provider, model_name)` where `effective_from <= calculation_timestamp` ordered by `effective_from DESC`. Future-dated pricing rules are excluded. If no active effective row exists, cost fields remain `null` (estimated costs are never fabricated and are distinct from actual provider billing).
+- Traces snapshot `pricing_version`, `pricing_source`, `estimated_input_cost`, `estimated_output_cost`, and `total_estimated_cost` at execution time.
+- Aggregations (`overview`, `agents/{agent_id}/metrics`, `costs`) never sum across different currencies: `costs_by_currency` and `totals_by_currency` report partial cost totals per currency. Top-level `total_estimated_cost` and `currency` are populated only when all priced runs share a single currency (`None` otherwise).
+
+### Reliability Metrics Formulas
+- `success_rate = successful_executions / total_executions` (`0.0` if `total_executions == 0`)
+- `failure_rate = failed_executions / total_executions` (where `failed_executions` includes `failed` and `timed_out`)
+- `p50_latency_ms` & `p95_latency_ms`: linear interpolation on sorted `duration_ms` (`None` on empty dataset)
+- `priced_successful_executions`: count of executions with `status == "completed"` and non-null `total_estimated_cost`
+- `cost_per_priced_successful_execution = sum(total_estimated_cost where status == "completed" and total_estimated_cost is not null) / priced_successful_executions` (per currency; `None` if `priced_successful_executions == 0`)
+
+### Observability Endpoints (`/api/v1/observability`, `X-API-Key` required)
+- `GET /api/v1/observability/overview` — Platform reliability, latency, token, and cost metrics (filterable by `start_date`, `end_date`, `agent_id`, `provider`, `model`, `status`)
+- `GET /api/v1/observability/runs` — Paginated `ExecutionTraceSummary` list
+- `GET /api/v1/observability/runs/{run_id}` — Full `ExecutionTraceDetail` with ordered `spans`
+- `GET /api/v1/observability/traces/{trace_id}` — Full `ExecutionTraceDetail` by `trace_id`
+- `GET /api/v1/observability/agents/{agent_id}/metrics` — Agent-scoped `ReliabilityMetricsResponse`
+- `GET /api/v1/observability/costs` — Grouped cost breakdown by `(provider, model, pricing_version, currency)`
+- `GET /api/v1/observability/health` — Observability table health and counts
+
+## 8. Security, Key Rotation & Rate Limiting Plan
 
 ### Authentication & Key Rotation
 - All `/api/v1/agents*` endpoints require `X-API-Key` validated with constant-time comparison (`secrets.compare_digest`).
@@ -177,7 +207,7 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 - An in-memory per-process rate limiter is intentionally omitted because it is bypassed across multiple Uvicorn workers or horizontally scaled replicas.
 - When Redis is introduced (per ADR-0002), implement a distributed sliding-window or token-bucket rate limiter (keyed by API key hash / client IP) as a FastAPI dependency on `/api/v1/agents/runs` and `/api/v1/agents`, returning `429 Too Many Requests` with `Retry-After`.
 
-## 8. Testing Strategy
+## 9. Testing Strategy
 
 - Tests live in `backend/tests/`.
 - `GET /health` is tested for status code, required fields, and valid ISO-8601 UTC timestamp.

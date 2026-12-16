@@ -841,6 +841,14 @@ def test_postgres_independent_api_and_worker_processes(
                     )
                 if created_agent_id is not None:
                     conn.execute(
+                        text("DELETE FROM execution_traces WHERE agent_id = :aid"),
+                        {"aid": created_agent_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE agent_id = :aid"),
+                        {"aid": created_agent_id},
+                    )
+                    conn.execute(
                         text("DELETE FROM agent_definitions WHERE id = :aid"),
                         {"aid": created_agent_id},
                     )

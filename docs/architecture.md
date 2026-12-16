@@ -63,9 +63,7 @@ POST /api/v1/agents/runs
 
 ## 3. Planned Domain Modules (Future Milestones)
 
-1. **Observability & Cost Accounting (`app/telemetry/`, Milestone 2)**: OpenTelemetry span instrumentation for agent steps, LLM calls, and detailed trace persistence.
-2. **Tool Permission & Policy Engine (`app/policies/`, Milestone 3)**: Default-deny tool allowlists, parameter validation, and approval gates before side-effecting tool calls execute.
-3. **Evaluation & Failure Analysis (`app/evaluations/`, Milestone 4)**: Deterministic and LLM-assisted output evaluators, failure taxonomy classification, and regression tracking.
+1. **Evaluation & Failure Analysis (`app/evaluations/`, Milestone 4 — Planned)**: Deterministic and optional tool-free LLM-as-judge evaluators, versioned `EvaluationDataset`/`EvaluationCase` regression suites, `EvaluationRun`/`EvaluationResult` persistence, canonical failure taxonomy classification, and agent-level quality/regression metrics (see [ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md)).
 
 ## 4. Planned Frontend Architecture (Milestone 5)
 

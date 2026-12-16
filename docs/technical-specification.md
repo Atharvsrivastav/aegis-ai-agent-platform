@@ -89,6 +89,7 @@ Purpose: Readiness probe verifying that the application and its required Postgre
 - Revision `0002_agent_definitions_and_runs` creates `agent_definitions` and `agent_runs` (JSONB on PostgreSQL, `Numeric(12, 6)` for `estimated_cost`, `RESTRICT` foreign key on `agent_runs.agent_id`, and composite index `ix_agent_runs_agent_id_created_at`).
 - Revision `0003_observability_and_pricing` creates `execution_traces` (1:1 with `agent_runs`), `execution_spans` (1:N with `execution_traces` via `trace_id`, `ON DELETE CASCADE`), and `model_pricings` (unique `(provider, model_name, pricing_version)`).
 - Revision `0004_tool_policies_and_audit_logs` creates `tool_policies` (unique `(agent_id, tool_name)`) and `tool_audit_logs` (immutable audit trail of allowed/denied tool invocations).
+- Planned Revision `0005_eval_suites_results` (Milestone 4) will create `evaluation_datasets`, `evaluation_cases`, `evaluation_runs`, and `evaluation_results` (see [ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md)).
 
 ## 6. Milestone 1 API Contract (`/api/v1/agents`)
 

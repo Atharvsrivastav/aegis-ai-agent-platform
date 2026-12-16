@@ -3,6 +3,7 @@
 import asyncio
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -332,8 +333,11 @@ async def run_evaluation_suite(
     db: Session,
     settings: Settings,
     payload: EvaluationRunCreateRequest,
+    *,
+    existing_run_id: uuid.UUID | None = None,
+    on_run_created: Callable[[uuid.UUID], None] | None = None,
 ) -> EvaluationRun:
-    """Execute a reproducible EvaluationRun with strict case isolation and budgets."""
+    """Execute or resume a reproducible EvaluationRun with strict case isolation and budgets."""
     agent = get_agent(db, payload.agent_id)
 
     dataset = db.scalar(
@@ -356,31 +360,92 @@ async def run_evaluation_suite(
         )
 
     dataset.is_immutable = True
-    agent_snapshot = {
-        "id": str(agent.id),
-        "name": agent.name,
-        "model_provider": agent.model_provider,
-        "model_name": agent.model_name,
-        "system_prompt": agent.system_prompt,
-        "configuration": dict(agent.configuration),
-    }
-    eval_run = EvaluationRun(
-        dataset_id=dataset.id,
-        agent_id=agent.id,
-        status="pending",
-        dataset_version=dataset.version,
-        agent_snapshot=agent_snapshot,
-        evaluator_config=payload.evaluator_config.model_dump(mode="json"),
-        total_cases=len(cases),
-    )
-    db.add(eval_run)
-    db.commit()
-    db.refresh(eval_run)
+    cumulative_tokens = 0
+    passed_count = 0
+    failed_count = 0
+    completed_count = 0
+    currency_totals: dict[str, Decimal] = {}
+    cases_to_run = cases
 
-    eval_run.status = "running"
-    eval_run.started_at = datetime.now(UTC)
-    db.commit()
-    db.refresh(eval_run)
+    if existing_run_id is not None:
+        eval_run_opt = db.scalar(
+            select(EvaluationRun)
+            .where(EvaluationRun.id == existing_run_id)
+            .with_for_update()
+        )
+        if eval_run_opt is None:
+            raise EvaluationRunNotFoundError(
+                f"EvaluationRun '{existing_run_id}' not found."
+            )
+        eval_run = eval_run_opt
+        if eval_run.status == "completed":
+            return get_evaluation_run(db, eval_run.id)
+
+        existing_results = list(
+            db.scalars(
+                select(EvaluationResult).where(
+                    EvaluationResult.evaluation_run_id == eval_run.id
+                )
+            ).all()
+        )
+        executed_case_ids: set[uuid.UUID] = set()
+        for res in existing_results:
+            is_exec = res.agent_run_id is not None or bool(
+                isinstance(res.details, dict) and res.details.get("executed") is True
+            )
+            if is_exec:
+                executed_case_ids.add(res.case_id)
+                completed_count += 1
+                if res.passed:
+                    passed_count += 1
+                else:
+                    failed_count += 1
+            else:
+                db.delete(res)
+
+        cumulative_tokens = int(eval_run.total_tokens or 0)
+        for item in eval_run.costs_by_currency or []:
+            if isinstance(item, dict) and "currency" in item and "total_estimated_cost" in item:
+                currency_totals[str(item["currency"])] = Decimal(
+                    str(item["total_estimated_cost"])
+                ).quantize(_QUANTIZE_6)
+
+        eval_run.status = "running"
+        eval_run.completed_at = None
+        eval_run.error_message = None
+        if eval_run.started_at is None:
+            eval_run.started_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(eval_run)
+        cases_to_run = [c for c in cases if c.id not in executed_case_ids]
+    else:
+        agent_snapshot = {
+            "id": str(agent.id),
+            "name": agent.name,
+            "model_provider": agent.model_provider,
+            "model_name": agent.model_name,
+            "system_prompt": agent.system_prompt,
+            "configuration": dict(agent.configuration),
+        }
+        eval_run = EvaluationRun(
+            dataset_id=dataset.id,
+            agent_id=agent.id,
+            status="pending",
+            dataset_version=dataset.version,
+            agent_snapshot=agent_snapshot,
+            evaluator_config=payload.evaluator_config.model_dump(mode="json"),
+            total_cases=len(cases),
+        )
+        db.add(eval_run)
+        db.commit()
+        db.refresh(eval_run)
+
+        eval_run.status = "running"
+        eval_run.started_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(eval_run)
+        if on_run_created is not None:
+            on_run_created(eval_run.id)
 
     suite_deadline_mono = (
         time.perf_counter() + payload.evaluator_config.suite_deadline_seconds
@@ -388,14 +453,9 @@ async def run_evaluation_suite(
     token_budget = payload.evaluator_config.suite_token_budget
     judge_cfg = payload.evaluator_config.judge
 
-    cumulative_tokens = 0
-    passed_count = 0
-    failed_count = 0
-    completed_count = 0
     interrupted_reason: str | None = None
     interrupted_category: str | None = None
     suite_budget_exhausted = False
-    currency_totals: dict[str, Decimal] = {}
 
     def _sync_run_counters() -> None:
         eval_run.completed_cases = completed_count
@@ -409,7 +469,7 @@ async def run_evaluation_suite(
         ]
 
     try:
-        for case in cases:
+        for case in cases_to_run:
             remaining_time = suite_deadline_mono - time.perf_counter()
             remaining_tokens = (
                 token_budget - cumulative_tokens

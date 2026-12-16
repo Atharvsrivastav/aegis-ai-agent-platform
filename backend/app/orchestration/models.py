@@ -131,3 +131,31 @@ class ExecutionJob(Base):
         default=_utc_now,
         onupdate=_utc_now,
     )
+
+
+class WorkerHeartbeat(Base):
+    """Persistent liveness record for each DurableWorker process."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="running", index=True)
+    active_jobs: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_concurrent_jobs: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+    last_heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        index=True,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )

@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.db.session import create_db_engine, create_session_factory
+from app.db.session import (
+    check_database_connection,
+    create_db_engine,
+    create_session_factory,
+)
 from app.orchestration.cancellation import finalize_cancelled_job
 from app.orchestration.handlers import HandlerOutcome, get_registered_handler
 from app.orchestration.models import ExecutionJob
@@ -21,7 +25,9 @@ from app.orchestration.queue import (
     claim_next_jobs,
     complete_job,
     fail_or_retry_job,
+    mark_worker_stopped,
     renew_lease,
+    upsert_worker_heartbeat,
 )
 from app.orchestration.recovery import recover_expired_leases
 from app.orchestration.retry import RetryPolicy, classify_exception
@@ -45,6 +51,14 @@ class WorkerConfig:
     lease_recovery_interval_seconds: float = 30.0
     shutdown_grace_seconds: float = 30.0
     retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
+
+    def __post_init__(self) -> None:
+        if self.heartbeat_interval_seconds >= self.lease_duration_seconds:
+            raise ValueError(
+                "heartbeat_interval_seconds must be less than lease_duration_seconds."
+            )
+        if self.max_concurrent_jobs < 1:
+            raise ValueError("max_concurrent_jobs must be >= 1.")
 
 
 class DurableWorker:
@@ -90,6 +104,15 @@ class DurableWorker:
 
         if self._shutdown_event.is_set():
             return 0
+
+        with self._session_factory() as hb_db:
+            upsert_worker_heartbeat(
+                hb_db,
+                worker_id=self.config.worker_id,
+                active_jobs=len(self._active_tasks),
+                max_concurrent_jobs=self.config.max_concurrent_jobs,
+                status="running",
+            )
 
         available = self.config.max_concurrent_jobs - len(self._active_tasks)
         if available <= 0:
@@ -236,14 +259,22 @@ class DurableWorker:
                         worker_id=self.config.worker_id,
                         result_reference=outcome.result_reference,
                     )
-                    if not saved:
+                    if saved:
+                        logger.info(
+                            "Job completed: job_id=%s job_type=%s worker_id=%s ref=%s",
+                            job.id,
+                            job.job_type,
+                            self.config.worker_id,
+                            outcome.result_reference,
+                        )
+                    else:
                         logger.warning(
                             "Worker '%s' skipped completion for job '%s' (ownership lost).",
                             self.config.worker_id,
                             job.id,
                         )
                 else:
-                    fail_or_retry_job(
+                    next_status = fail_or_retry_job(
                         finish_db,
                         job_id=job.id,
                         worker_id=self.config.worker_id,
@@ -251,6 +282,15 @@ class DurableWorker:
                         error_message=outcome.error_message or "Job execution failed.",
                         retry_policy=self.config.retry_policy,
                         result_reference=outcome.result_reference,
+                    )
+                    logger.warning(
+                        "Job failed/retried: job_id=%s job_type=%s worker_id=%s "
+                        "next_status=%s error_category=%s",
+                        job.id,
+                        job.job_type,
+                        self.config.worker_id,
+                        next_status,
+                        outcome.error_category,
                     )
 
     async def run(self) -> None:
@@ -282,24 +322,26 @@ class DurableWorker:
 
     async def shutdown(self) -> None:
         """Drain active tasks up to shutdown_grace_seconds, then cancel remaining."""
-        if not self._active_tasks:
-            return
-        pending = list(self._active_tasks.values())
-        logger.info(
-            "Worker '%s' draining %d active task(s) (grace=%ss).",
-            self.config.worker_id,
-            len(pending),
-            self.config.shutdown_grace_seconds,
-        )
-        done, still_running = await asyncio.wait(
-            pending,
-            timeout=self.config.shutdown_grace_seconds,
-        )
-        _ = done
-        if still_running:
-            for task in still_running:
-                task.cancel()
-            await asyncio.gather(*still_running, return_exceptions=True)
+        if self._active_tasks:
+            pending = list(self._active_tasks.values())
+            logger.info(
+                "Worker '%s' draining %d active task(s) (grace=%ss).",
+                self.config.worker_id,
+                len(pending),
+                self.config.shutdown_grace_seconds,
+            )
+            done, still_running = await asyncio.wait(
+                pending,
+                timeout=self.config.shutdown_grace_seconds,
+            )
+            _ = done
+            if still_running:
+                for task in still_running:
+                    task.cancel()
+                await asyncio.gather(*still_running, return_exceptions=True)
+
+        with self._session_factory() as hb_db:
+            mark_worker_stopped(hb_db, worker_id=self.config.worker_id)
 
 
 def _install_signal_handlers(worker: DurableWorker) -> None:
@@ -321,6 +363,9 @@ def main() -> None:
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
     engine = create_db_engine(settings)
+    if not check_database_connection(engine):
+        engine.dispose()
+        raise SystemExit("DurableWorker startup failed: PostgreSQL database is unreachable.")
     session_factory = create_session_factory(engine)
     config = WorkerConfig(
         worker_id=settings.worker_id or _default_worker_id(),

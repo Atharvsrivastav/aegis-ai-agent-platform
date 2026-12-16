@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -31,6 +32,7 @@ async def execute_agent_run(
     *,
     timeout_override_seconds: float | None = None,
     max_total_tokens_override: int | None = None,
+    on_run_created: Callable[[uuid.UUID], None] | None = None,
 ) -> AgentRun:
     """Create, execute, and persist an AgentRun alongside its ExecutionTrace and spans."""
     if len(payload.input.prompt) > settings.max_input_chars:
@@ -54,6 +56,8 @@ async def execute_agent_run(
     run.started_at = datetime.now(UTC)
     db.commit()
     db.refresh(run)
+    if on_run_created is not None:
+        on_run_created(run.id)
 
     tracer = ExecutionTracer()
     tool_guard = ToolGuard(

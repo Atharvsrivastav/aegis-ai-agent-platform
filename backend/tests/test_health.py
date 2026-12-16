@@ -146,7 +146,7 @@ def test_alembic_upgrade_downgrade_and_check(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0007_durable_execution_jobs"
+            assert version == "0008_worker_heartbeats"
         finally:
             engine.dispose()
 
@@ -160,3 +160,55 @@ def test_alembic_upgrade_downgrade_and_check(
             engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_settings_rejects_invalid_worker_and_retry_bounds() -> None:
+    """Settings must reject heartbeat >= lease and base_delay > max_delay."""
+    with pytest.raises(ValueError, match="WORKER_HEARTBEAT_INTERVAL_SECONDS"):
+        Settings(
+            environment="test",
+            database_url="sqlite:///./bounds.db",
+            worker_heartbeat_interval_seconds=60.0,
+            worker_lease_duration_seconds=60,
+        )
+
+    with pytest.raises(ValueError, match="JOB_RETRY_BASE_DELAY_SECONDS"):
+        Settings(
+            environment="test",
+            database_url="sqlite:///./bounds.db",
+            job_retry_base_delay_seconds=30.0,
+            job_retry_max_delay_seconds=10.0,
+        )
+
+
+def test_orchestration_health_separates_api_and_worker_liveness(
+    client: TestClient,
+) -> None:
+    """GET /health/orchestration returns 503 when 0 workers are alive and 200 when fresh."""
+    from typing import Any, cast
+
+    from app.orchestration.queue import mark_worker_stopped, upsert_worker_heartbeat
+
+    r_degraded = client.get("/health/orchestration")
+    assert r_degraded.status_code == 503
+    assert r_degraded.json()["status"] == "degraded"
+    assert r_degraded.json()["checks"]["database"] == "ok"
+    assert r_degraded.json()["checks"]["workers"] == "unavailable"
+
+    sf = cast(Any, client.app).state.session_factory
+    with sf() as db:
+        upsert_worker_heartbeat(
+            db, worker_id="hb-w1", active_jobs=0, max_concurrent_jobs=4
+        )
+
+    r_healthy = client.get("/health/orchestration")
+    assert r_healthy.status_code == 200
+    assert r_healthy.json()["status"] == "healthy"
+    assert r_healthy.json()["healthy_workers"] == 1
+
+    with sf() as db:
+        mark_worker_stopped(db, worker_id="hb-w1")
+
+    r_stopped = client.get("/health/orchestration")
+    assert r_stopped.status_code == 503
+    assert r_stopped.json()["healthy_workers"] == 0

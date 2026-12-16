@@ -121,6 +121,7 @@ uv run python -m app.orchestration.worker
 Verify the endpoints:
 - `GET http://localhost:8000/health` — Service liveness information
 - `GET http://localhost:8000/ready` — Application and PostgreSQL readiness check
+- `GET http://localhost:8000/health/orchestration` — Overall orchestration health (PostgreSQL + active worker fleet)
 - `GET http://localhost:8000/docs` — Interactive OpenAPI documentation (enabled in non-production environments)
 - `POST http://localhost:8000/api/v1/jobs` — Submit durable background `agent_execution` or `evaluation_execution` jobs (`202 Accepted`)
 

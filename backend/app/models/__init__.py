@@ -9,7 +9,7 @@ from app.models.evaluation import (
 )
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
 from app.models.tool import ToolAuditLog, ToolPolicy
-from app.orchestration.models import ExecutionJob
+from app.orchestration.models import ExecutionJob, WorkerHeartbeat
 
 __all__ = [
     "AgentDefinition",
@@ -24,4 +24,5 @@ __all__ = [
     "ModelPricing",
     "ToolAuditLog",
     "ToolPolicy",
+    "WorkerHeartbeat",
 ]

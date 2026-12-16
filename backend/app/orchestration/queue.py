@@ -8,7 +8,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.orchestration.models import ExecutionJob
+from app.orchestration.models import ExecutionJob, WorkerHeartbeat
 from app.orchestration.retry import RetryPolicy, compute_backoff_seconds, is_retryable_category
 from app.orchestration.schemas import JobMetricsResponse, JobSubmitRequest
 from app.orchestration.states import CLAIMABLE_JOB_STATUSES, validate_job_transition
@@ -198,6 +198,111 @@ def complete_job(
     return int(getattr(res, "rowcount", 0) or 0) == 1
 
 
+def update_job_result_reference(
+    db: Session,
+    *,
+    job_id: uuid.UUID,
+    worker_id: str | None,
+    result_reference: dict[str, Any],
+    now: datetime | None = None,
+) -> bool:
+    """Persist intermediate result_reference (e.g. run ID) with ownership fencing."""
+    if worker_id is None:
+        return False
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    res = db.execute(
+        update(ExecutionJob)
+        .where(
+            ExecutionJob.id == job_id,
+            ExecutionJob.worker_id == worker_id,
+            ExecutionJob.status == "running",
+        )
+        .values(
+            result_reference=result_reference,
+            updated_at=ref_now,
+        )
+    )
+    db.commit()
+    return int(getattr(res, "rowcount", 0) or 0) == 1
+
+
+def upsert_worker_heartbeat(
+    db: Session,
+    *,
+    worker_id: str,
+    active_jobs: int,
+    max_concurrent_jobs: int,
+    status: str = "running",
+    now: datetime | None = None,
+) -> WorkerHeartbeat:
+    """Insert or update a DurableWorker's liveness heartbeat record."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    hb = db.get(WorkerHeartbeat, worker_id)
+    if hb is None:
+        hb = WorkerHeartbeat(
+            worker_id=worker_id,
+            status=status,
+            active_jobs=active_jobs,
+            max_concurrent_jobs=max_concurrent_jobs,
+            started_at=ref_now,
+            last_heartbeat_at=ref_now,
+            updated_at=ref_now,
+        )
+        db.add(hb)
+    else:
+        hb.status = status
+        hb.active_jobs = active_jobs
+        hb.max_concurrent_jobs = max_concurrent_jobs
+        hb.last_heartbeat_at = ref_now
+        hb.updated_at = ref_now
+    db.commit()
+    db.refresh(hb)
+    return hb
+
+
+def mark_worker_stopped(
+    db: Session,
+    *,
+    worker_id: str,
+    now: datetime | None = None,
+) -> None:
+    """Mark a DurableWorker as stopped during graceful shutdown."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    db.execute(
+        update(WorkerHeartbeat)
+        .where(WorkerHeartbeat.worker_id == worker_id)
+        .values(
+            status="stopped",
+            active_jobs=0,
+            last_heartbeat_at=ref_now,
+            updated_at=ref_now,
+        )
+    )
+    db.commit()
+
+
+def list_worker_heartbeats(
+    db: Session,
+    *,
+    stale_after_seconds: int = 45,
+    now: datetime | None = None,
+) -> tuple[list[WorkerHeartbeat], int]:
+    """Return all recorded worker heartbeats and count of currently healthy workers."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    cutoff = ref_now - timedelta(seconds=stale_after_seconds)
+    rows = list(
+        db.scalars(
+            select(WorkerHeartbeat).order_by(WorkerHeartbeat.last_heartbeat_at.desc())
+        ).all()
+    )
+    healthy = sum(
+        1
+        for row in rows
+        if row.status == "running" and _ensure_utc(row.last_heartbeat_at) >= cutoff
+    )
+    return rows, healthy
+
+
 def fail_or_retry_job(
     db: Session,
     *,
@@ -384,7 +489,10 @@ def get_job_metrics(
             ExecutionJob.created_at,
             ExecutionJob.started_at,
             ExecutionJob.completed_at,
-        ).where(ExecutionJob.started_at.is_not(None))
+        )
+        .where(ExecutionJob.started_at.is_not(None))
+        .order_by(ExecutionJob.started_at.desc())
+        .limit(1000)
     ).all()
     wait_samples: list[float] = []
     exec_samples: list[float] = []

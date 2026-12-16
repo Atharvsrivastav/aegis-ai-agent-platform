@@ -237,9 +237,10 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
   - `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs` (paginated, filterable by `status`, `job_type`, `worker_id`)
   - `POST /api/v1/jobs/{job_id}/cancel` (immediate for `queued`/`scheduled`/`retrying`, cooperative `cancel_requested` for `running`, idempotent for `cancelled`, `409` for terminal states)
   - `POST /api/v1/jobs/{job_id}/retry` (re-enqueues `failed` or `dead_letter` jobs)
-  - `GET /api/v1/jobs/dead-letter`, `GET /api/v1/jobs/dead-letter/{job_id}`, `GET /api/v1/jobs/metrics`
-- **Worker Entrypoint & Config**: `uv run python -m app.orchestration.worker` configured via `WORKER_ID`, `WORKER_POLL_INTERVAL_SECONDS`, `WORKER_MAX_CONCURRENT_JOBS`, `WORKER_LEASE_DURATION_SECONDS`, `WORKER_HEARTBEAT_INTERVAL_SECONDS`, `WORKER_SHUTDOWN_GRACE_SECONDS`, `JOB_RETRY_BASE_DELAY_SECONDS`, `JOB_RETRY_MAX_DELAY_SECONDS`.
-- **Delivery & Idempotency Guarantees**: At-least-once job delivery with idempotent DB submission (`uq_execution_jobs_idempotency_key`) and fenced worker updates. External LLM calls are not guaranteed to be exactly-once across crash retries and may incur additional provider costs.
+  - `GET /api/v1/jobs/dead-letter`, `GET /api/v1/jobs/dead-letter/{job_id}`, `GET /api/v1/jobs/metrics`, `GET /api/v1/jobs/workers`
+  - `GET /health/orchestration` (verifies PostgreSQL connectivity AND fresh worker heartbeats in `worker_heartbeats`)
+- **Worker Entrypoint & Config**: `uv run python -m app.orchestration.worker` configured via `WORKER_ID`, `WORKER_POLL_INTERVAL_SECONDS`, `WORKER_MAX_CONCURRENT_JOBS`, `WORKER_LEASE_DURATION_SECONDS`, `WORKER_HEARTBEAT_INTERVAL_SECONDS`, `WORKER_SHUTDOWN_GRACE_SECONDS`, `JOB_RETRY_BASE_DELAY_SECONDS`, `JOB_RETRY_MAX_DELAY_SECONDS`. `Settings` enforces `WORKER_HEARTBEAT_INTERVAL_SECONDS < WORKER_LEASE_DURATION_SECONDS` and `JOB_RETRY_BASE_DELAY_SECONDS <= JOB_RETRY_MAX_DELAY_SECONDS`.
+- **Delivery & Idempotency Guarantees**: At-least-once job delivery with idempotent DB submission (`uq_execution_jobs_idempotency_key`), fenced worker updates, idempotent `AgentRun` completion short-circuit, and resumable `EvaluationRun` execution (`uq_eval_result_run_case`). External LLM calls are not guaranteed to be exactly-once across crash retries and may incur additional provider costs. Single shared `API_KEY` authentication (`require_api_key`) does not provide per-caller RBAC or dual-key zero-downtime rotation.
 
 ## 12. Testing Strategy
 

@@ -73,6 +73,15 @@ class Settings(BaseSettings):
                     "API_KEY must be explicitly configured for staging and "
                     "production environments."
                 )
+        if self.worker_heartbeat_interval_seconds >= self.worker_lease_duration_seconds:
+            raise ValueError(
+                "WORKER_HEARTBEAT_INTERVAL_SECONDS must be less than "
+                "WORKER_LEASE_DURATION_SECONDS."
+            )
+        if self.job_retry_base_delay_seconds > self.job_retry_max_delay_seconds:
+            raise ValueError(
+                "JOB_RETRY_BASE_DELAY_SECONDS must be <= JOB_RETRY_MAX_DELAY_SECONDS."
+            )
         return self
 
 

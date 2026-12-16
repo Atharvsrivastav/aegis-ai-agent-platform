@@ -24,8 +24,8 @@ Milestone 7.2 introduced `organization_id` ownership across all domain tables, s
 - Added `worker_max_concurrent_jobs_per_org` (default `2`, configurable `1..64`) to `Settings` (`backend/app/core/config.py`) and `max_concurrent_jobs_per_org` to `WorkerConfig` (`backend/app/orchestration/worker.py`) and `claim_next_jobs` (`backend/app/orchestration/queue.py`).
 - `claim_next_jobs` counts currently `running` jobs per `organization_id` in `execution_jobs`, excludes saturated organizations (`running >= max_concurrent_jobs_per_org`), fetches a bounded candidate window (`min(max(limit * 8, 32), 200)`) with `FOR UPDATE SKIP LOCKED` on PostgreSQL, orders organizations by lowest active running count first, and round-robins across organizations up to `limit`.
 - **Guarantees & Limitations:**
-  - Enforces global per-org concurrency across multi-worker fleets via PostgreSQL state, prevents single-tenant starvation under bursty or high-priority workloads, and preserves `SKIP LOCKED` non-blocking semantics and lease fencing.
-  - Under extreme concurrent claiming by multiple workers in the same millisecond, `running_counts` reflects committed `running` rows at query start; strict database-level per-org counting triggers are unnecessary at current scale and can be added in M7.5 if needed.
+  - Prevents single-tenant starvation under bursty or high-priority workloads, and preserves `SKIP LOCKED` non-blocking semantics and lease fencing.
+  - *Note (Superseded by ADR-0016 / M7.3.1):* In M7.3, `running_counts` was read without `Organization`-row locking, leaving a `READ COMMITTED` race across concurrent workers. M7.3.1 ([ADR-0016](0016-atomic-tenant-concurrency-control.md)) added deterministic `Organization.id ASC FOR UPDATE` locking to guarantee `running_jobs <= max_concurrent_jobs_per_org` atomically.
 
 ### 3. PostgreSQL Row-Level Security (RLS) Evaluation
 

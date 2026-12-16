@@ -8,6 +8,7 @@ from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.models.identity import Organization
 from app.orchestration.models import ExecutionJob, WorkerHeartbeat
 from app.orchestration.retry import RetryPolicy, compute_backoff_seconds, is_retryable_category
 from app.orchestration.schemas import JobMetricsResponse, JobSubmitRequest
@@ -140,91 +141,156 @@ def claim_next_jobs(
     max_concurrent_jobs_per_org: int | None = None,
     now: datetime | None = None,
 ) -> list[ExecutionJob]:
-    """Atomically claim eligible jobs with per-org concurrency caps and fair scheduling."""
+    """Atomically claim eligible jobs with per-org concurrency caps and fair scheduling.
+
+    When ``max_concurrent_jobs_per_org`` is set, candidate ``Organization`` rows are
+    locked in deterministic ``Organization.id`` order (``FOR UPDATE`` on PostgreSQL)
+    before re-checking active ``running`` counts and claiming per-org slots with
+    ``FOR UPDATE SKIP LOCKED``. This guarantees ``running_jobs <= max_concurrent_jobs_per_org``
+    across concurrent workers and application instances without reservation-counter leaks.
+    """
     if limit <= 0:
         return []
     if max_concurrent_jobs_per_org is not None and max_concurrent_jobs_per_org < 1:
         raise ValueError("max_concurrent_jobs_per_org must be >= 1.")
 
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
 
-    running_counts: dict[uuid.UUID, int] = {
-        org_id: int(count)
-        for org_id, count in db.execute(
-            select(ExecutionJob.organization_id, func.count(ExecutionJob.id))
-            .where(ExecutionJob.status == "running")
-            .group_by(ExecutionJob.organization_id)
-        ).all()
-    }
-    saturated_orgs = (
-        [
-            org_id
-            for org_id, count in running_counts.items()
-            if count >= max_concurrent_jobs_per_org
+    if max_concurrent_jobs_per_org is None:
+        stmt = (
+            select(ExecutionJob)
+            .where(
+                ExecutionJob.status.in_(CLAIMABLE_JOB_STATUSES),
+                ExecutionJob.scheduled_at <= ref_now,
+                ExecutionJob.cancel_requested.is_(False),
+            )
+            .order_by(
+                ExecutionJob.priority.desc(),
+                ExecutionJob.scheduled_at.asc(),
+                ExecutionJob.created_at.asc(),
+            )
+            .limit(limit)
+        )
+        if is_pg:
+            stmt = stmt.with_for_update(skip_locked=True)
+        selected = list(db.scalars(stmt).all())
+        if not selected:
+            return []
+    else:
+        # Step 1: Discover distinct organizations with currently claimable jobs (bounded).
+        candidate_org_ids = list(
+            db.scalars(
+                select(ExecutionJob.organization_id)
+                .where(
+                    ExecutionJob.status.in_(CLAIMABLE_JOB_STATUSES),
+                    ExecutionJob.scheduled_at <= ref_now,
+                    ExecutionJob.cancel_requested.is_(False),
+                )
+                .distinct()
+                .limit(100)
+            ).all()
+        )
+        if not candidate_org_ids:
+            return []
+
+        # Step 2: Lock Organization rows in deterministic UUID order to serialize
+        # concurrent capacity checks per organization without deadlocks.
+        org_lock_stmt = (
+            select(Organization.id)
+            .where(Organization.id.in_(candidate_org_ids))
+            .order_by(Organization.id.asc())
+        )
+        if is_pg:
+            org_lock_stmt = org_lock_stmt.with_for_update()
+        locked_org_ids = list(db.scalars(org_lock_stmt).all())
+        if not locked_org_ids:
+            db.commit()
+            return []
+
+        # Step 3: Under the organization locks, read exact committed running counts.
+        running_counts: dict[uuid.UUID, int] = {
+            org_id: int(count)
+            for org_id, count in db.execute(
+                select(ExecutionJob.organization_id, func.count(ExecutionJob.id))
+                .where(
+                    ExecutionJob.status == "running",
+                    ExecutionJob.organization_id.in_(locked_org_ids),
+                )
+                .group_by(ExecutionJob.organization_id)
+            ).all()
+        }
+
+        eligible_orgs = [
+            oid
+            for oid in locked_org_ids
+            if running_counts.get(oid, 0) < max_concurrent_jobs_per_org
         ]
-        if max_concurrent_jobs_per_org is not None
-        else []
-    )
+        if not eligible_orgs:
+            db.commit()
+            return []
 
-    fetch_limit = (
-        limit if max_concurrent_jobs_per_org is None else min(max(limit * 4, 16), 100)
-    )
-    stmt = (
-        select(ExecutionJob)
-        .where(
-            ExecutionJob.status.in_(CLAIMABLE_JOB_STATUSES),
-            ExecutionJob.scheduled_at <= ref_now,
-            ExecutionJob.cancel_requested.is_(False),
+        # Order organizations by lowest active running count first, then highest queued priority.
+        top_priority_by_org: dict[uuid.UUID, int] = {
+            org_id: int(max_prio)
+            for org_id, max_prio in db.execute(
+                select(ExecutionJob.organization_id, func.max(ExecutionJob.priority))
+                .where(
+                    ExecutionJob.organization_id.in_(eligible_orgs),
+                    ExecutionJob.status.in_(CLAIMABLE_JOB_STATUSES),
+                    ExecutionJob.scheduled_at <= ref_now,
+                    ExecutionJob.cancel_requested.is_(False),
+                )
+                .group_by(ExecutionJob.organization_id)
+            ).all()
+        }
+        org_order = sorted(
+            eligible_orgs,
+            key=lambda oid: (running_counts.get(oid, 0), -top_priority_by_org.get(oid, 0)),
         )
-        .order_by(
-            ExecutionJob.priority.desc(),
-            ExecutionJob.scheduled_at.asc(),
-            ExecutionJob.created_at.asc(),
-        )
-        .limit(fetch_limit)
-    )
-    if saturated_orgs:
-        stmt = stmt.where(ExecutionJob.organization_id.notin_(saturated_orgs))
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update(skip_locked=True)
 
-    candidates = list(db.scalars(stmt).all())
-    if not candidates:
-        return []
+        # Step 4: Fair round-robin claiming, locking only the exact jobs selected.
+        selected = []
+        selected_ids: set[uuid.UUID] = set()
+        while len(selected) < limit and org_order:
+            next_round: list[uuid.UUID] = []
+            for oid in org_order:
+                if len(selected) >= limit:
+                    break
+                current_running = running_counts.get(oid, 0)
+                if current_running >= max_concurrent_jobs_per_org:
+                    continue
+                job_stmt = (
+                    select(ExecutionJob)
+                    .where(
+                        ExecutionJob.organization_id == oid,
+                        ExecutionJob.status.in_(CLAIMABLE_JOB_STATUSES),
+                        ExecutionJob.scheduled_at <= ref_now,
+                        ExecutionJob.cancel_requested.is_(False),
+                    )
+                    .order_by(
+                        ExecutionJob.priority.desc(),
+                        ExecutionJob.scheduled_at.asc(),
+                        ExecutionJob.created_at.asc(),
+                    )
+                    .limit(1)
+                )
+                if selected_ids:
+                    job_stmt = job_stmt.where(ExecutionJob.id.notin_(selected_ids))
+                if is_pg:
+                    job_stmt = job_stmt.with_for_update(skip_locked=True)
+                picked = db.scalar(job_stmt)
+                if picked is not None:
+                    selected.append(picked)
+                    selected_ids.add(picked.id)
+                    running_counts[oid] = current_running + 1
+                    if running_counts[oid] < max_concurrent_jobs_per_org:
+                        next_round.append(oid)
+            org_order = next_round
 
-    # Group candidates by organization, preserving priority/schedule order within each org
-    by_org: dict[uuid.UUID, list[ExecutionJob]] = {}
-    for job in candidates:
-        by_org.setdefault(job.organization_id, []).append(job)
-
-    # Order orgs by lowest active running count first for fairness, breaking ties by queue order
-    org_order = sorted(by_org.keys(), key=lambda oid: running_counts.get(oid, 0))
-
-    selected: list[ExecutionJob] = []
-    while len(selected) < limit and org_order:
-        next_round: list[uuid.UUID] = []
-        for oid in org_order:
-            if len(selected) >= limit:
-                break
-            current_running = running_counts.get(oid, 0)
-            if max_concurrent_jobs_per_org is not None and (
-                current_running >= max_concurrent_jobs_per_org
-            ):
-                continue
-            org_queue = by_org[oid]
-            if org_queue:
-                selected.append(org_queue.pop(0))
-                running_counts[oid] = current_running + 1
-            if org_queue and (
-                max_concurrent_jobs_per_org is None
-                or running_counts[oid] < max_concurrent_jobs_per_org
-            ):
-                next_round.append(oid)
-        org_order = next_round
-
-    if not selected:
-        db.commit()
-        return []
+        if not selected:
+            db.commit()
+            return []
 
     lease_expires = ref_now + timedelta(seconds=lease_duration_seconds)
     for job in selected:

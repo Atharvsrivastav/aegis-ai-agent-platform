@@ -14,6 +14,7 @@ from app.main import create_app
 from app.models.agent import AgentDefinition, AgentRun
 from app.models.observability import ExecutionTrace, ModelPricing
 from app.telemetry.pricing import calculate_cost_for_execution
+from tests.auth_helpers import authenticate_test_client
 
 
 def _register_agent(
@@ -279,8 +280,8 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
     """Verify P50/P95 latency, partial cost accounting, date filters, and pagination."""
     app = create_app(test_settings)
     with TestClient(app) as client:
-        client.headers.update({"X-API-Key": "test-aegis-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        org_id = authenticate_test_client(client, api_key="test-aegis-api-key")
         sf = app.state.session_factory
 
         now = datetime.now(UTC)
@@ -296,6 +297,7 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
 
         with sf() as db:
             agent = AgentDefinition(
+                organization_id=org_id,
                 name="metrics-agent",
                 model_provider="test",
                 model_name="test-model-v1",
@@ -310,6 +312,7 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
             for idx, (dur, st, cost) in enumerate(zip(durations, statuses, costs, strict=True)):
                 ts = now - timedelta(hours=5 - idx)
                 run = AgentRun(
+                    organization_id=org_id,
                     agent_id=agent_id,
                     status=st,
                     input={"prompt": f"p{idx}"},
@@ -318,6 +321,7 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
                 db.add(run)
                 db.flush()
                 trace = ExecutionTrace(
+                    organization_id=org_id,
                     trace_id=f"{idx:032x}",
                     run_id=run.id,
                     agent_id=agent_id,
@@ -403,13 +407,14 @@ def test_multi_currency_costs_never_summed_together(
     """Overview and cost summary must separate totals by currency without mixing."""
     app = create_app(test_settings)
     with TestClient(app) as client:
-        client.headers.update({"X-API-Key": "test-aegis-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        org_id = authenticate_test_client(client, api_key="test-aegis-api-key")
         sf = app.state.session_factory
         now = datetime.now(UTC)
 
         with sf() as db:
             agent = AgentDefinition(
+                organization_id=org_id,
                 name="multi-ccy-agent",
                 model_provider="test",
                 model_name="test-model-v1",
@@ -430,6 +435,7 @@ def test_multi_currency_costs_never_summed_together(
             ]
             for idx, (ccy, cost, st) in enumerate(entries):
                 run = AgentRun(
+                    organization_id=org_id,
                     agent_id=agent.id,
                     status=st,
                     input={"prompt": f"ccy-{idx}"},
@@ -439,6 +445,7 @@ def test_multi_currency_costs_never_summed_together(
                 db.flush()
                 db.add(
                     ExecutionTrace(
+                        organization_id=org_id,
                         trace_id=f"ccy{idx:029x}",
                         run_id=run.id,
                         agent_id=agent.id,

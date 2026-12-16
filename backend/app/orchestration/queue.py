@@ -32,15 +32,63 @@ def enqueue_job(
     db: Session,
     payload: JobSubmitRequest,
     *,
+    organization_id: uuid.UUID,
+    validate_resources: bool = True,
     now: datetime | None = None,
 ) -> tuple[ExecutionJob, bool]:
-    """Enqueue a new durable ExecutionJob, deduplicating on idempotency_key."""
+    """Enqueue a new durable ExecutionJob, scoped and deduplicated per organization."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+
+    if validate_resources:
+        from app.models.agent import AgentDefinition
+        from app.models.evaluation import EvaluationDataset
+        from app.orchestration.schemas import (
+            AgentExecutionJobPayload,
+            EvaluationExecutionJobPayload,
+        )
+
+        if payload.job_type == "agent_execution":
+            parsed_agent = AgentExecutionJobPayload.model_validate(payload.payload)
+            if (
+                db.scalar(
+                    select(AgentDefinition.id).where(
+                        AgentDefinition.id == parsed_agent.agent_id,
+                        AgentDefinition.organization_id == organization_id,
+                    )
+                )
+                is None
+            ):
+                raise JobNotFoundError(f"Agent '{parsed_agent.agent_id}' not found.")
+        elif payload.job_type == "evaluation_execution":
+            parsed_eval = EvaluationExecutionJobPayload.model_validate(payload.payload)
+            if (
+                db.scalar(
+                    select(AgentDefinition.id).where(
+                        AgentDefinition.id == parsed_eval.agent_id,
+                        AgentDefinition.organization_id == organization_id,
+                    )
+                )
+                is None
+            ):
+                raise JobNotFoundError(f"Agent '{parsed_eval.agent_id}' not found.")
+            if (
+                db.scalar(
+                    select(EvaluationDataset.id).where(
+                        EvaluationDataset.id == parsed_eval.dataset_id,
+                        EvaluationDataset.organization_id == organization_id,
+                    )
+                )
+                is None
+            ):
+                raise JobNotFoundError(
+                    f"EvaluationDataset '{parsed_eval.dataset_id}' not found."
+                )
 
     if payload.idempotency_key is not None:
         existing = db.scalar(
             select(ExecutionJob).where(
-                ExecutionJob.idempotency_key == payload.idempotency_key
+                ExecutionJob.organization_id == organization_id,
+                ExecutionJob.idempotency_key == payload.idempotency_key,
             )
         )
         if existing is not None:
@@ -54,6 +102,7 @@ def enqueue_job(
         initial_status = "queued"
 
     job = ExecutionJob(
+        organization_id=organization_id,
         job_type=payload.job_type,
         status=initial_status,
         priority=payload.priority,
@@ -71,7 +120,8 @@ def enqueue_job(
         if payload.idempotency_key is not None:
             existing = db.scalar(
                 select(ExecutionJob).where(
-                    ExecutionJob.idempotency_key == payload.idempotency_key
+                    ExecutionJob.organization_id == organization_id,
+                    ExecutionJob.idempotency_key == payload.idempotency_key,
                 )
             )
             if existing is not None:
@@ -358,9 +408,19 @@ def fail_or_retry_job(
     return job.status
 
 
-def get_job(db: Session, job_id: uuid.UUID) -> ExecutionJob:
-    """Fetch an ExecutionJob by ID or raise JobNotFoundError."""
-    job = db.get(ExecutionJob, job_id)
+def get_job(
+    db: Session,
+    job_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> ExecutionJob:
+    """Fetch an organization-scoped ExecutionJob by ID or raise JobNotFoundError."""
+    job = db.scalar(
+        select(ExecutionJob).where(
+            ExecutionJob.id == job_id,
+            ExecutionJob.organization_id == organization_id,
+        )
+    )
     if job is None:
         raise JobNotFoundError(f"ExecutionJob '{job_id}' not found.")
     return job
@@ -369,15 +429,20 @@ def get_job(db: Session, job_id: uuid.UUID) -> ExecutionJob:
 def list_jobs(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     status: str | None = None,
     job_type: str | None = None,
     worker_id: str | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[ExecutionJob], int]:
-    """List ExecutionJobs with optional filters and pagination."""
-    stmt = select(ExecutionJob)
-    count_stmt = select(func.count()).select_from(ExecutionJob)
+    """List organization-scoped ExecutionJobs with optional filters and pagination."""
+    stmt = select(ExecutionJob).where(ExecutionJob.organization_id == organization_id)
+    count_stmt = (
+        select(func.count())
+        .select_from(ExecutionJob)
+        .where(ExecutionJob.organization_id == organization_id)
+    )
 
     if status is not None:
         stmt = stmt.where(ExecutionJob.status == status)
@@ -402,11 +467,15 @@ def retry_job(
     db: Session,
     job_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     now: datetime | None = None,
 ) -> ExecutionJob:
-    """Manually re-enqueue a failed or dead_letter ExecutionJob."""
+    """Manually re-enqueue an organization-owned failed or dead_letter ExecutionJob."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
-    stmt = select(ExecutionJob).where(ExecutionJob.id == job_id)
+    stmt = select(ExecutionJob).where(
+        ExecutionJob.id == job_id,
+        ExecutionJob.organization_id == organization_id,
+    )
     if db.bind is not None and db.bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update()
 
@@ -437,14 +506,15 @@ def retry_job(
 def get_job_metrics(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     now: datetime | None = None,
 ) -> JobMetricsResponse:
-    """Compute operational job queue metrics from persisted ExecutionJob rows."""
+    """Compute organization-scoped job queue metrics from persisted ExecutionJob rows."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     rows = db.execute(
-        select(ExecutionJob.status, func.count(ExecutionJob.id)).group_by(
-            ExecutionJob.status
-        )
+        select(ExecutionJob.status, func.count(ExecutionJob.id))
+        .where(ExecutionJob.organization_id == organization_id)
+        .group_by(ExecutionJob.status)
     ).all()
     counts: dict[str, int] = {str(status_val): int(cnt) for status_val, cnt in rows}
 
@@ -460,13 +530,14 @@ def get_job_metrics(
                     ),
                     0,
                 )
-            )
+            ).where(ExecutionJob.organization_id == organization_id)
         )
         or 0
     )
     active_workers = int(
         db.scalar(
             select(func.count(func.distinct(ExecutionJob.worker_id))).where(
+                ExecutionJob.organization_id == organization_id,
                 ExecutionJob.status == "running",
                 ExecutionJob.worker_id.is_not(None),
             )
@@ -476,6 +547,7 @@ def get_job_metrics(
     expired_leases = int(
         db.scalar(
             select(func.count(ExecutionJob.id)).where(
+                ExecutionJob.organization_id == organization_id,
                 ExecutionJob.status == "running",
                 ExecutionJob.lease_expires_at.is_not(None),
                 ExecutionJob.lease_expires_at < ref_now,
@@ -490,7 +562,10 @@ def get_job_metrics(
             ExecutionJob.started_at,
             ExecutionJob.completed_at,
         )
-        .where(ExecutionJob.started_at.is_not(None))
+        .where(
+            ExecutionJob.organization_id == organization_id,
+            ExecutionJob.started_at.is_not(None),
+        )
         .order_by(ExecutionJob.started_at.desc())
         .limit(1000)
     ).all()

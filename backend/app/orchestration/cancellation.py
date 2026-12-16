@@ -16,11 +16,15 @@ def request_job_cancellation(
     db: Session,
     job_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     now: datetime | None = None,
 ) -> ExecutionJob:
-    """Cancel a queued/scheduled/retrying job immediately or signal a running job."""
+    """Cancel an org-owned queued/scheduled/retrying job or signal a running job."""
     ref_now = now if now is not None else datetime.now(UTC)
-    stmt = select(ExecutionJob).where(ExecutionJob.id == job_id)
+    stmt = select(ExecutionJob).where(
+        ExecutionJob.id == job_id,
+        ExecutionJob.organization_id == organization_id,
+    )
     if db.bind is not None and db.bind.dialect.name == "postgresql":
         stmt = stmt.with_for_update()
 

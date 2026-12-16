@@ -39,12 +39,19 @@ class ToolPolicy(Base):
             name="uq_tool_policy_agent_tool",
         ),
         Index("ix_tool_policies_agent_active", "agent_id", "is_active"),
+        Index("ix_tool_policies_org_agent", "organization_id", "agent_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     agent_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
@@ -80,6 +87,7 @@ class ToolAuditLog(Base):
     __tablename__ = "tool_audit_logs"
     __table_args__ = (
         Index("ix_tool_audit_logs_agent_created", "agent_id", "created_at"),
+        Index("ix_tool_audit_logs_org_created", "organization_id", "created_at"),
         Index("ix_tool_audit_logs_run_created", "run_id", "created_at"),
     )
 
@@ -87,6 +95,12 @@ class ToolAuditLog(Base):
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     run_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

@@ -7,6 +7,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import OrganizationContext, require_permission
+from app.auth.permissions import Permission
 from app.core.security import require_api_key
 from app.db.session import get_db
 from app.runtime.schemas import ModelProvider, RunStatus
@@ -55,6 +57,9 @@ def _validate_date_range(
     summary="Get platform-wide reliability and cost overview",
 )
 def get_overview(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -67,6 +72,7 @@ def get_overview(
     _validate_date_range(start_date, end_date)
     return compute_reliability_metrics(
         db,
+        organization_id=org_ctx.organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -83,6 +89,9 @@ def get_overview(
     summary="List traced agent runs",
 )
 def get_observed_runs(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -97,6 +106,7 @@ def get_observed_runs(
     _validate_date_range(start_date, end_date)
     items, total = list_observability_runs(
         db,
+        organization_id=org_ctx.organization_id,
         limit=limit,
         offset=offset,
         start_date=start_date,
@@ -122,11 +132,18 @@ def get_observed_runs(
 )
 def get_observed_run(
     run_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> ExecutionTraceDetail:
     """Return full ExecutionTrace and spans for a given run_id."""
     try:
-        trace = get_trace_by_run_id(db, run_id)
+        trace = get_trace_by_run_id(
+            db,
+            run_id,
+            organization_id=org_ctx.organization_id,
+        )
     except TraceNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -143,11 +160,18 @@ def get_observed_run(
 )
 def get_trace(
     trace_id: str,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> ExecutionTraceDetail:
     """Return full ExecutionTrace and spans for a given trace_id."""
     try:
-        trace = get_trace_by_trace_id(db, trace_id)
+        trace = get_trace_by_trace_id(
+            db,
+            trace_id,
+            organization_id=org_ctx.organization_id,
+        )
     except TraceNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -164,6 +188,9 @@ def get_trace(
 )
 def get_agent_reliability_metrics(
     agent_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -174,6 +201,7 @@ def get_agent_reliability_metrics(
         return get_agent_metrics(
             db,
             agent_id,
+            organization_id=org_ctx.organization_id,
             start_date=start_date,
             end_date=end_date,
         )
@@ -191,6 +219,9 @@ def get_agent_reliability_metrics(
     summary="Get cost breakdown by provider, model, and pricing version",
 )
 def get_costs(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.COSTS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     start_date: datetime | None = None,
     end_date: datetime | None = None,
@@ -202,6 +233,7 @@ def get_costs(
     _validate_date_range(start_date, end_date)
     return get_cost_summary(
         db,
+        organization_id=org_ctx.organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,

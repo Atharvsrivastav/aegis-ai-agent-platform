@@ -18,6 +18,7 @@ from app.main import create_app
 from app.models.evaluation import EvaluationResult, EvaluationRun
 from app.schemas.evaluation import EvaluationRunCreateRequest
 from app.services.evaluation_service import run_evaluation_suite
+from tests.auth_helpers import authenticate_test_client
 
 
 def _register_agent(
@@ -463,8 +464,8 @@ async def test_cancellation_persists_partial_progress_and_reraises(
     """CancelledError must not be swallowed and already-committed results survive."""
     app = create_app(test_settings)
     with TestClient(app) as client:
-        client.headers.update({"X-API-Key": "test-aegis-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        org_id = authenticate_test_client(client, api_key="test-aegis-api-key")
         ds = client.post(
             "/api/v1/evaluations/datasets",
             json={"name": "cancel-suite"},
@@ -500,6 +501,7 @@ async def test_cancellation_persists_partial_progress_and_reraises(
                             dataset_id=uuid.UUID(ds["id"]),
                             agent_id=uuid.UUID(agent_id),
                         ),
+                        organization_id=org_id,
                     )
 
         runs = client.get("/api/v1/evaluations/runs").json()["items"]
@@ -515,8 +517,8 @@ def test_stale_run_recovery_idempotency_and_unique_result_constraint(
     """Stale recovery finalizes missing cases once; DB rejects duplicate results."""
     app = create_app(test_settings)
     with TestClient(app) as client:
-        client.headers.update({"X-API-Key": "test-aegis-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        org_id = authenticate_test_client(client, api_key="test-aegis-api-key")
         ds = client.post(
             "/api/v1/evaluations/datasets",
             json={"name": "stale-suite"},
@@ -534,6 +536,7 @@ def test_stale_run_recovery_idempotency_and_unique_result_constraint(
         sf = app.state.session_factory
         with sf() as db:
             stale_run = EvaluationRun(
+                organization_id=org_id,
                 dataset_id=uuid.UUID(ds["id"]),
                 agent_id=uuid.UUID(agent_id),
                 status="running",
@@ -663,6 +666,9 @@ async def test_persistent_deadline_survives_resume_with_deterministic_clock(
                         db,
                         test_settings,
                         req,
+                        organization_id=uuid.UUID(
+                            client.get("/api/v1/auth/me").json()["active_organization_id"]
+                        ),
                         on_run_created=_capture_id,
                         clock=_clock,
                     )
@@ -680,6 +686,9 @@ async def test_persistent_deadline_survives_resume_with_deterministic_clock(
                     db,
                     test_settings,
                     req,
+                    organization_id=uuid.UUID(
+                        client.get("/api/v1/auth/me").json()["active_organization_id"]
+                    ),
                     existing_run_id=created_id,
                     clock=_clock,
                 )
@@ -723,6 +732,9 @@ async def test_persistent_deadline_survives_resume_with_deterministic_clock(
                     db,
                     test_settings,
                     req,
+                    organization_id=uuid.UUID(
+                        client.get("/api/v1/auth/me").json()["active_organization_id"]
+                    ),
                     existing_run_id=created_id,
                     clock=_clock,
                 )
@@ -780,7 +792,11 @@ async def test_judge_budget_exhaustion_and_expired_deadline_job_non_retryable(
         # Expired suite deadline in handle_evaluation_execution -> permanent_failure (non-retryable)
         sf = cast(Any, client.app).state.session_factory
         with sf() as db:
+            org_id = uuid.UUID(
+                client.get("/api/v1/auth/me").json()["active_organization_id"]
+            )
             eval_run = EvaluationRun(
+                organization_id=org_id,
                 dataset_id=uuid.UUID(ds["id"]),
                 agent_id=uuid.UUID(agent_id),
                 status="timed_out",
@@ -801,6 +817,7 @@ async def test_judge_budget_exhaustion_and_expired_deadline_job_non_retryable(
                     job_type="evaluation_execution",
                     payload={"dataset_id": ds["id"], "agent_id": agent_id},
                 ),
+                organization_id=org_id,
             )
             claim_next_jobs(db, worker_id="w-expired-eval", limit=1)
             job.result_reference = {"evaluation_run_id": str(eval_run.id)}

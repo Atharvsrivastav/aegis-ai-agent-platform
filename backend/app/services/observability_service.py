@@ -28,6 +28,7 @@ class TraceNotFoundError(Exception):
 def _apply_trace_filters(
     stmt: Any,
     *,
+    organization_id: uuid.UUID,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     agent_id: uuid.UUID | None = None,
@@ -35,7 +36,8 @@ def _apply_trace_filters(
     model: str | None = None,
     status: str | None = None,
 ) -> Any:
-    """Apply shared optional filters to an ExecutionTrace SQLAlchemy statement."""
+    """Apply mandatory organization filter and optional filters to ExecutionTrace."""
+    stmt = stmt.where(ExecutionTrace.organization_id == organization_id)
     if start_date is not None:
         stmt = stmt.where(ExecutionTrace.started_at >= start_date)
     if end_date is not None:
@@ -71,6 +73,7 @@ def _percentile(sorted_values: list[float], pct: float) -> float | None:
 def _compute_costs_by_currency(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     agent_id: uuid.UUID | None = None,
@@ -109,6 +112,7 @@ def _compute_costs_by_currency(
     )
     stmt = _apply_trace_filters(
         stmt,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -144,6 +148,7 @@ def _compute_costs_by_currency(
 def compute_reliability_metrics(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     agent_id: uuid.UUID | None = None,
@@ -199,6 +204,7 @@ def compute_reliability_metrics(
     )
     agg_stmt = _apply_trace_filters(
         agg_stmt,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -237,6 +243,7 @@ def compute_reliability_metrics(
     )
     durations_stmt = _apply_trace_filters(
         durations_stmt,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -248,6 +255,7 @@ def compute_reliability_metrics(
 
     costs_by_currency = _compute_costs_by_currency(
         db,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -292,6 +300,7 @@ def compute_reliability_metrics(
 def list_observability_runs(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
     start_date: datetime | None = None,
@@ -301,9 +310,10 @@ def list_observability_runs(
     model: str | None = None,
     status: str | None = None,
 ) -> tuple[list[ExecutionTrace], int]:
-    """Return paginated ExecutionTrace summaries matching filters."""
+    """Return paginated ExecutionTrace summaries scoped to an organization."""
     count_stmt = _apply_trace_filters(
         select(func.count()).select_from(ExecutionTrace),
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -315,6 +325,7 @@ def list_observability_runs(
 
     items_stmt = _apply_trace_filters(
         select(ExecutionTrace),
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -332,24 +343,40 @@ def list_observability_runs(
     return items, total
 
 
-def get_trace_by_run_id(db: Session, run_id: uuid.UUID) -> ExecutionTrace:
-    """Fetch an ExecutionTrace and its ordered spans by run_id."""
+def get_trace_by_run_id(
+    db: Session,
+    run_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> ExecutionTrace:
+    """Fetch an organization-scoped ExecutionTrace and its ordered spans by run_id."""
     trace = db.scalar(
         select(ExecutionTrace)
         .options(selectinload(ExecutionTrace.spans))
-        .where(ExecutionTrace.run_id == run_id)
+        .where(
+            ExecutionTrace.run_id == run_id,
+            ExecutionTrace.organization_id == organization_id,
+        )
     )
     if trace is None:
         raise TraceNotFoundError(f"ExecutionTrace for run '{run_id}' not found.")
     return trace
 
 
-def get_trace_by_trace_id(db: Session, trace_id: str) -> ExecutionTrace:
-    """Fetch an ExecutionTrace and its ordered spans by trace_id."""
+def get_trace_by_trace_id(
+    db: Session,
+    trace_id: str,
+    *,
+    organization_id: uuid.UUID,
+) -> ExecutionTrace:
+    """Fetch an organization-scoped ExecutionTrace and its ordered spans by trace_id."""
     trace = db.scalar(
         select(ExecutionTrace)
         .options(selectinload(ExecutionTrace.spans))
-        .where(ExecutionTrace.trace_id == trace_id)
+        .where(
+            ExecutionTrace.trace_id == trace_id,
+            ExecutionTrace.organization_id == organization_id,
+        )
     )
     if trace is None:
         raise TraceNotFoundError(f"ExecutionTrace '{trace_id}' not found.")
@@ -360,13 +387,15 @@ def get_agent_metrics(
     db: Session,
     agent_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
 ) -> ReliabilityMetricsResponse:
-    """Compute ReliabilityMetricsResponse scoped to an existing agent."""
-    get_agent(db, agent_id)
+    """Compute ReliabilityMetricsResponse scoped to an organization-owned agent."""
+    get_agent(db, agent_id, organization_id=organization_id)
     return compute_reliability_metrics(
         db,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -376,6 +405,7 @@ def get_agent_metrics(
 def get_cost_summary(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     start_date: datetime | None = None,
     end_date: datetime | None = None,
     agent_id: uuid.UUID | None = None,
@@ -410,6 +440,7 @@ def get_cost_summary(
     )
     stmt = _apply_trace_filters(
         stmt,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,
@@ -450,6 +481,7 @@ def get_cost_summary(
 
     totals_by_currency = _compute_costs_by_currency(
         db,
+        organization_id=organization_id,
         start_date=start_date,
         end_date=end_date,
         agent_id=agent_id,

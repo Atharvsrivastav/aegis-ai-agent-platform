@@ -6,6 +6,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import OrganizationContext, require_permission
+from app.auth.permissions import Permission
 from app.core.config import Settings, get_settings
 from app.core.security import require_api_key
 from app.db.session import get_db
@@ -70,11 +72,14 @@ def _to_dataset_response(ds: object) -> EvaluationDatasetResponse:
 )
 def post_dataset(
     payload: EvaluationDatasetCreateRequest,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationDatasetResponse:
     """Create a new EvaluationDataset (v1)."""
     try:
-        ds = create_dataset(db, payload)
+        ds = create_dataset(db, payload, organization_id=org_ctx.organization_id)
     except DatasetConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -92,11 +97,19 @@ def post_dataset(
 def post_dataset_version(
     name: str,
     payload: EvaluationDatasetVersionRequest,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationDatasetResponse:
     """Create the next version of a dataset, optionally copying cases."""
     try:
-        ds = create_dataset_version(db, name, payload)
+        ds = create_dataset_version(
+            db,
+            name,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except DatasetNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -112,13 +125,22 @@ def post_dataset_version(
     summary="List evaluation datasets",
 )
 def get_datasets(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
     name: str | None = None,
 ) -> EvaluationDatasetListResponse:
     """List paginated EvaluationDatasets."""
-    items, total = list_datasets(db, limit=limit, offset=offset, name=name)
+    items, total = list_datasets(
+        db,
+        organization_id=org_ctx.organization_id,
+        limit=limit,
+        offset=offset,
+        name=name,
+    )
     return EvaluationDatasetListResponse(
         items=[_to_dataset_response(item) for item in items],
         total=total,
@@ -135,11 +157,14 @@ def get_datasets(
 )
 def get_dataset_by_id(
     dataset_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationDatasetResponse:
     """Fetch an EvaluationDataset by ID."""
     try:
-        ds = get_dataset(db, dataset_id)
+        ds = get_dataset(db, dataset_id, organization_id=org_ctx.organization_id)
     except DatasetNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -157,11 +182,19 @@ def get_dataset_by_id(
 def post_case(
     dataset_id: uuid.UUID,
     payload: EvaluationCaseCreateRequest,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationCaseResponse:
     """Add an EvaluationCase to a mutable dataset."""
     try:
-        case = add_case(db, dataset_id, payload)
+        case = add_case(
+            db,
+            dataset_id,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except DatasetNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (DatasetConflictError, DatasetImmutableError) as exc:
@@ -177,13 +210,22 @@ def post_case(
 )
 def get_dataset_cases(
     dataset_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> EvaluationCaseListResponse:
     """List paginated cases for a dataset."""
     try:
-        items, total = list_cases(db, dataset_id, limit=limit, offset=offset)
+        items, total = list_cases(
+            db,
+            dataset_id,
+            organization_id=org_ctx.organization_id,
+            limit=limit,
+            offset=offset,
+        )
     except DatasetNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return EvaluationCaseListResponse(
@@ -204,11 +246,20 @@ def patch_case(
     dataset_id: uuid.UUID,
     case_id: uuid.UUID,
     payload: EvaluationCaseUpdateRequest,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationCaseResponse:
     """Update an EvaluationCase in a mutable dataset."""
     try:
-        case = update_case(db, dataset_id, case_id, payload)
+        case = update_case(
+            db,
+            dataset_id,
+            case_id,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except (DatasetNotFoundError, EvaluationCaseNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except DatasetImmutableError as exc:
@@ -224,11 +275,19 @@ def patch_case(
 def remove_case(
     dataset_id: uuid.UUID,
     case_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> Response:
     """Delete an EvaluationCase from a mutable dataset."""
     try:
-        delete_case(db, dataset_id, case_id)
+        delete_case(
+            db,
+            dataset_id,
+            case_id,
+            organization_id=org_ctx.organization_id,
+        )
     except (DatasetNotFoundError, EvaluationCaseNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except DatasetImmutableError as exc:
@@ -244,12 +303,20 @@ def remove_case(
 )
 async def post_evaluation_run(
     payload: EvaluationRunCreateRequest,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> EvaluationRunDetailResponse:
     """Execute an agent against all cases in a dataset and persist results."""
     try:
-        run = await run_evaluation_suite(db, settings, payload)
+        run = await run_evaluation_suite(
+            db,
+            settings,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except (DatasetNotFoundError, AgentNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
@@ -267,6 +334,9 @@ async def post_evaluation_run(
     summary="List evaluation runs",
 )
 def get_evaluation_runs(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -276,6 +346,7 @@ def get_evaluation_runs(
     """List paginated EvaluationRuns."""
     items, total = list_evaluation_runs(
         db,
+        organization_id=org_ctx.organization_id,
         limit=limit,
         offset=offset,
         agent_id=agent_id,
@@ -297,11 +368,14 @@ def get_evaluation_runs(
 )
 def get_evaluation_run_detail(
     run_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> EvaluationRunDetailResponse:
     """Fetch an EvaluationRun with all EvaluationResults."""
     try:
-        run = get_evaluation_run(db, run_id)
+        run = get_evaluation_run(db, run_id, organization_id=org_ctx.organization_id)
     except EvaluationRunNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return EvaluationRunDetailResponse.model_validate(run)
@@ -315,6 +389,9 @@ def get_evaluation_run_detail(
 )
 def post_recover_evaluation_run(
     run_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_WRITE))
+    ],
     db: Annotated[Session, Depends(get_db)],
     stale_after_seconds: Annotated[int, Query(ge=1, le=86400)] = 300,
 ) -> EvaluationRunDetailResponse:
@@ -323,6 +400,7 @@ def post_recover_evaluation_run(
         run = recover_stale_evaluation_run(
             db,
             run_id,
+            organization_id=org_ctx.organization_id,
             stale_after_seconds=stale_after_seconds,
         )
     except EvaluationRunNotFoundError as exc:
@@ -346,10 +424,17 @@ def post_recover_evaluation_run(
 )
 def get_agent_eval_metrics(
     agent_id: uuid.UUID,
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.EVALUATIONS_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> AgentEvaluationMetricsResponse:
     """Return aggregated evaluation metrics and failure breakdown for an agent."""
     try:
-        return get_agent_evaluation_metrics(db, agent_id)
+        return get_agent_evaluation_metrics(
+            db,
+            agent_id,
+            organization_id=org_ctx.organization_id,
+        )
     except AgentNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

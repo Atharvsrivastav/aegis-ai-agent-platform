@@ -6,6 +6,8 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import OrganizationContext, require_permission
+from app.auth.permissions import Permission
 from app.core.security import require_api_key
 from app.db.session import get_db
 from app.orchestration.cancellation import request_job_cancellation
@@ -46,10 +48,21 @@ router = APIRouter(
 )
 def submit_job(
     payload: JobSubmitRequest,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobSubmitResponse:
     """Enqueue an idempotent durable ExecutionJob for worker processing."""
-    job, _created = enqueue_job(db, payload)
+    try:
+        job, _created = enqueue_job(
+            db,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
     return JobSubmitResponse(
         job_id=job.id,
         status=cast(JobStatus, job.status),
@@ -64,10 +77,11 @@ def submit_job(
     summary="Get operational metrics for durable jobs",
 )
 def read_job_metrics(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobMetricsResponse:
     """Return queue depth, retry totals, active workers, and latency averages."""
-    return get_job_metrics(db)
+    return get_job_metrics(db, organization_id=org_ctx.organization_id)
 
 
 @router.get(
@@ -94,6 +108,7 @@ def read_worker_fleet(
     summary="List dead-lettered jobs",
 )
 def list_dead_letter_jobs(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_READ))],
     db: Annotated[Session, Depends(get_db)],
     job_type: Annotated[JobType | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -102,6 +117,7 @@ def list_dead_letter_jobs(
     """List jobs in dead_letter status with pagination."""
     items, total = list_jobs(
         db,
+        organization_id=org_ctx.organization_id,
         status="dead_letter",
         job_type=job_type,
         limit=limit,
@@ -122,11 +138,12 @@ def list_dead_letter_jobs(
 )
 def get_dead_letter_job(
     job_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobResponse:
     """Retrieve a dead-lettered job by ID."""
     try:
-        job = get_job(db, job_id)
+        job = get_job(db, job_id, organization_id=org_ctx.organization_id)
     except JobNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -147,11 +164,12 @@ def get_dead_letter_job(
 )
 def read_job(
     job_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobResponse:
     """Retrieve a durable ExecutionJob by ID."""
     try:
-        job = get_job(db, job_id)
+        job = get_job(db, job_id, organization_id=org_ctx.organization_id)
     except JobNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -166,6 +184,7 @@ def read_job(
     summary="List durable jobs with filtering and pagination",
 )
 def read_jobs(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_READ))],
     db: Annotated[Session, Depends(get_db)],
     job_status: Annotated[JobStatus | None, Query(alias="status")] = None,
     job_type: Annotated[JobType | None, Query()] = None,
@@ -176,6 +195,7 @@ def read_jobs(
     """List durable jobs filtered by status, job_type, or worker_id."""
     items, total = list_jobs(
         db,
+        organization_id=org_ctx.organization_id,
         status=job_status,
         job_type=job_type,
         worker_id=worker_id,
@@ -197,11 +217,16 @@ def read_jobs(
 )
 def cancel_job(
     job_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobResponse:
     """Request immediate or cooperative cancellation for an ExecutionJob."""
     try:
-        job = request_job_cancellation(db, job_id)
+        job = request_job_cancellation(
+            db,
+            job_id,
+            organization_id=org_ctx.organization_id,
+        )
     except JobNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -222,11 +247,12 @@ def cancel_job(
 )
 def retry_failed_job(
     job_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
 ) -> JobResponse:
     """Reset a failed or dead_letter ExecutionJob back to queued."""
     try:
-        job = retry_job(db, job_id)
+        job = retry_job(db, job_id, organization_id=org_ctx.organization_id)
     except JobNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

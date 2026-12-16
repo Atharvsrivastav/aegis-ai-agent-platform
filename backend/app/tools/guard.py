@@ -43,12 +43,14 @@ class ToolGuard:
         self,
         *,
         db: Session,
+        organization_id: uuid.UUID,
         agent_id: uuid.UUID,
         run_id: uuid.UUID,
         tracer: ExecutionTracer,
         registry: ToolRegistry = DEFAULT_TOOL_REGISTRY,
     ) -> None:
         self._db = db
+        self._organization_id = organization_id
         self._agent_id = agent_id
         self._run_id = run_id
         self._tracer = tracer
@@ -67,6 +69,7 @@ class ToolGuard:
     ) -> None:
         self._db.add(
             ToolAuditLog(
+                organization_id=self._organization_id,
                 run_id=self._run_id,
                 agent_id=self._agent_id,
                 trace_id=self._tracer.trace_id,
@@ -116,6 +119,7 @@ class ToolGuard:
 
         policy = self._db.scalar(
             select(ToolPolicy).where(
+                ToolPolicy.organization_id == self._organization_id,
                 ToolPolicy.agent_id == self._agent_id,
                 ToolPolicy.tool_name == tool_name,
             )

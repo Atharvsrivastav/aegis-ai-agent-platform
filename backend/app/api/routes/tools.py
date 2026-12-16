@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import OrganizationContext, require_permission
+from app.auth.permissions import Permission
 from app.core.security import require_api_key
 from app.db.session import get_db
 from app.schemas.tool import (
@@ -42,7 +44,9 @@ router = APIRouter(
     status_code=status.HTTP_200_OK,
     summary="List registered built-in tools",
 )
-def get_registered_tools() -> ToolListResponse:
+def get_registered_tools(
+    _org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.TOOLS_READ))],
+) -> ToolListResponse:
     """Return all built-in tools and their strict parameter schemas."""
     specs = DEFAULT_TOOL_REGISTRY.list_specs()
     return ToolListResponse(
@@ -64,6 +68,7 @@ def get_registered_tools() -> ToolListResponse:
     summary="Query tool invocation audit logs",
 )
 def get_tool_audit_logs(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.TOOLS_READ))],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -82,6 +87,7 @@ def get_tool_audit_logs(
         )
     items, total = list_tool_audit_logs(
         db,
+        organization_id=org_ctx.organization_id,
         limit=limit,
         offset=offset,
         agent_id=agent_id,
@@ -109,11 +115,18 @@ def put_agent_tool_policy(
     agent_id: uuid.UUID,
     tool_name: str,
     payload: ToolPolicyUpsertRequest,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.TOOLS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
 ) -> ToolPolicyResponse:
     """Upsert a ToolPolicy for a registered agent and built-in tool."""
     try:
-        policy = upsert_tool_policy(db, agent_id, tool_name, payload)
+        policy = upsert_tool_policy(
+            db,
+            agent_id,
+            tool_name,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except (AgentNotFoundError, ToolNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -130,11 +143,16 @@ def put_agent_tool_policy(
 )
 def get_agent_tool_policies(
     agent_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.TOOLS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> ToolPolicyListResponse:
     """List all ToolPolicies configured for an agent."""
     try:
-        items = list_agent_tool_policies(db, agent_id)
+        items = list_agent_tool_policies(
+            db,
+            agent_id,
+            organization_id=org_ctx.organization_id,
+        )
     except AgentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -154,11 +172,17 @@ def get_agent_tool_policies(
 def remove_agent_tool_policy(
     agent_id: uuid.UUID,
     tool_name: str,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.TOOLS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
 ) -> Response:
     """Delete a ToolPolicy for an agent and tool."""
     try:
-        delete_tool_policy(db, agent_id, tool_name)
+        delete_tool_policy(
+            db,
+            agent_id,
+            tool_name,
+            organization_id=org_ctx.organization_id,
+        )
     except (AgentNotFoundError, ToolPolicyNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

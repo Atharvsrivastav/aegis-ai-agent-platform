@@ -66,11 +66,19 @@ class EvaluationRunActiveError(Exception):
     """Raised when attempting to recover an EvaluationRun that is not yet stale."""
 
 
-def _lock_dataset_for_mutation(db: Session, dataset_id: uuid.UUID) -> EvaluationDataset:
+def _lock_dataset_for_mutation(
+    db: Session,
+    dataset_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> EvaluationDataset:
     """Lock dataset row and reject mutations if locked or referenced by a run."""
     dataset = db.scalar(
         select(EvaluationDataset)
-        .where(EvaluationDataset.id == dataset_id)
+        .where(
+            EvaluationDataset.id == dataset_id,
+            EvaluationDataset.organization_id == organization_id,
+        )
         .with_for_update()
     )
     if dataset is None:
@@ -79,7 +87,10 @@ def _lock_dataset_for_mutation(db: Session, dataset_id: uuid.UUID) -> Evaluation
     has_runs = (
         db.scalar(
             select(EvaluationRun.id)
-            .where(EvaluationRun.dataset_id == dataset_id)
+            .where(
+                EvaluationRun.dataset_id == dataset_id,
+                EvaluationRun.organization_id == organization_id,
+            )
             .limit(1)
         )
         is not None
@@ -95,9 +106,12 @@ def _lock_dataset_for_mutation(db: Session, dataset_id: uuid.UUID) -> Evaluation
 def create_dataset(
     db: Session,
     payload: EvaluationDatasetCreateRequest,
+    *,
+    organization_id: uuid.UUID,
 ) -> EvaluationDataset:
-    """Create version 1 of a new EvaluationDataset."""
+    """Create version 1 of a new EvaluationDataset scoped to an organization."""
     dataset = EvaluationDataset(
+        organization_id=organization_id,
         name=payload.name,
         version=1,
         description=payload.description,
@@ -119,11 +133,16 @@ def create_dataset_version(
     db: Session,
     name: str,
     payload: EvaluationDatasetVersionRequest,
+    *,
+    organization_id: uuid.UUID,
 ) -> EvaluationDataset:
-    """Create the next sequential version of an existing EvaluationDataset."""
+    """Create the next sequential version of an org-scoped EvaluationDataset."""
     latest = db.scalar(
         select(EvaluationDataset)
-        .where(EvaluationDataset.name == name)
+        .where(
+            EvaluationDataset.organization_id == organization_id,
+            EvaluationDataset.name == name,
+        )
         .order_by(EvaluationDataset.version.desc())
         .limit(1)
     )
@@ -132,6 +151,7 @@ def create_dataset_version(
 
     new_version = latest.version + 1
     new_ds = EvaluationDataset(
+        organization_id=organization_id,
         name=name,
         version=new_version,
         description=payload.description
@@ -147,6 +167,7 @@ def create_dataset_version(
             select(EvaluationDataset)
             .options(selectinload(EvaluationDataset.cases))
             .where(
+                EvaluationDataset.organization_id == organization_id,
                 EvaluationDataset.name == name,
                 EvaluationDataset.version == payload.copy_from_version,
             )
@@ -177,12 +198,20 @@ def create_dataset_version(
     return new_ds
 
 
-def get_dataset(db: Session, dataset_id: uuid.UUID) -> EvaluationDataset:
-    """Fetch an EvaluationDataset with its cases."""
+def get_dataset(
+    db: Session,
+    dataset_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> EvaluationDataset:
+    """Fetch an organization-scoped EvaluationDataset with its cases."""
     dataset = db.scalar(
         select(EvaluationDataset)
         .options(selectinload(EvaluationDataset.cases))
-        .where(EvaluationDataset.id == dataset_id)
+        .where(
+            EvaluationDataset.id == dataset_id,
+            EvaluationDataset.organization_id == organization_id,
+        )
     )
     if dataset is None:
         raise DatasetNotFoundError(f"EvaluationDataset '{dataset_id}' not found.")
@@ -192,14 +221,21 @@ def get_dataset(db: Session, dataset_id: uuid.UUID) -> EvaluationDataset:
 def list_datasets(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
     name: str | None = None,
 ) -> tuple[list[EvaluationDataset], int]:
-    """List EvaluationDatasets with pagination."""
-    count_stmt = select(func.count()).select_from(EvaluationDataset)
-    items_stmt = select(EvaluationDataset).options(
-        selectinload(EvaluationDataset.cases)
+    """List organization-scoped EvaluationDatasets with pagination."""
+    count_stmt = (
+        select(func.count())
+        .select_from(EvaluationDataset)
+        .where(EvaluationDataset.organization_id == organization_id)
+    )
+    items_stmt = (
+        select(EvaluationDataset)
+        .options(selectinload(EvaluationDataset.cases))
+        .where(EvaluationDataset.organization_id == organization_id)
     )
     if name is not None:
         count_stmt = count_stmt.where(EvaluationDataset.name == name)
@@ -223,9 +259,11 @@ def add_case(
     db: Session,
     dataset_id: uuid.UUID,
     payload: EvaluationCaseCreateRequest,
+    *,
+    organization_id: uuid.UUID,
 ) -> EvaluationCase:
-    """Add a test case to a mutable EvaluationDataset."""
-    _lock_dataset_for_mutation(db, dataset_id)
+    """Add a test case to a mutable org-owned EvaluationDataset."""
+    _lock_dataset_for_mutation(db, dataset_id, organization_id=organization_id)
     case = EvaluationCase(
         dataset_id=dataset_id,
         case_key=payload.case_key,
@@ -251,9 +289,11 @@ def update_case(
     dataset_id: uuid.UUID,
     case_id: uuid.UUID,
     payload: EvaluationCaseUpdateRequest,
+    *,
+    organization_id: uuid.UUID,
 ) -> EvaluationCase:
-    """Update a test case in a mutable EvaluationDataset."""
-    _lock_dataset_for_mutation(db, dataset_id)
+    """Update a test case in a mutable org-owned EvaluationDataset."""
+    _lock_dataset_for_mutation(db, dataset_id, organization_id=organization_id)
     case = db.scalar(
         select(EvaluationCase).where(
             EvaluationCase.id == case_id,
@@ -283,9 +323,11 @@ def delete_case(
     db: Session,
     dataset_id: uuid.UUID,
     case_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
 ) -> None:
-    """Delete a test case from a mutable EvaluationDataset."""
-    _lock_dataset_for_mutation(db, dataset_id)
+    """Delete a test case from a mutable org-owned EvaluationDataset."""
+    _lock_dataset_for_mutation(db, dataset_id, organization_id=organization_id)
     case = db.scalar(
         select(EvaluationCase).where(
             EvaluationCase.id == case_id,
@@ -304,11 +346,12 @@ def list_cases(
     db: Session,
     dataset_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[EvaluationCase], int]:
-    """List cases for a dataset with pagination."""
-    get_dataset(db, dataset_id)
+    """List cases for an org-owned dataset with pagination."""
+    get_dataset(db, dataset_id, organization_id=organization_id)
     total: int = (
         db.scalar(
             select(func.count())
@@ -340,18 +383,22 @@ async def run_evaluation_suite(
     settings: Settings,
     payload: EvaluationRunCreateRequest,
     *,
+    organization_id: uuid.UUID,
     existing_run_id: uuid.UUID | None = None,
     on_run_created: Callable[[uuid.UUID], None] | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> EvaluationRun:
     """Execute or resume a reproducible EvaluationRun with strict case isolation and budgets."""
     now_fn = clock or (lambda: datetime.now(UTC))
-    agent = get_agent(db, payload.agent_id)
+    agent = get_agent(db, payload.agent_id, organization_id=organization_id)
 
     dataset = db.scalar(
         select(EvaluationDataset)
         .options(selectinload(EvaluationDataset.cases))
-        .where(EvaluationDataset.id == payload.dataset_id)
+        .where(
+            EvaluationDataset.id == payload.dataset_id,
+            EvaluationDataset.organization_id == organization_id,
+        )
         .with_for_update()
     )
     if dataset is None:
@@ -378,7 +425,10 @@ async def run_evaluation_suite(
     if existing_run_id is not None:
         eval_run_opt = db.scalar(
             select(EvaluationRun)
-            .where(EvaluationRun.id == existing_run_id)
+            .where(
+                EvaluationRun.id == existing_run_id,
+                EvaluationRun.organization_id == organization_id,
+            )
             .with_for_update()
         )
         if eval_run_opt is None:
@@ -387,7 +437,7 @@ async def run_evaluation_suite(
             )
         eval_run = eval_run_opt
         if eval_run.status == "completed":
-            return get_evaluation_run(db, eval_run.id)
+            return get_evaluation_run(db, eval_run.id, organization_id=organization_id)
 
         existing_results = list(
             db.scalars(
@@ -447,6 +497,7 @@ async def run_evaluation_suite(
             "configuration": dict(agent.configuration),
         }
         eval_run = EvaluationRun(
+            organization_id=organization_id,
             dataset_id=dataset.id,
             agent_id=agent.id,
             status="pending",
@@ -540,6 +591,7 @@ async def run_evaluation_suite(
                         context=dict(case.input_context),
                     ),
                 ),
+                organization_id=organization_id,
                 timeout_override_seconds=remaining_time,
                 max_total_tokens_override=remaining_tokens,
             )
@@ -725,19 +777,23 @@ def recover_stale_evaluation_run(
     db: Session,
     run_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     stale_after_seconds: int = 300,
 ) -> EvaluationRun:
     """Idempotently finalize a stale pending/running EvaluationRun without duplicates."""
     eval_run = db.scalar(
         select(EvaluationRun)
-        .where(EvaluationRun.id == run_id)
+        .where(
+            EvaluationRun.id == run_id,
+            EvaluationRun.organization_id == organization_id,
+        )
         .with_for_update()
     )
     if eval_run is None:
         raise EvaluationRunNotFoundError(f"EvaluationRun '{run_id}' not found.")
 
     if eval_run.status not in {"pending", "running"}:
-        return get_evaluation_run(db, run_id)
+        return get_evaluation_run(db, run_id, organization_id=organization_id)
 
     now = datetime.now(UTC)
     ref_time = eval_run.started_at or eval_run.created_at
@@ -807,15 +863,23 @@ def recover_stale_evaluation_run(
     eval_run.completed_at = now
 
     db.commit()
-    return get_evaluation_run(db, run_id)
+    return get_evaluation_run(db, run_id, organization_id=organization_id)
 
 
-def get_evaluation_run(db: Session, run_id: uuid.UUID) -> EvaluationRun:
-    """Fetch an EvaluationRun with its results."""
+def get_evaluation_run(
+    db: Session,
+    run_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> EvaluationRun:
+    """Fetch an organization-scoped EvaluationRun with its results."""
     run = db.scalar(
         select(EvaluationRun)
         .options(selectinload(EvaluationRun.results))
-        .where(EvaluationRun.id == run_id)
+        .where(
+            EvaluationRun.id == run_id,
+            EvaluationRun.organization_id == organization_id,
+        )
     )
     if run is None:
         raise EvaluationRunNotFoundError(f"EvaluationRun '{run_id}' not found.")
@@ -825,14 +889,21 @@ def get_evaluation_run(db: Session, run_id: uuid.UUID) -> EvaluationRun:
 def list_evaluation_runs(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
     agent_id: uuid.UUID | None = None,
     dataset_id: uuid.UUID | None = None,
 ) -> tuple[list[EvaluationRun], int]:
-    """List EvaluationRuns with pagination and optional filters."""
-    count_stmt = select(func.count()).select_from(EvaluationRun)
-    items_stmt = select(EvaluationRun)
+    """List organization-scoped EvaluationRuns with pagination and optional filters."""
+    count_stmt = (
+        select(func.count())
+        .select_from(EvaluationRun)
+        .where(EvaluationRun.organization_id == organization_id)
+    )
+    items_stmt = select(EvaluationRun).where(
+        EvaluationRun.organization_id == organization_id
+    )
     if agent_id is not None:
         count_stmt = count_stmt.where(EvaluationRun.agent_id == agent_id)
         items_stmt = items_stmt.where(EvaluationRun.agent_id == agent_id)
@@ -854,15 +925,20 @@ def list_evaluation_runs(
 def get_agent_evaluation_metrics(
     db: Session,
     agent_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
 ) -> AgentEvaluationMetricsResponse:
-    """Aggregate evaluation pass rates, scores, and failure taxonomy for an agent."""
-    get_agent(db, agent_id)
+    """Aggregate evaluation pass rates, scores, and failure taxonomy for an org agent."""
+    get_agent(db, agent_id, organization_id=organization_id)
 
     run_count: int = (
         db.scalar(
             select(func.count())
             .select_from(EvaluationRun)
-            .where(EvaluationRun.agent_id == agent_id)
+            .where(
+                EvaluationRun.agent_id == agent_id,
+                EvaluationRun.organization_id == organization_id,
+            )
         )
         or 0
     )
@@ -881,7 +957,10 @@ def get_agent_evaluation_metrics(
             EvaluationRun,
             EvaluationResult.evaluation_run_id == EvaluationRun.id,
         )
-        .where(EvaluationRun.agent_id == agent_id)
+        .where(
+            EvaluationRun.agent_id == agent_id,
+            EvaluationRun.organization_id == organization_id,
+        )
     ).one()
 
     total_cases = int(agg_row[0] or 0)
@@ -900,6 +979,7 @@ def get_agent_evaluation_metrics(
         )
         .where(
             EvaluationRun.agent_id == agent_id,
+            EvaluationRun.organization_id == organization_id,
             EvaluationResult.failure_category.is_not(None),
         )
         .group_by(EvaluationResult.failure_category)

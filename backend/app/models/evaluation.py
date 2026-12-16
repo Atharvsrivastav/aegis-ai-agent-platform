@@ -36,13 +36,24 @@ class EvaluationDataset(Base):
 
     __tablename__ = "evaluation_datasets"
     __table_args__ = (
-        UniqueConstraint("name", "version", name="uq_eval_dataset_name_version"),
+        UniqueConstraint(
+            "organization_id",
+            "name",
+            "version",
+            name="uq_eval_dataset_org_name_version",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -127,12 +138,19 @@ class EvaluationRun(Base):
     __tablename__ = "evaluation_runs"
     __table_args__ = (
         Index("ix_eval_runs_agent_created", "agent_id", "created_at"),
+        Index("ix_eval_runs_org_created", "organization_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     dataset_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

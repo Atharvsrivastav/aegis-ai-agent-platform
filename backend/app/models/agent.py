@@ -13,6 +13,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -31,15 +32,23 @@ class AgentDefinition(Base):
     """Persistent definition of an AI agent configuration."""
 
     __tablename__ = "agent_definitions"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "name", name="uq_agent_definitions_org_name"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
     )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(
         String(120),
-        unique=True,
         nullable=False,
         index=True,
     )
@@ -77,12 +86,19 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
     __table_args__ = (
         Index("ix_agent_runs_agent_id_created_at", "agent_id", "created_at"),
+        Index("ix_agent_runs_org_created", "organization_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     agent_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),

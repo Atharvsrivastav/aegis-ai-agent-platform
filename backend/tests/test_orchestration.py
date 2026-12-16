@@ -97,7 +97,15 @@ def test_state_transitions_and_retry_classification() -> None:
 
 def test_job_submission_idempotency_and_payload_validation(client: TestClient) -> None:
     """POST /api/v1/jobs returns 202, deduplicates idempotency_key, and validates payloads."""
-    aid = str(uuid.uuid4())
+    aid = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "job-submit-agent",
+            "model_provider": "test",
+            "model_name": "test-model-v1",
+            "system_prompt": "Be concise.",
+        },
+    ).json()["id"]
     r1 = client.post(
         "/api/v1/jobs",
         json={
@@ -138,6 +146,7 @@ def test_job_submission_idempotency_and_payload_validation(client: TestClient) -
 def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) -> None:
     """Verify priority ordering, scheduled_at gating, lease fencing, recovery, and DLQ."""
     sf = cast(Any, client.app).state.session_factory
+    org_id = uuid.UUID(client.get("/api/v1/auth/me").json()["active_organization_id"])
     now = datetime.now(UTC)
 
     with sf() as db:
@@ -148,6 +157,8 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
                 payload={"agent_id": str(uuid.uuid4()), "prompt": "low"},
                 priority=1,
             ),
+            organization_id=org_id,
+            validate_resources=False,
             now=now,
         )
         high, _ = enqueue_job(
@@ -157,6 +168,8 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
                 payload={"agent_id": str(uuid.uuid4()), "prompt": "high"},
                 priority=10,
             ),
+            organization_id=org_id,
+            validate_resources=False,
             now=now,
         )
         future, _ = enqueue_job(
@@ -167,6 +180,8 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
                 priority=100,
                 scheduled_at=now + timedelta(minutes=10),
             ),
+            organization_id=org_id,
+            validate_resources=False,
             now=now,
         )
         assert future.status == "scheduled"
@@ -250,13 +265,23 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
 def test_cancellation_immediate_cooperative_and_idempotent(client: TestClient) -> None:
     """Verify immediate cancellation, cooperative running cancellation, and 409 on terminal."""
     sf = cast(Any, client.app).state.session_factory
+    org_id = uuid.UUID(client.get("/api/v1/auth/me").json()["active_organization_id"])
+    aid = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "cancel-job-agent",
+            "model_provider": "test",
+            "model_name": "test-model-v1",
+            "system_prompt": "Be concise.",
+        },
+    ).json()["id"]
 
     # Queued job cancels immediately
     q_resp = client.post(
         "/api/v1/jobs",
         json={
             "job_type": "agent_execution",
-            "payload": {"agent_id": str(uuid.uuid4()), "prompt": "cancel me"},
+            "payload": {"agent_id": aid, "prompt": "cancel me"},
         },
     ).json()
     c1 = client.post(f"/api/v1/jobs/{q_resp['job_id']}/cancel")
@@ -276,9 +301,11 @@ def test_cancellation_immediate_cooperative_and_idempotent(client: TestClient) -
                 job_type="agent_execution",
                 payload={"agent_id": str(uuid.uuid4()), "prompt": "running"},
             ),
+            organization_id=org_id,
+            validate_resources=False,
         )
         claim_next_jobs(db, worker_id="w-cancel", limit=1)
-        cancelled = request_job_cancellation(db, j.id)
+        cancelled = request_job_cancellation(db, j.id, organization_id=org_id)
         assert cancelled.status == "running"
         assert cancelled.cancel_requested is True
         valid, cancel_req = renew_lease(
@@ -294,6 +321,8 @@ def test_cancellation_immediate_cooperative_and_idempotent(client: TestClient) -
                 job_type="agent_execution",
                 payload={"agent_id": str(uuid.uuid4()), "prompt": "done"},
             ),
+            organization_id=org_id,
+            validate_resources=False,
         )
         claim_next_jobs(db, worker_id="w-done", limit=1)
         complete_job(db, job_id=j_done.id, worker_id="w-done")
@@ -466,6 +495,7 @@ async def test_evaluation_resumption_and_agent_idempotent_retry(
         )
 
     # Simulate an EvaluationRun that completed 1 case and wrote 2 unexecuted placeholders
+    org_id = uuid.UUID(client.get("/api/v1/auth/me").json()["active_organization_id"])
     with sf() as db:
         job, _ = enqueue_job(
             db,
@@ -473,6 +503,7 @@ async def test_evaluation_resumption_and_agent_idempotent_retry(
                 job_type="evaluation_execution",
                 payload={"dataset_id": ds_id, "agent_id": agent_id},
             ),
+            organization_id=org_id,
         )
         claim_next_jobs(db, worker_id="w-resume", limit=1)
 
@@ -485,6 +516,7 @@ async def test_evaluation_resumption_and_agent_idempotent_retry(
             .all()
         )
         eval_run = EvaluationRun(
+            organization_id=org_id,
             dataset_id=uuid.UUID(ds_id),
             agent_id=uuid.UUID(agent_id),
             status="partial_failure",
@@ -503,6 +535,7 @@ async def test_evaluation_resumption_and_agent_idempotent_retry(
         db.refresh(eval_run)
 
         existing_agent_run = AgentRun(
+            organization_id=org_id,
             agent_id=uuid.UUID(agent_id),
             status="completed",
             input={"prompt": "Resume prompt 0", "context": {}},
@@ -563,6 +596,7 @@ async def test_evaluation_resumption_and_agent_idempotent_retry(
                 job_type="agent_execution",
                 payload={"agent_id": agent_id, "prompt": "Already done"},
             ),
+            organization_id=org_id,
         )
         claim_next_jobs(db, worker_id="w-agent-idem", limit=1)
         agent_job.result_reference = {"agent_run_id": str(existing_agent_run.id)}

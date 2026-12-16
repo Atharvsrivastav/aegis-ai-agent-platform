@@ -8,6 +8,8 @@
 2. **PostgreSQL 16 Integration & Concurrency Tests** (`backend/tests/test_postgres_integration.py`):
    - `test_postgres_skip_locked_concurrent_claiming_and_fencing`: 4 concurrent worker threads claiming via `FOR UPDATE SKIP LOCKED` with zero duplicate claims, duplicate `idempotency_key` prevention, lease recovery, and stale-worker fencing.
    - `test_postgres_independent_api_and_worker_processes`: Spawns separate `uvicorn` API and `python -m app.orchestration.worker` OS processes against PostgreSQL 16, verifies `/health/orchestration`, runs both `agent_execution` and `evaluation_execution` jobs end-to-end, and verifies graceful `SIGTERM` worker shutdown marks `worker_heartbeats.status = 'stopped'`.
+   - `test_postgres_concurrent_evaluation_recovery_and_budget_integrity`: Runs 4 concurrent recovery threads against a stale `EvaluationRun` on PostgreSQL 16, verifying `uq_eval_result_run_case` prevents duplicate results and `deadline_at` is never extended.
+   - `test_evaluations.py` (M5.2): Deterministic-clock tests verifying `60s -> 40s elapsed -> 20s remaining` across resume, expired-deadline non-retryable classification, and judge token-budget exhaustion halting.
    - Executed in GitHub Actions against `postgres:16-alpine` with `AEGIS_REQUIRE_POSTGRES_TESTS=1` (never skipped).
 
 ## Synthetic Load Test

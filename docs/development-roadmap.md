@@ -36,6 +36,7 @@
 - [x] PostgreSQL-backed `ExecutionJob` queue (`0007_durable_execution_jobs`) with `FOR UPDATE SKIP LOCKED` claiming ([ADR-0008](adr/0008-durable-job-orchestration.md))
 - [x] Standalone `DurableWorker` (`python -m app.orchestration.worker`) with bounded concurrency, lease heartbeats, expired-lease recovery, exponential backoff + jitter, dead-letter queue, cooperative cancellation, and `/api/v1/jobs` APIs
 - [x] **M5.1 Production Readiness & Reliability Hardening** ([ADR-0009](adr/0009-production-deployment-and-reliability.md)): resumable `EvaluationRun` retries, idempotent `AgentRun` retry short-circuit, `worker_heartbeats` (`0008_worker_heartbeats`), `/health/orchestration`, `/api/v1/jobs/workers`, multi-stage `backend/Dockerfile`, and independent-process PostgreSQL 16 E2E tests
+- [x] **M5.2 Evaluation Budget Integrity & Recovery Edge Cases** ([ADR-0010](adr/0010-evaluation-budget-and-recovery-semantics.md)): persistent `EvaluationRun.deadline_at` & `recovery_count` (`0009_eval_deadline_and_recovery`), judge token/deadline pre-checks, non-retryable expired suite deadlines, and deterministic-clock / concurrent PG 16 recovery tests
 
 ## Milestone 6: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.

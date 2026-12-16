@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0008_worker_heartbeats"
+            assert version == "0009_eval_deadline_and_recovery"
         finally:
             engine.dispose()
 
@@ -854,4 +854,109 @@ def test_postgres_independent_api_and_worker_processes(
                     )
         finally:
             engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PG 16 concurrent recover_stale_evaluation_run and deadline_at preservation."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    from app.db.session import create_session_factory
+    from app.models.evaluation import EvaluationResult, EvaluationRun
+    from app.services.evaluation_service import recover_stale_evaluation_run
+
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", "pg-test-key")
+    get_settings.cache_clear()
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    agent_id: str | None = None
+    dataset_id: str | None = None
+    eval_run_id: str | None = None
+
+    try:
+        app = create_app()
+        with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-test-key"})
+            agent_id = client.post(
+                "/api/v1/agents",
+                json={
+                    "name": f"pg-m52-agent-{uuid.uuid4().hex[:8]}",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Be concise.",
+                },
+            ).json()["id"]
+            dataset_id = client.post(
+                "/api/v1/evaluations/datasets",
+                json={"name": f"pg-m52-ds-{uuid.uuid4().hex[:8]}"},
+            ).json()["id"]
+            for i in range(2):
+                client.post(
+                    f"/api/v1/evaluations/datasets/{dataset_id}/cases",
+                    json={"case_key": f"pgc-{i}", "input_prompt": f"Prompt {i}"},
+                )
+
+        orig_deadline = datetime.now(UTC) - timedelta(minutes=1)
+        with session_factory() as db:
+            er = EvaluationRun(
+                dataset_id=uuid.UUID(dataset_id),
+                agent_id=uuid.UUID(agent_id),
+                status="running",
+                dataset_version=1,
+                agent_snapshot={"id": agent_id},
+                evaluator_config={"suite_deadline_seconds": 60, "suite_token_budget": 100},
+                total_cases=2,
+                recovery_count=0,
+                started_at=datetime.now(UTC) - timedelta(minutes=10),
+                deadline_at=orig_deadline,
+            )
+            db.add(er)
+            db.commit()
+            db.refresh(er)
+            eval_run_id = str(er.id)
+
+        def _recover_worker(_idx: int) -> str:
+            with session_factory() as wdb:
+                rec = recover_stale_evaluation_run(
+                    wdb, uuid.UUID(eval_run_id), stale_after_seconds=60
+                )
+                return rec.status
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            statuses = list(pool.map(_recover_worker, range(4)))
+
+        assert all(s == "failed" for s in statuses)
+        with session_factory() as db:
+            results = db.query(EvaluationResult).filter(
+                EvaluationResult.evaluation_run_id == uuid.UUID(eval_run_id)
+            ).all()
+            assert len(results) == 2
+            refreshed = db.get(EvaluationRun, uuid.UUID(eval_run_id))
+            assert refreshed is not None
+            assert refreshed.deadline_at is not None
+            assert abs((refreshed.deadline_at - orig_deadline).total_seconds()) < 1.0
+    finally:
+        with engine.begin() as conn:
+            if eval_run_id is not None:
+                conn.execute(
+                    text("DELETE FROM evaluation_runs WHERE id = :erid"),
+                    {"erid": eval_run_id},
+                )
+            if dataset_id is not None:
+                conn.execute(
+                    text("DELETE FROM evaluation_datasets WHERE id = :did"),
+                    {"did": dataset_id},
+                )
+            if agent_id is not None:
+                conn.execute(
+                    text("DELETE FROM agent_definitions WHERE id = :aid"),
+                    {"aid": agent_id},
+                )
+        engine.dispose()
         get_settings.cache_clear()

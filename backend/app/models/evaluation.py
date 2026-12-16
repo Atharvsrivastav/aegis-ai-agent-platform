@@ -166,7 +166,12 @@ class EvaluationRun(Base):
         default=list,
     )
     error_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    recovery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    deadline_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )

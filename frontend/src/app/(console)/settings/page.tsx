@@ -1,0 +1,107 @@
+import type { Metadata } from "next";
+import { PageHeader } from "@/components/layout/page-header";
+import { StatusBadge } from "@/components/ui/status-badge";
+import { getBackendBaseUrl } from "@/lib/api/client";
+import {
+  getApiHealth,
+  getApiReadiness,
+  getObservabilityHealth,
+  getOrchestrationHealth,
+} from "@/lib/api/health.api";
+
+export const metadata: Metadata = {
+  title: "Settings",
+};
+
+export default async function SettingsPage() {
+  const [healthRes, readyRes, orchRes, obsRes] = await Promise.all([
+    getApiHealth(),
+    getApiReadiness(),
+    getOrchestrationHealth(),
+    getObservabilityHealth().catch(() => null),
+  ]);
+
+  return (
+    <div className="space-y-6">
+      <PageHeader
+        title="Console Settings & Connectivity"
+        description="Backend health probes, environment metadata, and security boundary documentation."
+      />
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
+          <h2 className="text-sm font-medium text-zinc-200">Backend Connectivity</h2>
+          <dl className="mt-3 space-y-2.5 text-xs">
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Backend URL (Server-Side)</dt>
+              <dd className="font-mono text-zinc-200">{getBackendBaseUrl()}</dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Service Version</dt>
+              <dd className="font-mono text-zinc-200">
+                {healthRes.data?.version ?? "Unavailable"}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Environment</dt>
+              <dd className="font-mono text-zinc-200">
+                {healthRes.data?.environment ?? "Unavailable"}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">API Liveness (/health)</dt>
+              <dd>
+                <StatusBadge status={healthRes.data?.status ?? "unavailable"} />
+              </dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Database Readiness (/ready)</dt>
+              <dd>
+                <StatusBadge status={readyRes.data?.checks.database ?? "unavailable"} />
+              </dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Orchestration (/health/orchestration)</dt>
+              <dd>
+                <StatusBadge status={orchRes.data?.status ?? "unavailable"} />
+              </dd>
+            </div>
+            <div className="flex items-center justify-between">
+              <dt className="text-zinc-400">Observability Subsystem</dt>
+              <dd className="font-mono text-zinc-200">
+                {obsRes
+                  ? `${obsRes.traces_count} traces · ${obsRes.spans_count} spans · ${obsRes.active_pricing_rules} pricing rules`
+                  : "Unavailable"}
+              </dd>
+            </div>
+          </dl>
+        </div>
+
+        <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
+          <h2 className="text-sm font-medium text-zinc-200">
+            Security & Authentication Boundary
+          </h2>
+          <ul className="mt-3 space-y-2 text-xs text-zinc-400">
+            <li>
+              • Backend <code className="text-zinc-200">X-API-Key</code> is injected
+              strictly on the Next.js server and never bundled into browser JavaScript.
+            </li>
+            <li>
+              • Console access uses an <code className="text-zinc-200">HttpOnly</code>,{" "}
+              <code className="text-zinc-200">SameSite=Lax</code> HMAC-signed session
+              cookie (<code className="text-zinc-200">aegis_console_session</code>).
+            </li>
+            <li>
+              • Current limitation: AEGIS uses a single-operator shared-key model without
+              multi-user identity or per-user RBAC.
+            </li>
+            <li>
+              • Tool permissions are enforced exclusively by backend{" "}
+              <code className="text-zinc-200">ToolGuard</code> (default-deny).
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}

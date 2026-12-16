@@ -10,7 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models.agent import AgentRun
+from app.models.agent import AgentDefinition, AgentRun
+from app.models.evaluation import EvaluationDataset, EvaluationRun
+from app.models.identity import Organization
 from app.models.observability import ExecutionTrace
 from app.orchestration.models import ExecutionJob
 from app.orchestration.queue import update_job_result_reference
@@ -46,12 +48,28 @@ JobHandlerFn = Callable[
 ]
 
 
+def _verify_active_organization(db: Session, organization_id: uuid.UUID) -> HandlerOutcome | None:
+    """Fail closed if the job's organization is missing, inactive, or legacy."""
+    org = db.get(Organization, organization_id)
+    if org is None or org.status != "active" or org.is_legacy:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message=f"Organization '{organization_id}' is inactive or unavailable.",
+        )
+    return None
+
+
 async def handle_agent_execution(
     db: Session,
     settings: Settings,
     job: ExecutionJob,
 ) -> HandlerOutcome:
     """Execute an AgentRun through run_service, preserving guardrails and telemetry."""
+    org_err = _verify_active_organization(db, job.organization_id)
+    if org_err is not None:
+        return org_err
+
     # Idempotent short-circuit: if a previous attempt already completed the AgentRun
     # before crashing prior to complete_job(), reuse the completed run without re-calling LLM.
     if isinstance(job.result_reference, dict) and job.result_reference.get("agent_run_id"):
@@ -91,6 +109,18 @@ async def handle_agent_execution(
 
     try:
         parsed = AgentExecutionJobPayload.model_validate(job.payload)
+        agent_row = db.scalar(
+            select(AgentDefinition).where(
+                AgentDefinition.id == parsed.agent_id,
+                AgentDefinition.organization_id == job.organization_id,
+            )
+        )
+        if agent_row is None:
+            return HandlerOutcome(
+                succeeded=False,
+                error_category="permanent_failure",
+                error_message=f"Agent '{parsed.agent_id}' not found for job organization.",
+            )
         agent_run = await execute_agent_run(
             db,
             settings,
@@ -120,7 +150,10 @@ async def handle_agent_execution(
         )
 
     trace = db.scalar(
-        select(ExecutionTrace).where(ExecutionTrace.run_id == agent_run.id)
+        select(ExecutionTrace).where(
+            ExecutionTrace.run_id == agent_run.id,
+            ExecutionTrace.organization_id == job.organization_id,
+        )
     )
     result_ref: dict[str, Any] = {
         "agent_run_id": str(agent_run.id),
@@ -151,6 +184,10 @@ async def handle_evaluation_execution(
     job: ExecutionJob,
 ) -> HandlerOutcome:
     """Execute or resume an EvaluationRun through evaluation_service."""
+    org_err = _verify_active_organization(db, job.organization_id)
+    if org_err is not None:
+        return org_err
+
     existing_eval_run_id: uuid.UUID | None = None
     if isinstance(job.result_reference, dict) and job.result_reference.get(
         "evaluation_run_id"
@@ -160,7 +197,11 @@ async def handle_evaluation_execution(
                 str(job.result_reference["evaluation_run_id"])
             )
         except ValueError:
-            existing_eval_run_id = None
+            return HandlerOutcome(
+                succeeded=False,
+                error_category="permanent_failure",
+                error_message="Invalid evaluation_run_id in job result_reference.",
+            )
 
     def _on_eval_run_created(eval_run_id: uuid.UUID) -> None:
         update_job_result_reference(
@@ -172,6 +213,50 @@ async def handle_evaluation_execution(
 
     try:
         parsed = EvaluationExecutionJobPayload.model_validate(job.payload)
+        dataset_row = db.scalar(
+            select(EvaluationDataset).where(
+                EvaluationDataset.id == parsed.dataset_id,
+                EvaluationDataset.organization_id == job.organization_id,
+            )
+        )
+        if dataset_row is None:
+            return HandlerOutcome(
+                succeeded=False,
+                error_category="permanent_failure",
+                error_message=(
+                    f"EvaluationDataset '{parsed.dataset_id}' not found for job organization."
+                ),
+            )
+        agent_row = db.scalar(
+            select(AgentDefinition).where(
+                AgentDefinition.id == parsed.agent_id,
+                AgentDefinition.organization_id == job.organization_id,
+            )
+        )
+        if agent_row is None:
+            return HandlerOutcome(
+                succeeded=False,
+                error_category="permanent_failure",
+                error_message=f"Agent '{parsed.agent_id}' not found for job organization.",
+            )
+        if existing_eval_run_id is not None:
+            existing_eval = db.scalar(
+                select(EvaluationRun).where(
+                    EvaluationRun.id == existing_eval_run_id,
+                    EvaluationRun.organization_id == job.organization_id,
+                    EvaluationRun.dataset_id == parsed.dataset_id,
+                    EvaluationRun.agent_id == parsed.agent_id,
+                )
+            )
+            if existing_eval is None:
+                return HandlerOutcome(
+                    succeeded=False,
+                    error_category="permanent_failure",
+                    error_message=(
+                        f"EvaluationRun '{existing_eval_run_id}' does not match job "
+                        "organization or target resources."
+                    ),
+                )
         eval_run = await run_evaluation_suite(
             db,
             settings,

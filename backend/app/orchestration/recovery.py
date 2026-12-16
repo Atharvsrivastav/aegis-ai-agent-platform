@@ -91,6 +91,7 @@ def recover_expired_leases(
                 last_error_message=err_msg,
                 updated_at=ref_now,
             )
+            .execution_options(synchronize_session=False)
         )
         db.commit()
         if int(getattr(res, "rowcount", 0) or 0) == 1:

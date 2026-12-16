@@ -1352,3 +1352,182 @@ def test_postgres_two_organization_isolation_and_migration_0012(
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_postgres_worker_tenant_isolation_fairness_and_fencing(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M7.3 PG 16 fair scheduling, per-org concurrency, worker isolation & fencing."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import select
+
+    from app.db.session import create_session_factory
+    from app.models.agent import AgentDefinition, AgentRun
+    from app.models.identity import Organization
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.queue import claim_next_jobs, complete_job, enqueue_job
+    from app.orchestration.recovery import recover_expired_leases
+    from app.orchestration.retry import RetryPolicy
+    from app.orchestration.schemas import JobSubmitRequest
+    from app.orchestration.worker import DurableWorker, WorkerConfig
+
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", "pg-m73-key")
+    get_settings.cache_clear()
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    suffix = uuid.uuid4().hex[:8]
+    created_org_ids: list[uuid.UUID] = []
+
+    try:
+        with session_factory() as db:
+            org_a = Organization(
+                name=f"M73 Org A {suffix}", slug=f"m73-a-{suffix}", status="active"
+            )
+            org_b = Organization(
+                name=f"M73 Org B {suffix}", slug=f"m73-b-{suffix}", status="active"
+            )
+            db.add_all([org_a, org_b])
+            db.flush()
+            created_org_ids.extend([org_a.id, org_b.id])
+
+            agent_a = AgentDefinition(
+                organization_id=org_a.id,
+                name=f"m73-agent-a-{suffix}",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Alpha",
+                configuration={},
+            )
+            agent_b = AgentDefinition(
+                organization_id=org_b.id,
+                name=f"m73-agent-b-{suffix}",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Beta",
+                configuration={},
+            )
+            db.add_all([agent_a, agent_b])
+            db.commit()
+            org_a_id, org_b_id = org_a.id, org_b.id
+            agent_a_id, agent_b_id = agent_a.id, agent_b.id
+
+        now = datetime.now(UTC)
+        with session_factory() as db:
+            for i in range(6):
+                enqueue_job(
+                    db,
+                    JobSubmitRequest(
+                        job_type="agent_execution",
+                        payload={"agent_id": str(agent_a_id), "prompt": f"a-{i}"},
+                        priority=50,
+                    ),
+                    organization_id=org_a_id,
+                    now=now,
+                )
+            for i in range(2):
+                enqueue_job(
+                    db,
+                    JobSubmitRequest(
+                        job_type="agent_execution",
+                        payload={"agent_id": str(agent_b_id), "prompt": f"b-{i}"},
+                        priority=0,
+                    ),
+                    organization_id=org_b_id,
+                    now=now,
+                )
+
+        # 1. Two concurrent workers claim with max_concurrent_jobs_per_org=2
+        def _claim(wid: str) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            with session_factory() as wdb:
+                jobs = claim_next_jobs(
+                    wdb,
+                    worker_id=wid,
+                    limit=2,
+                    max_concurrent_jobs_per_org=2,
+                    lease_duration_seconds=30,
+                    now=now,
+                )
+                return [(j.id, j.organization_id) for j in jobs]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res_batches = list(pool.map(_claim, ["pg-m73-w1", "pg-m73-w2"]))
+
+        claimed_pairs = [pair for batch in res_batches for pair in batch]
+        claimed_ids = [jid for jid, _ in claimed_pairs]
+        assert len(claimed_ids) == len(set(claimed_ids))
+        running_a = sum(1 for _, oid in claimed_pairs if oid == org_a_id)
+        running_b = sum(1 for _, oid in claimed_pairs if oid == org_b_id)
+        assert running_a <= 2
+        assert running_b <= 2
+        assert running_b >= 1
+
+        # 2. Expire leases & verify stale worker cannot complete recovered jobs
+        later = now + timedelta(seconds=60)
+        with session_factory() as db:
+            recovered = recover_expired_leases(
+                db,
+                retry_policy=RetryPolicy(base_delay_seconds=1.0, jitter_ratio=0.0),
+                now=later,
+            )
+            assert len(recovered) == len(claimed_ids)
+            for rj in recovered:
+                assert complete_job(db, job_id=rj.id, worker_id="pg-m73-w1", now=later) is False
+
+            for job_row in db.scalars(
+                select(ExecutionJob).where(ExecutionJob.organization_id.in_(created_org_ids))
+            ).all():
+                job_row.status = "cancelled"
+                job_row.cancel_requested = True
+                job_row.cancelled_at = later
+            db.commit()
+
+            # Submit a job in Org B pointing to Org A's agent_a_id (scheduled_at <= wall clock)
+            bad_job, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(agent_a_id), "prompt": "cross-tenant"},
+                ),
+                organization_id=org_b_id,
+                validate_resources=False,
+                now=now,
+            )
+            bad_job_id = bad_job.id
+
+        async def _run_worker() -> None:
+            w = DurableWorker(
+                session_factory,
+                pg_settings,
+                config=WorkerConfig(worker_id="pg-m73-iso", max_concurrent_jobs=2),
+            )
+            await w.run_once()
+            await w.shutdown()
+
+        asyncio.run(_run_worker())
+
+        with session_factory() as db:
+            refreshed_bad = db.get(ExecutionJob, bad_job_id)
+            assert refreshed_bad is not None
+            assert refreshed_bad.status == "failed"
+            assert refreshed_bad.last_error_category == "permanent_failure"
+            assert (
+                db.query(AgentRun).filter(AgentRun.organization_id == org_b_id).count() == 0
+            )
+    finally:
+        with engine.begin() as conn:
+            for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM execution_jobs WHERE organization_id = :oid"), {"oid": oid}
+                )
+                conn.execute(
+                    text("DELETE FROM agent_definitions WHERE organization_id = :oid"), {"oid": oid}
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid})
+        engine.dispose()
+        get_settings.cache_clear()

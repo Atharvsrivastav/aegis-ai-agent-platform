@@ -46,6 +46,7 @@ class WorkerConfig:
     worker_id: str = field(default_factory=_default_worker_id)
     poll_interval_seconds: float = 1.0
     max_concurrent_jobs: int = 4
+    max_concurrent_jobs_per_org: int = 2
     lease_duration_seconds: int = 60
     heartbeat_interval_seconds: float = 15.0
     lease_recovery_interval_seconds: float = 30.0
@@ -59,6 +60,8 @@ class WorkerConfig:
             )
         if self.max_concurrent_jobs < 1:
             raise ValueError("max_concurrent_jobs must be >= 1.")
+        if self.max_concurrent_jobs_per_org < 1:
+            raise ValueError("max_concurrent_jobs_per_org must be >= 1.")
 
 
 class DurableWorker:
@@ -124,6 +127,7 @@ class DurableWorker:
                 worker_id=self.config.worker_id,
                 limit=available,
                 lease_duration_seconds=self.config.lease_duration_seconds,
+                max_concurrent_jobs_per_org=self.config.max_concurrent_jobs_per_org,
             )
 
         for job in claimed:
@@ -371,6 +375,7 @@ def main() -> None:
         worker_id=settings.worker_id or _default_worker_id(),
         poll_interval_seconds=settings.worker_poll_interval_seconds,
         max_concurrent_jobs=settings.worker_max_concurrent_jobs,
+        max_concurrent_jobs_per_org=settings.worker_max_concurrent_jobs_per_org,
         lease_duration_seconds=settings.worker_lease_duration_seconds,
         heartbeat_interval_seconds=settings.worker_heartbeat_interval_seconds,
         shutdown_grace_seconds=settings.worker_shutdown_grace_seconds,

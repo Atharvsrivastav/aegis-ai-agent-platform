@@ -1,3 +1,9 @@
+import {
+  hashSessionId,
+  parseAndVerifySessionToken,
+  SESSION_COOKIE_NAME,
+} from "@/lib/auth/token";
+
 export class AegisApiError extends Error {
   readonly status: number;
   readonly detail: string;
@@ -48,6 +54,20 @@ export async function aegisFetch<T>(
       throw new AegisApiError(503, "Server API_KEY is not configured.");
     }
     headers["X-API-Key"] = apiKey;
+
+    if (!headers["X-Session-Hash"]) {
+      try {
+        const { cookies } = await import("next/headers");
+        const store = await cookies();
+        const token = store.get(SESSION_COOKIE_NAME)?.value;
+        const parsed = parseAndVerifySessionToken(token);
+        if (parsed) {
+          headers["X-Session-Hash"] = hashSessionId(parsed.jti);
+        }
+      } catch {
+        // Outside Next.js request context (e.g., unit tests); no cookie available.
+      }
+    }
   }
 
   if (body !== undefined) {

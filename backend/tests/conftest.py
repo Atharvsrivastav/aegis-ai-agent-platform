@@ -36,4 +36,24 @@ def client(test_settings: Settings) -> Iterator[TestClient]:
     with TestClient(app) as test_client:
         test_client.headers.update({"X-API-Key": TEST_API_KEY})
         Base.metadata.create_all(bind=app.state.engine)
+        reg = test_client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "default-owner@aegis.test",
+                "password": "TestOwnerPassword!123",
+                "full_name": "Default Owner",
+                "organization_name": "Default Test Org",
+            },
+        )
+        assert reg.status_code == 201
+        login = test_client.post(
+            "/api/v1/auth/login",
+            json={
+                "email": "default-owner@aegis.test",
+                "password": "TestOwnerPassword!123",
+            },
+        )
+        assert login.status_code == 200
+        token = login.json()["session_token"]
+        test_client.headers.update({"X-Session-Token": token})
         yield test_client

@@ -6,6 +6,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import OrganizationContext, require_permission
+from app.auth.permissions import Permission
 from app.core.config import Settings, get_settings
 from app.core.security import require_api_key
 from app.db.session import get_db
@@ -48,6 +50,7 @@ router = APIRouter(
 )
 def register_agent(
     payload: AgentCreateRequest,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_WRITE))],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgentResponse:
@@ -61,7 +64,7 @@ def register_agent(
             detail="The 'test' model provider is not permitted in staging or production.",
         )
     try:
-        agent = create_agent(db, payload)
+        agent = create_agent(db, payload, organization_id=org_ctx.organization_id)
     except AgentNameConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -77,12 +80,18 @@ def register_agent(
     summary="List registered agent definitions",
 )
 def get_agents(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_READ))],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AgentListResponse:
     """Return a paginated list of AgentDefinitions."""
-    items, total = list_agents(db, limit=limit, offset=offset)
+    items, total = list_agents(
+        db,
+        organization_id=org_ctx.organization_id,
+        limit=limit,
+        offset=offset,
+    )
     return AgentListResponse(
         items=[AgentResponse.model_validate(item) for item in items],
         total=total,
@@ -99,12 +108,18 @@ def get_agents(
 )
 async def create_agent_run(
     payload: AgentRunCreateRequest,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_EXECUTE))],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgentRunResponse:
     """Execute a registered agent and persist the AgentRun record."""
     try:
-        run = await execute_agent_run(db, settings, payload)
+        run = await execute_agent_run(
+            db,
+            settings,
+            payload,
+            organization_id=org_ctx.organization_id,
+        )
     except AgentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -126,11 +141,12 @@ async def create_agent_run(
 )
 def get_agent_run(
     run_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> AgentRunResponse:
     """Fetch a persisted AgentRun by ID."""
     try:
-        run = get_run(db, run_id)
+        run = get_run(db, run_id, organization_id=org_ctx.organization_id)
     except AgentRunNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -147,11 +163,12 @@ def get_agent_run(
 )
 def get_agent_by_id(
     agent_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_READ))],
     db: Annotated[Session, Depends(get_db)],
 ) -> AgentResponse:
     """Fetch a single AgentDefinition by ID."""
     try:
-        agent = get_agent(db, agent_id)
+        agent = get_agent(db, agent_id, organization_id=org_ctx.organization_id)
     except AgentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -169,6 +186,7 @@ def get_agent_by_id(
 def patch_agent(
     agent_id: uuid.UUID,
     payload: AgentUpdateRequest,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_WRITE))],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgentResponse:
@@ -178,6 +196,7 @@ def patch_agent(
             db,
             agent_id,
             payload,
+            organization_id=org_ctx.organization_id,
             environment=settings.environment,
         )
     except AgentNotFoundError as exc:
@@ -201,13 +220,20 @@ def patch_agent(
 )
 def get_agent_runs(
     agent_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.AGENTS_READ))],
     db: Annotated[Session, Depends(get_db)],
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AgentRunListResponse:
     """Return a paginated list of runs for a registered agent."""
     try:
-        items, total = list_runs_for_agent(db, agent_id, limit=limit, offset=offset)
+        items, total = list_runs_for_agent(
+            db,
+            agent_id,
+            organization_id=org_ctx.organization_id,
+            limit=limit,
+            offset=offset,
+        )
     except AgentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

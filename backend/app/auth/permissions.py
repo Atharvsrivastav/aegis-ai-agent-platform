@@ -9,8 +9,13 @@ class Permission(StrEnum):
     AGENTS_READ = "agents:read"
     AGENTS_WRITE = "agents:write"
     AGENTS_EXECUTE = "agents:execute"
+    OBSERVABILITY_READ = "observability:read"
+    COSTS_READ = "costs:read"
+    TOOLS_READ = "tools:read"
     TOOLS_MANAGE = "tools:manage"
+    EVALUATIONS_READ = "evaluations:read"
     EVALUATIONS_WRITE = "evaluations:write"
+    JOBS_READ = "jobs:read"
     JOBS_MANAGE = "jobs:manage"
     MEMBERS_MANAGE = "members:manage"
     ORG_ADMIN = "org:admin"
@@ -19,20 +24,35 @@ class Permission(StrEnum):
 ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
     "viewer": frozenset({
         Permission.AGENTS_READ,
+        Permission.OBSERVABILITY_READ,
+        Permission.COSTS_READ,
+        Permission.TOOLS_READ,
+        Permission.EVALUATIONS_READ,
+        Permission.JOBS_READ,
     }),
     "developer": frozenset({
         Permission.AGENTS_READ,
         Permission.AGENTS_WRITE,
         Permission.AGENTS_EXECUTE,
+        Permission.OBSERVABILITY_READ,
+        Permission.COSTS_READ,
+        Permission.TOOLS_READ,
+        Permission.EVALUATIONS_READ,
         Permission.EVALUATIONS_WRITE,
+        Permission.JOBS_READ,
         Permission.JOBS_MANAGE,
     }),
     "admin": frozenset({
         Permission.AGENTS_READ,
         Permission.AGENTS_WRITE,
         Permission.AGENTS_EXECUTE,
+        Permission.OBSERVABILITY_READ,
+        Permission.COSTS_READ,
+        Permission.TOOLS_READ,
         Permission.TOOLS_MANAGE,
+        Permission.EVALUATIONS_READ,
         Permission.EVALUATIONS_WRITE,
+        Permission.JOBS_READ,
         Permission.JOBS_MANAGE,
         Permission.MEMBERS_MANAGE,
     }),

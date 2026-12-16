@@ -11,6 +11,7 @@ from pydantic import SecretStr, ValidationError
 from app.core.config import Settings
 from app.db.base import Base
 from app.main import create_app
+from tests.auth_helpers import authenticate_test_client
 
 
 def _agent_payload(
@@ -242,8 +243,8 @@ def test_execute_run_input_size_limit(tmp_path: Path) -> None:
     )
     app = create_app(settings)
     with TestClient(app) as limited_client:
-        limited_client.headers.update({"X-API-Key": "limit-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        authenticate_test_client(limited_client, api_key="limit-key")
         agent = limited_client.post(
             "/api/v1/agents",
             json=_agent_payload("limit-agent"),
@@ -336,8 +337,8 @@ def test_test_provider_restricted_by_environment(
     )
     app = create_app(settings)
     with TestClient(app) as env_client:
-        env_client.headers.update({"X-API-Key": "env-test-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        authenticate_test_client(env_client, api_key="env-test-api-key")
         resp = env_client.post(
             "/api/v1/agents",
             json=_agent_payload(f"test-prov-{env_name}"),
@@ -397,8 +398,8 @@ def test_global_token_ceiling_overrides_agent_budget(tmp_path: Path) -> None:
     )
     app = create_app(settings)
     with TestClient(app) as capped_client:
-        capped_client.headers.update({"X-API-Key": "ceiling-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        authenticate_test_client(capped_client, api_key="ceiling-key")
         agent = capped_client.post(
             "/api/v1/agents",
             json=_agent_payload(

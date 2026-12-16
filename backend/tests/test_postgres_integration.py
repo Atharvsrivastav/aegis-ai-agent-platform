@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0011_identity_org_foundation"
+            assert version == "0012_tenant_resource_isolation"
         finally:
             engine.dispose()
 
@@ -199,12 +199,18 @@ def test_postgres_agent_and_run_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-agent-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -264,12 +270,18 @@ def test_postgres_observability_and_pricing_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-obs-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -337,12 +349,18 @@ def test_postgres_tool_policy_and_audit_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-tool-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -423,6 +441,8 @@ def test_postgres_evaluation_suite_and_immutability(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     dataset_id: str | None = None
@@ -430,7 +450,11 @@ def test_postgres_evaluation_suite_and_immutability(
     agent_run_ids: list[str] = []
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-eval-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -540,13 +564,26 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
     monkeypatch.setenv("API_KEY", "pg-test-key")
     get_settings.cache_clear()
 
+    from app.models.identity import Organization
+
     engine = create_db_engine(pg_settings)
     session_factory = create_session_factory(engine)
     created_ids: list[str] = []
+    pg_org_id: uuid.UUID | None = None
     try:
         now = datetime.now(UTC)
         idem_key = f"pg-idem-{uuid.uuid4()}"
         with session_factory() as db:
+            pg_org = Organization(
+                name=f"PG Queue Org {uuid.uuid4().hex[:8]}",
+                slug=f"pg-queue-{uuid.uuid4().hex[:8]}",
+                status="active",
+            )
+            db.add(pg_org)
+            db.commit()
+            db.refresh(pg_org)
+            pg_org_id = pg_org.id
+
             j1, created1 = enqueue_job(
                 db,
                 JobSubmitRequest(
@@ -554,6 +591,8 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
                     payload={"agent_id": str(uuid.uuid4()), "prompt": "p1"},
                     idempotency_key=idem_key,
                 ),
+                organization_id=pg_org_id,
+                validate_resources=False,
                 now=now,
             )
             j1_dup, created2 = enqueue_job(
@@ -563,6 +602,8 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
                     payload={"agent_id": str(uuid.uuid4()), "prompt": "p1"},
                     idempotency_key=idem_key,
                 ),
+                organization_id=pg_org_id,
+                validate_resources=False,
                 now=now,
             )
             assert created1 is True
@@ -577,6 +618,8 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
                         job_type="agent_execution",
                         payload={"agent_id": str(uuid.uuid4()), "prompt": f"batch-{idx}"},
                     ),
+                    organization_id=pg_org_id,
+                    validate_resources=False,
                     now=now,
                 )
                 created_ids.append(str(j.id))
@@ -602,8 +645,11 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
 
         # Lease expiration + recovery + stale worker fencing
         with session_factory() as db:
+            assert pg_org_id is not None
             target_cancel = uuid.UUID(claimed_all[0])
-            cancelled = request_job_cancellation(db, target_cancel, now=now)
+            cancelled = request_job_cancellation(
+                db, target_cancel, organization_id=pg_org_id, now=now
+            )
             assert cancelled.cancel_requested is True
 
             recovered = recover_expired_leases(
@@ -630,6 +676,11 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
                 conn.execute(
                     text("DELETE FROM execution_jobs WHERE id = :jid"),
                     {"jid": jid},
+                )
+            if pg_org_id is not None:
+                conn.execute(
+                    text("DELETE FROM organizations WHERE id = :oid"),
+                    {"oid": pg_org_id},
                 )
         engine.dispose()
         get_settings.cache_clear()
@@ -711,6 +762,25 @@ def test_postgres_independent_api_and_worker_processes(
                 time.sleep(0.25)
             else:
                 raise AssertionError("API/Worker failed to report healthy orchestration.")
+
+            # Register & log in user for session-scoped API calls
+            e2e_email = f"pg-e2e-{uuid.uuid4().hex[:8]}@example.com"
+            reg_resp = http.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": e2e_email,
+                    "password": "PgE2eStrongPassword!123",
+                    "full_name": "PG E2E Owner",
+                    "organization_name": f"PG E2E Org {uuid.uuid4().hex[:8]}",
+                },
+            )
+            assert reg_resp.status_code == 201, reg_resp.text
+            login_resp = http.post(
+                "/api/v1/auth/login",
+                json={"email": e2e_email, "password": "PgE2eStrongPassword!123"},
+            )
+            assert login_resp.status_code == 200, login_resp.text
+            http.headers["X-Session-Token"] = login_resp.json()["session_token"]
 
             # Register agent & submit agent_execution job
             agent_resp = http.post(
@@ -868,6 +938,7 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
     from app.db.session import create_session_factory
     from app.models.evaluation import EvaluationResult, EvaluationRun
     from app.services.evaluation_service import recover_stale_evaluation_run
+    from tests.auth_helpers import authenticate_test_client
 
     monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
     monkeypatch.setenv("API_KEY", "pg-test-key")
@@ -882,7 +953,11 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
     try:
         app = create_app()
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-test-key"})
+            org_id = authenticate_test_client(
+                client,
+                api_key="pg-test-key",
+                email=f"pg-m52-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_id = client.post(
                 "/api/v1/agents",
                 json={
@@ -905,6 +980,7 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
         orig_deadline = datetime.now(UTC) - timedelta(minutes=1)
         with session_factory() as db:
             er = EvaluationRun(
+                organization_id=org_id,
                 dataset_id=uuid.UUID(dataset_id),
                 agent_id=uuid.UUID(agent_id),
                 status="running",
@@ -924,7 +1000,10 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
         def _recover_worker(_idx: int) -> str:
             with session_factory() as wdb:
                 rec = recover_stale_evaluation_run(
-                    wdb, uuid.UUID(eval_run_id), stale_after_seconds=60
+                    wdb,
+                    uuid.UUID(eval_run_id),
+                    organization_id=org_id,
+                    stale_after_seconds=60,
                 )
                 return rec.status
 
@@ -1068,6 +1147,206 @@ def test_postgres_identity_session_and_membership_concurrency(pg_settings: Setti
                 conn.execute(
                     text("DELETE FROM organizations WHERE id = :oid"),
                     {"oid": oid},
+                )
+            for uid in created_user_ids:
+                conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_two_organization_isolation_and_migration_0012(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M7.2 two-org isolation, scoped uniqueness, and migration 0012 integrity on PG 16."""
+    from fastapi.testclient import TestClient
+
+    from alembic import command
+    from app.auth.passwords import hash_password
+    from app.db.session import create_db_engine, create_session_factory
+    from app.main import create_app
+    from app.models.identity import Organization, OrganizationMembership, User
+    from app.services.auth_service import login_user
+
+    assert pg_settings.api_key is not None
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", pg_settings.api_key.get_secret_value())
+    monkeypatch.setenv("ENVIRONMENT", pg_settings.environment)
+    get_settings.cache_clear()
+
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    suffix = uuid.uuid4().hex[:8]
+    created_org_ids: list[uuid.UUID] = []
+    created_user_ids: list[uuid.UUID] = []
+
+    try:
+        # 1. Verify zero NULL organization_id rows across all 8 tenant-scoped tables
+        with engine.connect() as conn:
+            for table_name in (
+                "agent_definitions",
+                "agent_runs",
+                "execution_traces",
+                "tool_policies",
+                "tool_audit_logs",
+                "evaluation_datasets",
+                "evaluation_runs",
+                "execution_jobs",
+            ):
+                null_count: int = conn.execute(
+                    text(f"SELECT COUNT(*) FROM {table_name} WHERE organization_id IS NULL")
+                ).scalar_one()
+                assert null_count == 0, f"{table_name} has NULL organization_id rows"
+
+        # 2. Seed Org A, Org B, and owners
+        with session_factory() as db:
+            org_a = Organization(name=f"PG Org A {suffix}", slug=f"pg-a-{suffix}", status="active")
+            org_b = Organization(name=f"PG Org B {suffix}", slug=f"pg-b-{suffix}", status="active")
+            db.add_all([org_a, org_b])
+            db.flush()
+            created_org_ids.extend([org_a.id, org_b.id])
+
+            ua = User(
+                email=f"pg-a-{suffix}@example.com",
+                password_hash=hash_password("PgStrongPassword!123"),
+                full_name="PG Owner A",
+                status="active",
+            )
+            ub = User(
+                email=f"pg-b-{suffix}@example.com",
+                password_hash=hash_password("PgStrongPassword!123"),
+                full_name="PG Owner B",
+                status="active",
+            )
+            db.add_all([ua, ub])
+            db.flush()
+            created_user_ids.extend([ua.id, ub.id])
+
+            db.add_all([
+                OrganizationMembership(
+                    organization_id=org_a.id, user_id=ua.id, role="owner", status="active"
+                ),
+                OrganizationMembership(
+                    organization_id=org_b.id, user_id=ub.id, role="owner", status="active"
+                ),
+            ])
+            db.commit()
+
+            _, raw_a = login_user(
+                db, pg_settings, email=ua.email, password="PgStrongPassword!123"
+            )
+            _, raw_b = login_user(
+                db, pg_settings, email=ub.email, password="PgStrongPassword!123"
+            )
+
+        assert raw_a is not None
+        assert raw_b is not None
+        api_key = pg_settings.api_key.get_secret_value()
+        hdr_a: dict[str, str] = {"X-API-Key": api_key, "X-Session-Token": raw_a}
+        hdr_b: dict[str, str] = {"X-API-Key": api_key, "X-Session-Token": raw_b}
+
+        app = create_app(pg_settings)
+        with TestClient(app) as client:
+            # 3. Create identically named resources in Org A and Org B
+            a_agent = client.post(
+                "/api/v1/agents",
+                headers=hdr_a,
+                json={
+                    "name": f"pg-shared-agent-{suffix}",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "PG Alpha",
+                },
+            )
+            assert a_agent.status_code == 201, a_agent.text
+            b_agent = client.post(
+                "/api/v1/agents",
+                headers=hdr_b,
+                json={
+                    "name": f"pg-shared-agent-{suffix}",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "PG Beta",
+                },
+            )
+            assert b_agent.status_code == 201, b_agent.text
+
+            a_ds = client.post(
+                "/api/v1/evaluations/datasets",
+                headers=hdr_a,
+                json={"name": f"pg-shared-ds-{suffix}"},
+            )
+            assert a_ds.status_code == 201, a_ds.text
+            b_ds = client.post(
+                "/api/v1/evaluations/datasets",
+                headers=hdr_b,
+                json={"name": f"pg-shared-ds-{suffix}"},
+            )
+            assert b_ds.status_code == 201, b_ds.text
+
+            a_job = client.post(
+                "/api/v1/jobs",
+                headers=hdr_a,
+                json={
+                    "job_type": "agent_execution",
+                    "payload": {"agent_id": a_agent.json()["id"], "prompt": "hi"},
+                    "idempotency_key": f"pg-idem-{suffix}",
+                },
+            )
+            assert a_job.status_code == 202, a_job.text
+            b_job = client.post(
+                "/api/v1/jobs",
+                headers=hdr_b,
+                json={
+                    "job_type": "agent_execution",
+                    "payload": {"agent_id": b_agent.json()["id"], "prompt": "hi"},
+                    "idempotency_key": f"pg-idem-{suffix}",
+                },
+            )
+            assert b_job.status_code == 202, b_job.text
+
+            # 4. Cross-tenant isolation on PostgreSQL 16
+            assert (
+                client.get(f"/api/v1/agents/{a_agent.json()['id']}", headers=hdr_b).status_code
+                == 404
+            )
+            assert (
+                client.get(
+                    f"/api/v1/evaluations/datasets/{a_ds.json()['id']}", headers=hdr_b
+                ).status_code
+                == 404
+            )
+            assert (
+                client.get(f"/api/v1/jobs/{a_job.json()['job_id']}", headers=hdr_b).status_code
+                == 404
+            )
+    finally:
+        with engine.begin() as conn:
+            for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM execution_jobs WHERE organization_id = :oid"), {"oid": oid}
+                )
+                conn.execute(
+                    text("DELETE FROM evaluation_datasets WHERE organization_id = :oid"),
+                    {"oid": oid},
+                )
+                conn.execute(
+                    text("DELETE FROM agent_definitions WHERE organization_id = :oid"), {"oid": oid}
+                )
+            for uid in created_user_ids:
+                conn.execute(
+                    text("DELETE FROM console_sessions WHERE user_id = :uid"), {"uid": uid}
+                )
+                conn.execute(
+                    text("DELETE FROM organization_memberships WHERE user_id = :uid"),
+                    {"uid": uid},
+                )
+            for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid}
                 )
             for uid in created_user_ids:
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})

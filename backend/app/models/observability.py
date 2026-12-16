@@ -36,6 +36,7 @@ class ExecutionTrace(Base):
     __tablename__ = "execution_traces"
     __table_args__ = (
         Index("ix_execution_traces_agent_started", "agent_id", "started_at"),
+        Index("ix_execution_traces_org_started", "organization_id", "started_at"),
         Index("ix_execution_traces_provider_model", "provider", "model"),
     )
 
@@ -43,6 +44,12 @@ class ExecutionTrace(Base):
         Uuid(as_uuid=True),
         primary_key=True,
         default=uuid.uuid4,
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
     )
     trace_id: Mapped[str] = mapped_column(
         String(64),

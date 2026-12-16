@@ -194,6 +194,7 @@ def _load_active_memberships(
             OrganizationMembership.user_id == user_id,
             OrganizationMembership.status == "active",
             Organization.status == "active",
+            Organization.is_legacy.is_(False),
         )
         .order_by(Organization.created_at.asc())
     ).all()

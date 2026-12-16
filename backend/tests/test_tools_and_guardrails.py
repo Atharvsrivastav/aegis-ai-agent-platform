@@ -11,6 +11,7 @@ from app.main import create_app
 from app.telemetry.tracer import ExecutionTracer
 from app.tools.builtins import SafeMathArgs, run_safe_math
 from app.tools.guard import ToolGuard, ToolPermissionDeniedError
+from tests.auth_helpers import authenticate_test_client
 
 
 def _register_tool_agent(client: TestClient, name: str) -> str:
@@ -225,8 +226,8 @@ def test_tool_guard_call_limit_and_invalid_schema(test_settings: Settings) -> No
     """ToolGuard enforces max_calls_per_run and Pydantic argument schema validation."""
     app = create_app(test_settings)
     with TestClient(app) as client:
-        client.headers.update({"X-API-Key": "test-aegis-api-key"})
         Base.metadata.create_all(bind=app.state.engine)
+        org_id = authenticate_test_client(client, api_key="test-aegis-api-key")
         agent_id = _register_tool_agent(client, "guard-unit-agent")
         client.put(
             f"/api/v1/agents/{agent_id}/tool-policies/echo",
@@ -241,6 +242,7 @@ def test_tool_guard_call_limit_and_invalid_schema(test_settings: Settings) -> No
         with sf() as db:
             guard = ToolGuard(
                 db=db,
+                organization_id=org_id,
                 agent_id=uuid.UUID(agent_id),
                 run_id=uuid.UUID(run["id"]),
                 tracer=ExecutionTracer(),

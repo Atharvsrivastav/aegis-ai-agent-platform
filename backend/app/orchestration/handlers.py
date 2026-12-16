@@ -57,10 +57,18 @@ async def handle_agent_execution(
     if isinstance(job.result_reference, dict) and job.result_reference.get("agent_run_id"):
         try:
             prev_run_id = uuid.UUID(str(job.result_reference["agent_run_id"]))
-            prev_run = db.get(AgentRun, prev_run_id)
+            prev_run = db.scalar(
+                select(AgentRun).where(
+                    AgentRun.id == prev_run_id,
+                    AgentRun.organization_id == job.organization_id,
+                )
+            )
             if prev_run is not None and prev_run.status == "completed":
                 trace = db.scalar(
-                    select(ExecutionTrace).where(ExecutionTrace.run_id == prev_run.id)
+                    select(ExecutionTrace).where(
+                        ExecutionTrace.run_id == prev_run.id,
+                        ExecutionTrace.organization_id == job.organization_id,
+                    )
                 )
                 return HandlerOutcome(
                     succeeded=True,
@@ -93,6 +101,7 @@ async def handle_agent_execution(
                     context=parsed.context,
                 ),
             ),
+            organization_id=job.organization_id,
             timeout_override_seconds=parsed.timeout_override_seconds,
             max_total_tokens_override=parsed.max_total_tokens_override,
             on_run_created=_on_agent_run_created,
@@ -171,6 +180,7 @@ async def handle_evaluation_execution(
                 agent_id=parsed.agent_id,
                 evaluator_config=parsed.evaluator_config,
             ),
+            organization_id=job.organization_id,
             existing_run_id=existing_eval_run_id,
             on_run_created=_on_eval_run_created,
         )

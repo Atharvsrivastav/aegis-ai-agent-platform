@@ -19,15 +19,24 @@ class AgentNotFoundError(Exception):
     """Raised when an AgentDefinition cannot be found."""
 
 
-def create_agent(db: Session, payload: AgentCreateRequest) -> AgentDefinition:
-    """Persist a new AgentDefinition."""
+def create_agent(
+    db: Session,
+    payload: AgentCreateRequest,
+    *,
+    organization_id: uuid.UUID,
+) -> AgentDefinition:
+    """Persist a new AgentDefinition scoped to an organization."""
     existing = db.scalar(
-        select(AgentDefinition).where(AgentDefinition.name == payload.name)
+        select(AgentDefinition).where(
+            AgentDefinition.organization_id == organization_id,
+            AgentDefinition.name == payload.name,
+        )
     )
     if existing is not None:
         raise AgentNameConflictError(f"Agent '{payload.name}' already exists.")
 
     agent = AgentDefinition(
+        organization_id=organization_id,
         name=payload.name,
         description=payload.description,
         model_provider=payload.model_provider,
@@ -45,9 +54,19 @@ def create_agent(db: Session, payload: AgentCreateRequest) -> AgentDefinition:
     return agent
 
 
-def get_agent(db: Session, agent_id: uuid.UUID) -> AgentDefinition:
-    """Fetch an AgentDefinition by ID or raise AgentNotFoundError."""
-    agent = db.get(AgentDefinition, agent_id)
+def get_agent(
+    db: Session,
+    agent_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> AgentDefinition:
+    """Fetch an organization-scoped AgentDefinition by ID or raise AgentNotFoundError."""
+    agent = db.scalar(
+        select(AgentDefinition).where(
+            AgentDefinition.id == agent_id,
+            AgentDefinition.organization_id == organization_id,
+        )
+    )
     if agent is None:
         raise AgentNotFoundError(f"Agent '{agent_id}' not found.")
     return agent
@@ -56,14 +75,23 @@ def get_agent(db: Session, agent_id: uuid.UUID) -> AgentDefinition:
 def list_agents(
     db: Session,
     *,
+    organization_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[AgentDefinition], int]:
-    """Return a paginated list of AgentDefinitions and total count."""
-    total: int = db.scalar(select(func.count()).select_from(AgentDefinition)) or 0
+    """Return a paginated list of AgentDefinitions for an organization."""
+    total: int = (
+        db.scalar(
+            select(func.count())
+            .select_from(AgentDefinition)
+            .where(AgentDefinition.organization_id == organization_id)
+        )
+        or 0
+    )
     items = list(
         db.scalars(
             select(AgentDefinition)
+            .where(AgentDefinition.organization_id == organization_id)
             .order_by(AgentDefinition.created_at.desc())
             .limit(limit)
             .offset(offset)
@@ -77,10 +105,11 @@ def update_agent(
     agent_id: uuid.UUID,
     payload: AgentUpdateRequest,
     *,
+    organization_id: uuid.UUID,
     environment: str,
 ) -> AgentDefinition:
     """Update mutable fields of an AgentDefinition with provider/config validation."""
-    agent = get_agent(db, agent_id)
+    agent = get_agent(db, agent_id, organization_id=organization_id)
     new_provider = payload.model_provider or agent.model_provider
     if new_provider == "test" and environment in {"staging", "production"}:
         raise ValueError(

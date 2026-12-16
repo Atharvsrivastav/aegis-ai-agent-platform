@@ -30,6 +30,7 @@ async def execute_agent_run(
     settings: Settings,
     payload: AgentRunCreateRequest,
     *,
+    organization_id: uuid.UUID,
     timeout_override_seconds: float | None = None,
     max_total_tokens_override: int | None = None,
     on_run_created: Callable[[uuid.UUID], None] | None = None,
@@ -40,10 +41,11 @@ async def execute_agent_run(
             f"Prompt length exceeds maximum of {settings.max_input_chars} characters."
         )
 
-    agent = get_agent(db, payload.agent_id)
+    agent = get_agent(db, payload.agent_id, organization_id=organization_id)
     config = AgentConfiguration.model_validate(agent.configuration)
 
     run = AgentRun(
+        organization_id=organization_id,
         agent_id=agent.id,
         status="pending",
         input=payload.input.model_dump(mode="json"),
@@ -62,6 +64,7 @@ async def execute_agent_run(
     tracer = ExecutionTracer()
     tool_guard = ToolGuard(
         db=db,
+        organization_id=organization_id,
         agent_id=agent.id,
         run_id=run.id,
         tracer=tracer,
@@ -141,6 +144,7 @@ async def execute_agent_run(
     total_tokens = result.token_usage.total_tokens if result.token_usage else 0
 
     trace = ExecutionTrace(
+        organization_id=organization_id,
         trace_id=tracer.trace_id,
         run_id=run.id,
         agent_id=agent.id,
@@ -184,9 +188,19 @@ async def execute_agent_run(
     return run
 
 
-def get_run(db: Session, run_id: uuid.UUID) -> AgentRun:
-    """Fetch an AgentRun by ID or raise AgentRunNotFoundError."""
-    run = db.get(AgentRun, run_id)
+def get_run(
+    db: Session,
+    run_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+) -> AgentRun:
+    """Fetch an organization-scoped AgentRun by ID or raise AgentRunNotFoundError."""
+    run = db.scalar(
+        select(AgentRun).where(
+            AgentRun.id == run_id,
+            AgentRun.organization_id == organization_id,
+        )
+    )
     if run is None:
         raise AgentRunNotFoundError(f"AgentRun '{run_id}' not found.")
     return run
@@ -196,23 +210,30 @@ def list_runs_for_agent(
     db: Session,
     agent_id: uuid.UUID,
     *,
+    organization_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[AgentRun], int]:
-    """Return a paginated list of AgentRuns for an existing agent."""
-    get_agent(db, agent_id)
+    """Return a paginated list of AgentRuns for an organization-owned agent."""
+    get_agent(db, agent_id, organization_id=organization_id)
     total: int = (
         db.scalar(
             select(func.count())
             .select_from(AgentRun)
-            .where(AgentRun.agent_id == agent_id)
+            .where(
+                AgentRun.agent_id == agent_id,
+                AgentRun.organization_id == organization_id,
+            )
         )
         or 0
     )
     items = list(
         db.scalars(
             select(AgentRun)
-            .where(AgentRun.agent_id == agent_id)
+            .where(
+                AgentRun.agent_id == agent_id,
+                AgentRun.organization_id == organization_id,
+            )
             .order_by(AgentRun.created_at.desc())
             .limit(limit)
             .offset(offset)

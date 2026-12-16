@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
+from app.db.base import Base
 from app.main import create_app
 
 
@@ -26,7 +27,8 @@ def test_settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def client(test_settings: Settings) -> Iterator[TestClient]:
-    """Provide a FastAPI TestClient with active lifespan."""
+    """Provide a FastAPI TestClient with active lifespan and initialized schema."""
     app = create_app(test_settings)
     with TestClient(app) as test_client:
+        Base.metadata.create_all(bind=app.state.engine)
         yield test_client

@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_DEV_DATABASE_URL = (
@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_connect_timeout: int = Field(default=5, ge=1, le=60)
     db_echo: bool = False
+
+    # LLM provider credentials (environment-only, never stored in DB)
+    openai_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
+
+    # Execution safety limits
+    default_execution_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    max_execution_timeout_seconds: int = Field(default=60, ge=1, le=300)
+    max_input_chars: int = Field(default=32_000, ge=100, le=200_000)
 
     @model_validator(mode="after")
     def validate_non_dev_database_url(self) -> Self:

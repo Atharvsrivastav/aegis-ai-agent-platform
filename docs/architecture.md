@@ -33,22 +33,37 @@ AEGIS is designed as a **modular monolith** in its initial phase, separating dom
                                                     +---------------+
 ```
 
-## 2. Current Module Boundaries (Milestone 0)
+## 2. Implemented Module Boundaries (Milestone 0 & Milestone 1)
 
-- **`app/core/`**: Application configuration via `pydantic-settings` (`Settings`), environment validation, and centralized constants.
+- **`app/core/`**: Application configuration via `pydantic-settings` (`Settings`), environment validation, `SecretStr` provider keys, and centralized constants.
 - **`app/db/`**: SQLAlchemy 2.0 `Engine` and `sessionmaker` lifecycle management, declarative `Base`, and database health-check utilities.
-- **`app/schemas/`**: Strict Pydantic v2 request/response schemas decoupled from ORM models.
-- **`app/api/`**: FastAPI routers and dependency wiring. Currently exposes `/health` and `/ready`.
+- **`app/models/`**: SQLAlchemy 2.0 ORM models (`AgentDefinition`, `AgentRun`) with PostgreSQL JSONB / portable JSON support, indexes, and foreign-key constraints.
+- **`app/schemas/`**: Strict Pydantic v2 request/response schemas decoupled from ORM models (`health`, `agent`, `run`).
+- **`app/runtime/`**: PydanticAI-based execution engine (`executor.py`), LLM provider abstraction (`providers.py`), structured output contracts (`schemas.py`), error classification, and timeout/token-budget enforcement.
+- **`app/services/`**: Domain service layer (`agent_service.py`, `run_service.py`) coordinating persistence and runtime execution.
+- **`app/api/`**: FastAPI routers (`/health`, `/ready`, and `/api/v1/agents/...`).
 - **`app/main.py`**: Application factory (`create_app()`), lifespan management (disposing database connection pools on shutdown), and router registration.
+
+### Agent Execution Lifecycle (Milestone 1)
+
+```text
+POST /api/v1/agents/runs
+  │
+  ├─► Validate input size & resolve AgentDefinition
+  ├─► Persist AgentRun (status="pending")
+  ├─► Transition AgentRun (status="running", started_at=now)
+  ├─► Execute PydanticAI Agent under asyncio.wait_for(timeout) + UsageLimits(max_total_tokens)
+  │     ├─ Success ─► status="completed", output, token_usage, estimated_cost, completed_at
+  │     ├─ Timeout ─► status="timed_out", error(category="timeout"), completed_at
+  │     └─ Error   ─► status="failed", error(category=...), completed_at
+  └─► Return AgentRunResponse
+```
 
 ## 3. Planned Domain Modules (Future Milestones)
 
-To avoid unnecessary abstractions before the agent runtime is designed, these modules are **not** implemented yet:
-
-1. **Agent Runtime (`app/runtime/`)**: PydanticAI-based execution engine with provider abstraction, structured outputs, and bounded execution timeouts/token budgets.
-2. **Tool Permission & Policy Engine (`app/policies/`)**: Default-deny tool allowlists, parameter validation, and approval gates before side-effecting tool calls execute.
-3. **Observability & Cost Accounting (`app/telemetry/`)**: OpenTelemetry span instrumentation for agent steps, LLM calls, tool invocations, token counts, and estimated cost per run.
-4. **Evaluation & Failure Analysis (`app/evaluations/`)**: Deterministic and LLM-assisted output evaluators, failure taxonomy classification, and regression tracking.
+1. **Observability & Cost Accounting (`app/telemetry/`, Milestone 2)**: OpenTelemetry span instrumentation for agent steps, LLM calls, and detailed trace persistence.
+2. **Tool Permission & Policy Engine (`app/policies/`, Milestone 3)**: Default-deny tool allowlists, parameter validation, and approval gates before side-effecting tool calls execute.
+3. **Evaluation & Failure Analysis (`app/evaluations/`, Milestone 4)**: Deterministic and LLM-assisted output evaluators, failure taxonomy classification, and regression tracking.
 
 ## 4. Planned Frontend Architecture (Milestone 5)
 

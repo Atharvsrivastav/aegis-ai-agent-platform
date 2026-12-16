@@ -4,13 +4,13 @@
 
 AEGIS is a production-oriented platform for executing AI agents, inspecting execution traces, evaluating outputs, controlling tool permissions, analyzing failures, and monitoring execution costs.
 
-> **Current Status:** Milestone 0 (Backend Foundation). Only the core FastAPI service, configuration, PostgreSQL/Alembic database layer, health/readiness endpoints, and initial automated tests are implemented. Agent execution, tracing, policy enforcement, evaluation, and the Next.js frontend are planned in the [Development Roadmap](docs/development-roadmap.md).
+> **Current Status:** Milestone 1 (Agent Execution Runtime). Core FastAPI service, PostgreSQL/Alembic schema (`agent_definitions`, `agent_runs`), PydanticAI execution runtime with `test`/`openai`/`anthropic` provider abstraction, structured outputs, timeout/token-budget safety limits, and `/api/v1/agents` endpoints are implemented. OpenTelemetry tracing, tool permissions, evaluation pipelines, and the Next.js frontend are planned in the [Development Roadmap](docs/development-roadmap.md).
 
 ## Technology Stack
 
 - **Backend:** Python 3.12+, FastAPI, Pydantic v2, pydantic-settings, SQLAlchemy 2.0, Alembic, psycopg 3, Pytest
 - **Frontend (Planned):** Next.js, TypeScript, Tailwind CSS, shadcn/ui
-- **AI Layer (Planned):** PydanticAI, LLM provider abstraction, structured outputs
+- **AI Layer:** PydanticAI (`pydantic-ai-slim`), LLM provider abstraction (`test`, `openai`, `anthropic`), structured outputs
 - **Infrastructure:** Docker, Docker Compose, PostgreSQL 16, OpenTelemetry (planned), Redis (deferred until needed)
 
 ## Repository Structure

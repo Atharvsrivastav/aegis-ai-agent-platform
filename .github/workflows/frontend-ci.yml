@@ -86,7 +86,7 @@ jobs:
           APP_ENV: development
           DATABASE_URL: postgresql+psycopg://aegis:aegis_ci_password@localhost:5432/aegis_e2e
           API_KEY: aegis-ci-e2e-backend-key-1234567890
-          AEGIS_API_BASE_URL: http://127.0.0.1:18000
+          AEGIS_BACKEND_URL: http://127.0.0.1:18000
           AEGIS_API_KEY: aegis-ci-e2e-backend-key-1234567890
           AEGIS_CONSOLE_ACCESS_SECRET: aegis-ci-e2e-passphrase-1234567890
           AEGIS_COOKIE_SECURE: "false"

@@ -14,7 +14,7 @@ npm ci
 ```
 
 Configure server-only variables in `frontend/.env.local`:
-- `AEGIS_API_BASE_URL=http://127.0.0.1:8000`
+- `AEGIS_BACKEND_URL=http://127.0.0.1:8000`
 - `AEGIS_API_KEY=<matches backend API_KEY>`
 - `AEGIS_CONSOLE_ACCESS_SECRET=<operator login passphrase>`
 - `AEGIS_TRUSTED_PROXY=false` (set `true` only behind a trusted reverse proxy)

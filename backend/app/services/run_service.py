@@ -1,5 +1,6 @@
 """Service operations for executing and querying AgentRuns with telemetry."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
@@ -27,6 +28,9 @@ async def execute_agent_run(
     db: Session,
     settings: Settings,
     payload: AgentRunCreateRequest,
+    *,
+    timeout_override_seconds: float | None = None,
+    max_total_tokens_override: int | None = None,
 ) -> AgentRun:
     """Create, execute, and persist an AgentRun alongside its ExecutionTrace and spans."""
     if len(payload.input.prompt) > settings.max_input_chars:
@@ -69,7 +73,20 @@ async def execute_agent_run(
             context=payload.input.context,
             tracer=tracer,
             tool_guard=tool_guard,
+            timeout_override_seconds=timeout_override_seconds,
+            max_total_tokens_override=max_total_tokens_override,
         )
+    except asyncio.CancelledError:
+        db.rollback()
+        run.status = "failed"
+        run.error = {
+            "category": "timeout",
+            "message": "Agent execution was cancelled.",
+            "retryable": True,
+        }
+        run.completed_at = datetime.now(UTC)
+        db.commit()
+        raise
     except Exception:
         db.rollback()
         result = ExecutionResult(

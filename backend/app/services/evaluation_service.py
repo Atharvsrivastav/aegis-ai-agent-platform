@@ -1,8 +1,9 @@
 """Service layer for datasets, reproducible evaluation runs, and failure analytics."""
 
+import asyncio
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -58,6 +59,10 @@ class EvaluationCaseNotFoundError(Exception):
 
 class EvaluationRunNotFoundError(Exception):
     """Raised when an EvaluationRun does not exist."""
+
+
+class EvaluationRunActiveError(Exception):
+    """Raised when attempting to recover an EvaluationRun that is not yet stale."""
 
 
 def _lock_dataset_for_mutation(db: Session, dataset_id: uuid.UUID) -> EvaluationDataset:
@@ -377,8 +382,9 @@ async def run_evaluation_suite(
     db.commit()
     db.refresh(eval_run)
 
-    suite_start = time.perf_counter()
-    deadline_seconds = payload.evaluator_config.suite_deadline_seconds
+    suite_deadline_mono = (
+        time.perf_counter() + payload.evaluator_config.suite_deadline_seconds
+    )
     token_budget = payload.evaluator_config.suite_token_budget
     judge_cfg = payload.evaluator_config.judge
 
@@ -388,149 +394,205 @@ async def run_evaluation_suite(
     completed_count = 0
     interrupted_reason: str | None = None
     interrupted_category: str | None = None
+    suite_budget_exhausted = False
     currency_totals: dict[str, Decimal] = {}
 
-    for case in cases:
-        elapsed_suite = time.perf_counter() - suite_start
-        if elapsed_suite >= deadline_seconds:
-            interrupted_reason = (
-                f"Suite deadline of {deadline_seconds}s exceeded."
-            )
-            interrupted_category = "timeout"
-        elif token_budget is not None and cumulative_tokens >= token_budget:
-            interrupted_reason = (
-                f"Suite token budget of {token_budget} tokens exceeded."
-            )
-            interrupted_category = "budget_exceeded"
+    def _sync_run_counters() -> None:
+        eval_run.completed_cases = completed_count
+        eval_run.passed_cases = passed_count
+        eval_run.failed_cases = failed_count
+        eval_run.pass_rate = round(passed_count / len(cases), 4)
+        eval_run.total_tokens = cumulative_tokens
+        eval_run.costs_by_currency = [
+            {"currency": ccy, "total_estimated_cost": str(val)}
+            for ccy, val in sorted(currency_totals.items())
+        ]
 
-        if interrupted_reason is not None:
-            failed_count += 1
+    try:
+        for case in cases:
+            remaining_time = suite_deadline_mono - time.perf_counter()
+            remaining_tokens = (
+                token_budget - cumulative_tokens
+                if token_budget is not None
+                else None
+            )
+
+            if remaining_time <= 0:
+                deadline_s = payload.evaluator_config.suite_deadline_seconds
+                interrupted_reason = f"Suite deadline of {deadline_s}s exceeded."
+                interrupted_category = "timeout"
+            elif suite_budget_exhausted or (
+                remaining_tokens is not None and remaining_tokens <= 0
+            ):
+                interrupted_reason = (
+                    f"Suite token budget of {token_budget} tokens exceeded."
+                )
+                interrupted_category = "budget_exceeded"
+
+            if interrupted_reason is not None:
+                failed_count += 1
+                db.add(
+                    EvaluationResult(
+                        evaluation_run_id=eval_run.id,
+                        case_id=case.id,
+                        agent_run_id=None,
+                        trace_id=None,
+                        passed=False,
+                        score=None,
+                        failure_category=interrupted_category,
+                        details={"reason": interrupted_reason, "executed": False},
+                    )
+                )
+                _sync_run_counters()
+                db.commit()
+                continue
+
+            # CRITICAL ISOLATION: Target agent receives ONLY input_prompt & input_context
+            agent_run = await execute_agent_run(
+                db,
+                settings,
+                AgentRunCreateRequest(
+                    agent_id=agent.id,
+                    input=AgentRunInput(
+                        prompt=case.input_prompt,
+                        context=dict(case.input_context),
+                    ),
+                ),
+                timeout_override_seconds=remaining_time,
+                max_total_tokens_override=remaining_tokens,
+            )
+            completed_count += 1
+
+            trace = db.scalar(
+                select(ExecutionTrace).where(ExecutionTrace.run_id == agent_run.id)
+            )
+            trace_id = trace.trace_id if trace is not None else None
+            latency_ms = trace.duration_ms if trace is not None else 0.0
+            run_tokens = trace.total_tokens if trace is not None else 0
+            cumulative_tokens += run_tokens
+
+            if trace is not None and trace.total_estimated_cost is not None:
+                ccy = trace.currency
+                currency_totals[ccy] = (
+                    currency_totals.get(ccy, Decimal("0.000000"))
+                    + trace.total_estimated_cost
+                ).quantize(_QUANTIZE_6)
+
+            assertions = DeterministicAssertions.model_validate(case.assertions or {})
+            det_result = evaluate_deterministic(
+                output=agent_run.output,
+                expected_output=case.expected_output,
+                assertions=assertions,
+                latency_ms=latency_ms,
+                total_tokens=run_tokens,
+            )
+
+            judge_outcome: JudgeOutcome | None = None
+            judge_failed = False
+            if judge_cfg.enabled and agent_run.status == "completed":
+                judge_remaining_time = suite_deadline_mono - time.perf_counter()
+                judge_remaining_tokens = (
+                    token_budget - cumulative_tokens
+                    if token_budget is not None
+                    else None
+                )
+                judge_outcome = await run_llm_judge(
+                    settings=settings,
+                    judge_config=judge_cfg,
+                    input_prompt=case.input_prompt,
+                    agent_output=agent_run.output,
+                    expected_output=case.expected_output,
+                    timeout_override_seconds=judge_remaining_time,
+                    max_total_tokens_override=judge_remaining_tokens,
+                )
+                if judge_outcome.token_usage is not None:
+                    cumulative_tokens += judge_outcome.token_usage.total_tokens
+                if not judge_outcome.succeeded:
+                    judge_failed = True
+
+            run_err_cat = (
+                agent_run.error.get("category")
+                if isinstance(agent_run.error, dict)
+                else None
+            )
+            failure_cat = classify_failure(
+                run_status=agent_run.status,
+                run_error_category=run_err_cat,
+                judge_failed=judge_failed,
+                deterministic_passed=det_result.passed,
+            )
+            if (
+                token_budget is not None
+                and run_err_cat == "budget_exceeded"
+                and remaining_tokens is not None
+                and remaining_tokens
+                <= int(
+                    agent.configuration.get(
+                        "max_total_tokens", settings.max_allowed_total_tokens
+                    )
+                )
+            ):
+                suite_budget_exhausted = True
+
+            if agent_run.status != "completed" or judge_failed:
+                case_passed = False
+                case_score: Decimal | None = None
+            elif judge_outcome is not None and judge_outcome.verdict is not None:
+                case_passed = det_result.passed and judge_outcome.verdict.passed
+                case_score = Decimal(str(judge_outcome.verdict.score)).quantize(
+                    _QUANTIZE_4
+                )
+                if not case_passed and failure_cat is None:
+                    failure_cat = "evaluator_assertion_failed"
+            else:
+                case_passed = det_result.passed
+                case_score = det_result.score
+
+            if case_passed:
+                passed_count += 1
+            else:
+                failed_count += 1
+
+            details: dict[str, Any] = {
+                "executed": True,
+                "agent_run_status": agent_run.status,
+                "deterministic": det_result.model_dump(mode="json"),
+            }
+            if judge_outcome is not None:
+                details["judge"] = judge_outcome.model_dump(mode="json")
+
             db.add(
                 EvaluationResult(
                     evaluation_run_id=eval_run.id,
                     case_id=case.id,
-                    agent_run_id=None,
-                    trace_id=None,
-                    passed=False,
-                    score=None,
-                    failure_category=interrupted_category,
-                    details={"reason": interrupted_reason, "executed": False},
+                    agent_run_id=agent_run.id,
+                    trace_id=trace_id,
+                    passed=case_passed,
+                    score=case_score,
+                    failure_category=failure_cat,
+                    details=details,
                 )
             )
-            continue
+            _sync_run_counters()
+            db.commit()
+    except asyncio.CancelledError:
+        db.rollback()
+        _sync_run_counters()
+        eval_run.status = "partial_failure" if completed_count > 0 else "failed"
+        eval_run.error_message = "Evaluation run was cancelled."
+        eval_run.completed_at = datetime.now(UTC)
+        db.commit()
+        raise
+    except Exception as exc:
+        db.rollback()
+        _sync_run_counters()
+        eval_run.status = "partial_failure" if completed_count > 0 else "failed"
+        eval_run.error_message = f"Evaluation run interrupted ({type(exc).__name__})."
+        eval_run.completed_at = datetime.now(UTC)
+        db.commit()
+        raise
 
-        # CRITICAL ISOLATION: Target agent receives ONLY input_prompt & input_context
-        agent_run = await execute_agent_run(
-            db,
-            settings,
-            AgentRunCreateRequest(
-                agent_id=agent.id,
-                input=AgentRunInput(
-                    prompt=case.input_prompt,
-                    context=dict(case.input_context),
-                ),
-            ),
-        )
-        completed_count += 1
-
-        trace = db.scalar(
-            select(ExecutionTrace).where(ExecutionTrace.run_id == agent_run.id)
-        )
-        trace_id = trace.trace_id if trace is not None else None
-        latency_ms = trace.duration_ms if trace is not None else 0.0
-        run_tokens = trace.total_tokens if trace is not None else 0
-        cumulative_tokens += run_tokens
-
-        if trace is not None and trace.total_estimated_cost is not None:
-            ccy = trace.currency
-            currency_totals[ccy] = (
-                currency_totals.get(ccy, Decimal("0.000000"))
-                + trace.total_estimated_cost
-            ).quantize(_QUANTIZE_6)
-
-        assertions = DeterministicAssertions.model_validate(case.assertions or {})
-        det_result = evaluate_deterministic(
-            output=agent_run.output,
-            expected_output=case.expected_output,
-            assertions=assertions,
-            latency_ms=latency_ms,
-            total_tokens=run_tokens,
-        )
-
-        judge_outcome: JudgeOutcome | None = None
-        judge_failed = False
-        if judge_cfg.enabled and agent_run.status == "completed":
-            judge_outcome = await run_llm_judge(
-                settings=settings,
-                judge_config=judge_cfg,
-                input_prompt=case.input_prompt,
-                agent_output=agent_run.output,
-                expected_output=case.expected_output,
-            )
-            if judge_outcome.token_usage is not None:
-                cumulative_tokens += judge_outcome.token_usage.total_tokens
-            if not judge_outcome.succeeded:
-                judge_failed = True
-
-        run_err_cat = (
-            agent_run.error.get("category")
-            if isinstance(agent_run.error, dict)
-            else None
-        )
-        failure_cat = classify_failure(
-            run_status=agent_run.status,
-            run_error_category=run_err_cat,
-            judge_failed=judge_failed,
-            deterministic_passed=det_result.passed,
-        )
-
-        if agent_run.status != "completed" or judge_failed:
-            case_passed = False
-            case_score: Decimal | None = None
-        elif judge_outcome is not None and judge_outcome.verdict is not None:
-            case_passed = det_result.passed and judge_outcome.verdict.passed
-            case_score = Decimal(str(judge_outcome.verdict.score)).quantize(_QUANTIZE_4)
-            if not case_passed and failure_cat is None:
-                failure_cat = "evaluator_assertion_failed"
-        else:
-            case_passed = det_result.passed
-            case_score = det_result.score
-
-        if case_passed:
-            passed_count += 1
-        else:
-            failed_count += 1
-
-        details: dict[str, Any] = {
-            "executed": True,
-            "agent_run_status": agent_run.status,
-            "deterministic": det_result.model_dump(mode="json"),
-        }
-        if judge_outcome is not None:
-            details["judge"] = judge_outcome.model_dump(mode="json")
-
-        db.add(
-            EvaluationResult(
-                evaluation_run_id=eval_run.id,
-                case_id=case.id,
-                agent_run_id=agent_run.id,
-                trace_id=trace_id,
-                passed=case_passed,
-                score=case_score,
-                failure_category=failure_cat,
-                details=details,
-            )
-        )
-
-    eval_run.completed_cases = completed_count
-    eval_run.passed_cases = passed_count
-    eval_run.failed_cases = failed_count
-    eval_run.pass_rate = round(passed_count / len(cases), 4)
-    eval_run.total_tokens = cumulative_tokens
-    eval_run.costs_by_currency = [
-        {"currency": ccy, "total_estimated_cost": str(val)}
-        for ccy, val in sorted(currency_totals.items())
-    ]
+    _sync_run_counters()
     eval_run.completed_at = datetime.now(UTC)
 
     if interrupted_reason is not None:
@@ -547,6 +609,95 @@ async def run_evaluation_suite(
     db.commit()
     db.refresh(eval_run)
     return eval_run
+
+
+def recover_stale_evaluation_run(
+    db: Session,
+    run_id: uuid.UUID,
+    *,
+    stale_after_seconds: int = 300,
+) -> EvaluationRun:
+    """Idempotently finalize a stale pending/running EvaluationRun without duplicates."""
+    eval_run = db.scalar(
+        select(EvaluationRun)
+        .where(EvaluationRun.id == run_id)
+        .with_for_update()
+    )
+    if eval_run is None:
+        raise EvaluationRunNotFoundError(f"EvaluationRun '{run_id}' not found.")
+
+    if eval_run.status not in {"pending", "running"}:
+        return get_evaluation_run(db, run_id)
+
+    now = datetime.now(UTC)
+    ref_time = eval_run.started_at or eval_run.created_at
+    if ref_time.tzinfo is None:
+        ref_time = ref_time.replace(tzinfo=UTC)
+    if (now - ref_time) < timedelta(seconds=stale_after_seconds):
+        raise EvaluationRunActiveError(
+            f"EvaluationRun '{run_id}' is still within the active window "
+            f"({stale_after_seconds}s)."
+        )
+
+    dataset = db.scalar(
+        select(EvaluationDataset)
+        .options(selectinload(EvaluationDataset.cases))
+        .where(EvaluationDataset.id == eval_run.dataset_id)
+    )
+    existing_results = list(
+        db.scalars(
+            select(EvaluationResult).where(
+                EvaluationResult.evaluation_run_id == eval_run.id
+            )
+        ).all()
+    )
+    existing_case_ids = {res.case_id for res in existing_results}
+
+    if dataset is not None:
+        for case in dataset.cases:
+            if case.id not in existing_case_ids:
+                db.add(
+                    EvaluationResult(
+                        evaluation_run_id=eval_run.id,
+                        case_id=case.id,
+                        agent_run_id=None,
+                        trace_id=None,
+                        passed=False,
+                        score=None,
+                        failure_category="internal_error",
+                        details={
+                            "reason": (
+                                "Evaluation interrupted before case completed "
+                                "(stale run finalized)."
+                            ),
+                            "executed": False,
+                        },
+                    )
+                )
+        db.flush()
+
+    all_results = list(
+        db.scalars(
+            select(EvaluationResult).where(
+                EvaluationResult.evaluation_run_id == eval_run.id
+            )
+        ).all()
+    )
+    executed_count = sum(1 for r in all_results if r.agent_run_id is not None)
+    passed_count = sum(1 for r in all_results if r.passed)
+    failed_count = len(all_results) - passed_count
+    denom = eval_run.total_cases if eval_run.total_cases > 0 else len(all_results)
+
+    eval_run.completed_cases = executed_count
+    eval_run.passed_cases = passed_count
+    eval_run.failed_cases = failed_count
+    eval_run.pass_rate = round(passed_count / denom, 4) if denom > 0 else 0.0
+    eval_run.status = "partial_failure" if executed_count > 0 else "failed"
+    eval_run.error_message = "Finalized stale interrupted evaluation run."
+    eval_run.completed_at = now
+
+    db.commit()
+    return get_evaluation_run(db, run_id)
 
 
 def get_evaluation_run(db: Session, run_id: uuid.UUID) -> EvaluationRun:

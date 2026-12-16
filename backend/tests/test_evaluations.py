@@ -1,9 +1,13 @@
 """Tests for Milestone 4 Output Evaluation, Judge Isolation, and Failure Analysis."""
 
+import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.db.base import Base
@@ -11,6 +15,9 @@ from app.evaluations.deterministic import DeterministicAssertions, evaluate_dete
 from app.evaluations.judge import JudgeConfig, build_judge_agent, run_llm_judge
 from app.evaluations.taxonomy import classify_failure
 from app.main import create_app
+from app.models.evaluation import EvaluationResult, EvaluationRun
+from app.schemas.evaluation import EvaluationRunCreateRequest
+from app.services.evaluation_service import run_evaluation_suite
 
 
 def _register_agent(
@@ -228,12 +235,12 @@ def test_suite_token_budget_exhaustion_and_partial_failure(client: TestClient) -
         json={
             "dataset_id": ds["id"],
             "agent_id": agent_id,
-            "evaluator_config": {"suite_token_budget": 50},
+            "evaluator_config": {"suite_token_budget": 60},
         },
     )
     assert run_resp.status_code == 201
     data = run_resp.json()
-    # First case consumes 60 tokens (>= 50), so cases 2 & 3 are halted
+    # First case consumes 60 tokens (== 60), so cases 2 & 3 are halted
     assert data["status"] == "partial_failure"
     assert data["completed_cases"] == 1
     assert data["passed_cases"] == 1
@@ -320,3 +327,268 @@ def test_failure_taxonomy_classifier() -> None:
         )
         == "evaluator_assertion_failed"
     )
+
+
+def test_remaining_token_budget_propagated_to_agent_and_judge(
+    client: TestClient,
+) -> None:
+    """Remaining suite budget must cap subsequent agent and judge invocations."""
+    ds = client.post(
+        "/api/v1/evaluations/datasets",
+        json={"name": "prop-budget-suite"},
+    ).json()
+    for i in range(3):
+        client.post(
+            f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+            json={"case_key": f"c{i}", "input_prompt": f"Prompt {i}"},
+        )
+
+    # Case 1 uses 60 tokens; suite_token_budget=80 leaves 20 tokens for Case 2's agent,
+    # which is < 60, so Case 2 fails with budget_exceeded and Case 3 never starts.
+    agent_id = _register_agent(
+        client,
+        "prop-budget-agent",
+        configuration={"max_total_tokens": 4096},
+    )
+    run = client.post(
+        "/api/v1/evaluations/runs",
+        json={
+            "dataset_id": ds["id"],
+            "agent_id": agent_id,
+            "evaluator_config": {"suite_token_budget": 80},
+        },
+    ).json()
+    assert run["status"] == "partial_failure"
+    assert run["results"][0]["passed"] is True
+    assert run["results"][1]["failure_category"] == "budget_exceeded"
+    assert run["results"][1]["details"]["executed"] is True
+    assert run["results"][2]["failure_category"] == "budget_exceeded"
+    assert run["results"][2]["details"]["executed"] is False
+
+    # Agent uses 60 tokens of 70 -> judge gets max_total_tokens_override=10 and fails
+    ds_judge = client.post(
+        "/api/v1/evaluations/datasets",
+        json={"name": "judge-budget-suite"},
+    ).json()
+    client.post(
+        f"/api/v1/evaluations/datasets/{ds_judge['id']}/cases",
+        json={"case_key": "j1", "input_prompt": "Judge budget"},
+    )
+    j_run = client.post(
+        "/api/v1/evaluations/runs",
+        json={
+            "dataset_id": ds_judge["id"],
+            "agent_id": agent_id,
+            "evaluator_config": {
+                "suite_token_budget": 70,
+                "judge": {
+                    "enabled": True,
+                    "model_provider": "test",
+                    "max_total_tokens": 1024,
+                },
+            },
+        },
+    ).json()
+    assert j_run["results"][0]["failure_category"] == "judge_execution_failed"
+    assert j_run["results"][0]["score"] is None
+
+
+def test_suite_deadline_caps_slow_agent_and_slow_judge(client: TestClient) -> None:
+    """Suite deadline must bound slow target agents and slow judges."""
+    ds = client.post(
+        "/api/v1/evaluations/datasets",
+        json={"name": "deadline-suite"},
+    ).json()
+    client.post(
+        f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+        json={"case_key": "d1", "input_prompt": "Slow 1"},
+    )
+    client.post(
+        f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+        json={"case_key": "d2", "input_prompt": "Slow 2"},
+    )
+
+    slow_agent = _register_agent(
+        client,
+        "slow-deadline-agent",
+        configuration={"timeout_seconds": 10, "test_behavior": "slow"},
+    )
+    run = client.post(
+        "/api/v1/evaluations/runs",
+        json={
+            "dataset_id": ds["id"],
+            "agent_id": slow_agent,
+            "evaluator_config": {"suite_deadline_seconds": 1},
+        },
+    ).json()
+    assert run["status"] == "partial_failure"
+    assert run["results"][0]["failure_category"] == "timeout"
+    assert run["results"][1]["failure_category"] == "timeout"
+    assert run["results"][1]["details"]["executed"] is False
+
+    # Fast agent + slow judge capped by suite_deadline_seconds=1
+    ds2 = client.post(
+        "/api/v1/evaluations/datasets",
+        json={"name": "judge-deadline-suite"},
+    ).json()
+    client.post(
+        f"/api/v1/evaluations/datasets/{ds2['id']}/cases",
+        json={"case_key": "jd1", "input_prompt": "Fast agent slow judge"},
+    )
+    fast_agent = _register_agent(client, "fast-judge-deadline-agent")
+    j_run = client.post(
+        "/api/v1/evaluations/runs",
+        json={
+            "dataset_id": ds2["id"],
+            "agent_id": fast_agent,
+            "evaluator_config": {
+                "suite_deadline_seconds": 1,
+                "judge": {
+                    "enabled": True,
+                    "model_provider": "test",
+                    "timeout_seconds": 10,
+                    "test_behavior": "slow",
+                },
+            },
+        },
+    ).json()
+    assert j_run["results"][0]["failure_category"] == "judge_execution_failed"
+    assert j_run["results"][0]["score"] is None
+
+
+@pytest.mark.anyio
+async def test_cancellation_persists_partial_progress_and_reraises(
+    test_settings: Settings,
+) -> None:
+    """CancelledError must not be swallowed and already-committed results survive."""
+    app = create_app(test_settings)
+    with TestClient(app) as client:
+        client.headers.update({"X-API-Key": "test-aegis-api-key"})
+        Base.metadata.create_all(bind=app.state.engine)
+        ds = client.post(
+            "/api/v1/evaluations/datasets",
+            json={"name": "cancel-suite"},
+        ).json()
+        for i in range(2):
+            client.post(
+                f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+                json={"case_key": f"k{i}", "input_prompt": f"Prompt {i}"},
+            )
+        agent_id = _register_agent(client, "cancel-agent")
+
+        sf = app.state.session_factory
+        call_num = 0
+        from app.services.run_service import execute_agent_run as orig_exec
+
+        async def _cancel_on_second(*args: object, **kwargs: object) -> object:
+            nonlocal call_num
+            call_num += 1
+            if call_num == 2:
+                raise asyncio.CancelledError()
+            return await orig_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+        with sf() as db:
+            with patch(
+                "app.services.evaluation_service.execute_agent_run",
+                new=AsyncMock(side_effect=_cancel_on_second),
+            ):
+                with pytest.raises(asyncio.CancelledError):
+                    await run_evaluation_suite(
+                        db,
+                        test_settings,
+                        EvaluationRunCreateRequest(
+                            dataset_id=uuid.UUID(ds["id"]),
+                            agent_id=uuid.UUID(agent_id),
+                        ),
+                    )
+
+        runs = client.get("/api/v1/evaluations/runs").json()["items"]
+        assert len(runs) == 1
+        assert runs[0]["status"] == "partial_failure"
+        assert runs[0]["completed_cases"] == 1
+        assert runs[0]["passed_cases"] == 1
+
+
+def test_stale_run_recovery_idempotency_and_unique_result_constraint(
+    test_settings: Settings,
+) -> None:
+    """Stale recovery finalizes missing cases once; DB rejects duplicate results."""
+    app = create_app(test_settings)
+    with TestClient(app) as client:
+        client.headers.update({"X-API-Key": "test-aegis-api-key"})
+        Base.metadata.create_all(bind=app.state.engine)
+        ds = client.post(
+            "/api/v1/evaluations/datasets",
+            json={"name": "stale-suite"},
+        ).json()
+        c1 = client.post(
+            f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+            json={"case_key": "s1", "input_prompt": "One"},
+        ).json()
+        client.post(
+            f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+            json={"case_key": "s2", "input_prompt": "Two"},
+        )
+        agent_id = _register_agent(client, "stale-agent")
+
+        sf = app.state.session_factory
+        with sf() as db:
+            stale_run = EvaluationRun(
+                dataset_id=uuid.UUID(ds["id"]),
+                agent_id=uuid.UUID(agent_id),
+                status="running",
+                dataset_version=1,
+                agent_snapshot={"id": agent_id},
+                evaluator_config={},
+                total_cases=2,
+                started_at=datetime.now(UTC) - timedelta(minutes=10),
+            )
+            db.add(stale_run)
+            db.flush()
+            res1 = EvaluationResult(
+                evaluation_run_id=stale_run.id,
+                case_id=uuid.UUID(c1["id"]),
+                agent_run_id=None,
+                passed=True,
+                failure_category=None,
+                details={"executed": True},
+            )
+            db.add(res1)
+            db.commit()
+            run_id = str(stale_run.id)
+
+            # Duplicate result for same (evaluation_run_id, case_id) must fail
+            dup = EvaluationResult(
+                evaluation_run_id=stale_run.id,
+                case_id=uuid.UUID(c1["id"]),
+                passed=False,
+                details={},
+            )
+            db.add(dup)
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+        # Active window rejection (409)
+        too_early = client.post(
+            f"/api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=3600"
+        )
+        assert too_early.status_code == 409
+
+        # Recover stale run
+        rec_1 = client.post(
+            f"/api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=60"
+        )
+        assert rec_1.status_code == 200
+        d1 = rec_1.json()
+        assert d1["status"] == "failed"
+        assert len(d1["results"]) == 2
+        assert d1["passed_cases"] == 1
+        assert d1["failed_cases"] == 1
+
+        # Second recovery call is idempotent (no duplicate results)
+        rec_2 = client.post(
+            f"/api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=60"
+        )
+        assert rec_2.status_code == 200
+        assert len(rec_2.json()["results"]) == 2

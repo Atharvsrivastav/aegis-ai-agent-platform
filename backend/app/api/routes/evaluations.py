@@ -30,6 +30,7 @@ from app.services.evaluation_service import (
     DatasetImmutableError,
     DatasetNotFoundError,
     EvaluationCaseNotFoundError,
+    EvaluationRunActiveError,
     EvaluationRunNotFoundError,
     add_case,
     create_dataset,
@@ -41,6 +42,7 @@ from app.services.evaluation_service import (
     list_cases,
     list_datasets,
     list_evaluation_runs,
+    recover_stale_evaluation_run,
     run_evaluation_suite,
     update_case,
 )
@@ -302,6 +304,37 @@ def get_evaluation_run_detail(
         run = get_evaluation_run(db, run_id)
     except EvaluationRunNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return EvaluationRunDetailResponse.model_validate(run)
+
+
+@router.post(
+    "/runs/{run_id}/recover",
+    response_model=EvaluationRunDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Safely finalize a stale interrupted evaluation run",
+)
+def post_recover_evaluation_run(
+    run_id: uuid.UUID,
+    db: Annotated[Session, Depends(get_db)],
+    stale_after_seconds: Annotated[int, Query(ge=1, le=86400)] = 300,
+) -> EvaluationRunDetailResponse:
+    """Idempotently finalize a stale pending/running EvaluationRun."""
+    try:
+        run = recover_stale_evaluation_run(
+            db,
+            run_id,
+            stale_after_seconds=stale_after_seconds,
+        )
+    except EvaluationRunNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except EvaluationRunActiveError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     return EvaluationRunDetailResponse.model_validate(run)
 
 

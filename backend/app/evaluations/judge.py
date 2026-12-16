@@ -141,21 +141,39 @@ async def run_llm_judge(
     input_prompt: str,
     agent_output: dict[str, Any] | None,
     expected_output: dict[str, Any] | None,
+    timeout_override_seconds: float | None = None,
+    max_total_tokens_override: int | None = None,
 ) -> JudgeOutcome:
     """Execute the isolated tool-free LLM judge without fabricating scores on failure."""
-    try:
-        judge_agent = build_judge_agent(settings=settings, judge_config=judge_config)
-    except ProviderConfigurationError as exc:
-        return JudgeOutcome(succeeded=False, error_message=str(exc))
-
-    effective_timeout = min(
-        judge_config.timeout_seconds,
-        settings.max_execution_timeout_seconds,
+    effective_timeout: float = min(
+        float(judge_config.timeout_seconds),
+        float(settings.max_execution_timeout_seconds),
     )
+    if timeout_override_seconds is not None:
+        effective_timeout = min(effective_timeout, timeout_override_seconds)
+
     effective_tokens = min(
         judge_config.max_total_tokens,
         settings.max_allowed_total_tokens,
     )
+    if max_total_tokens_override is not None:
+        effective_tokens = min(effective_tokens, max_total_tokens_override)
+
+    if effective_timeout <= 0:
+        return JudgeOutcome(
+            succeeded=False,
+            error_message="Suite deadline expired before judge invocation.",
+        )
+    if effective_tokens <= 0:
+        return JudgeOutcome(
+            succeeded=False,
+            error_message="Remaining token budget exhausted before judge invocation.",
+        )
+
+    try:
+        judge_agent = build_judge_agent(settings=settings, judge_config=judge_config)
+    except ProviderConfigurationError as exc:
+        return JudgeOutcome(succeeded=False, error_message=str(exc))
 
     judge_input = (
         f"Rubric:\n{judge_config.rubric}\n\n"

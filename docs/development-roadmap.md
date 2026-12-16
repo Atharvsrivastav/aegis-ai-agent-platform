@@ -30,6 +30,7 @@
 - [x] Build deterministic evaluators + isolated tool-free LLM-as-judge evaluator
 - [x] Implement canonical failure taxonomy classifier and `/api/v1/evaluations/*` APIs
 - [x] Add unit and PostgreSQL 16 integration tests
+- [x] Harden evaluation runtime: per-call token/deadline propagation, incremental persistence, `uq_eval_result_run_case`, and stale-run recovery (`0006_eval_result_unique`)
 
 ## Milestone 5: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.

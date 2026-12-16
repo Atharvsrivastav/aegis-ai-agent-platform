@@ -24,12 +24,12 @@
 - [x] Enforce per-agent `ToolPolicy`, per-run call limits, and strict Pydantic argument schemas
 - [x] Persist immutable `ToolAuditLog` records and `tool_invocation:<name>` spans for allowed/denied calls
 
-## Milestone 4: Output Evaluation & Failure Analysis (Design Finalized — Implementation Next)
+## Milestone 4: Output Evaluation & Failure Analysis (Current)
 - [x] Finalize architecture, threat model, and schema design ([ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md))
-- [ ] Implement `EvaluationDataset`, `EvaluationCase`, `EvaluationRun`, and `EvaluationResult` models + migration `0005_eval_suites_results`
-- [ ] Build deterministic evaluators + isolated tool-free LLM-as-judge evaluator
-- [ ] Implement canonical failure taxonomy classifier and `/api/v1/evaluations/*` APIs
-- [ ] Add unit and PostgreSQL 16 integration tests
+- [x] Implement `EvaluationDataset`, `EvaluationCase`, `EvaluationRun`, and `EvaluationResult` models + migration `0005_eval_suites_results`
+- [x] Build deterministic evaluators + isolated tool-free LLM-as-judge evaluator
+- [x] Implement canonical failure taxonomy classifier and `/api/v1/evaluations/*` APIs
+- [x] Add unit and PostgreSQL 16 integration tests
 
 ## Milestone 5: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.

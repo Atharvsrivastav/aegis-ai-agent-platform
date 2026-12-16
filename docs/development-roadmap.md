@@ -24,7 +24,7 @@
 - [x] Enforce per-agent `ToolPolicy`, per-run call limits, and strict Pydantic argument schemas
 - [x] Persist immutable `ToolAuditLog` records and `tool_invocation:<name>` spans for allowed/denied calls
 
-## Milestone 4: Output Evaluation & Failure Analysis (Current)
+## Milestone 4: Output Evaluation & Failure Analysis (Completed)
 - [x] Finalize architecture, threat model, and schema design ([ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md))
 - [x] Implement `EvaluationDataset`, `EvaluationCase`, `EvaluationRun`, and `EvaluationResult` models + migration `0005_eval_suites_results`
 - [x] Build deterministic evaluators + isolated tool-free LLM-as-judge evaluator
@@ -32,10 +32,11 @@
 - [x] Add unit and PostgreSQL 16 integration tests
 - [x] Harden evaluation runtime: per-call token/deadline propagation, incremental persistence, `uq_eval_result_run_case`, and stale-run recovery (`0006_eval_result_unique`)
 
-## Milestone 5: Web Console (Next.js)
+## Milestone 5: Durable Agent Orchestration & Background Execution (Completed)
+- [x] PostgreSQL-backed `ExecutionJob` queue (`0007_durable_execution_jobs`) with `FOR UPDATE SKIP LOCKED` claiming ([ADR-0008](adr/0008-durable-job-orchestration.md))
+- [x] Standalone `DurableWorker` (`python -m app.orchestration.worker`) with bounded concurrency, lease heartbeats, expired-lease recovery, exponential backoff + jitter, dead-letter queue, cooperative cancellation, and `/api/v1/jobs` APIs
+- [x] **M5.1 Production Readiness & Reliability Hardening** ([ADR-0009](adr/0009-production-deployment-and-reliability.md)): resumable `EvaluationRun` retries, idempotent `AgentRun` retry short-circuit, `worker_heartbeats` (`0008_worker_heartbeats`), `/health/orchestration`, `/api/v1/jobs/workers`, multi-stage `backend/Dockerfile`, and independent-process PostgreSQL 16 E2E tests
+
+## Milestone 6: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.
 - Build trace timeline viewer, cost analytics, and tool policy management views.
-
-## Milestone 5: Durable Agent Orchestration & Background Execution (Completed)
-- PostgreSQL-backed `ExecutionJob` queue (`0007_durable_execution_jobs`) with `FOR UPDATE SKIP LOCKED` claiming.
-- Standalone `DurableWorker` (`python -m app.orchestration.worker`) with bounded concurrency, lease heartbeats, expired-lease recovery, exponential backoff + jitter, dead-letter queue, cooperative cancellation, and `/api/v1/jobs` APIs.

@@ -1,5 +1,6 @@
 """Registered durable job handlers reusing existing AEGIS execution services."""
 
+import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
@@ -8,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.models.agent import AgentRun
 from app.models.observability import ExecutionTrace
 from app.orchestration.models import ExecutionJob
+from app.orchestration.queue import update_job_result_reference
 from app.orchestration.retry import classify_runtime_error_category
 from app.orchestration.schemas import (
     AgentExecutionJobPayload,
@@ -18,7 +21,11 @@ from app.orchestration.schemas import (
 from app.schemas.agent import AgentRunCreateRequest, AgentRunInput
 from app.schemas.evaluation import EvaluationRunCreateRequest
 from app.services.agent_service import AgentNotFoundError
-from app.services.evaluation_service import DatasetNotFoundError, run_evaluation_suite
+from app.services.evaluation_service import (
+    DatasetNotFoundError,
+    EvaluationRunNotFoundError,
+    run_evaluation_suite,
+)
 from app.services.run_service import execute_agent_run
 
 
@@ -44,6 +51,35 @@ async def handle_agent_execution(
     job: ExecutionJob,
 ) -> HandlerOutcome:
     """Execute an AgentRun through run_service, preserving guardrails and telemetry."""
+    # Idempotent short-circuit: if a previous attempt already completed the AgentRun
+    # before crashing prior to complete_job(), reuse the completed run without re-calling LLM.
+    if isinstance(job.result_reference, dict) and job.result_reference.get("agent_run_id"):
+        try:
+            prev_run_id = uuid.UUID(str(job.result_reference["agent_run_id"]))
+            prev_run = db.get(AgentRun, prev_run_id)
+            if prev_run is not None and prev_run.status == "completed":
+                trace = db.scalar(
+                    select(ExecutionTrace).where(ExecutionTrace.run_id == prev_run.id)
+                )
+                return HandlerOutcome(
+                    succeeded=True,
+                    result_reference={
+                        "agent_run_id": str(prev_run.id),
+                        "trace_id": trace.trace_id if trace is not None else None,
+                        "agent_run_status": prev_run.status,
+                    },
+                )
+        except ValueError:
+            pass
+
+    def _on_agent_run_created(run_id: uuid.UUID) -> None:
+        update_job_result_reference(
+            db,
+            job_id=job.id,
+            worker_id=job.worker_id,
+            result_reference={"agent_run_id": str(run_id)},
+        )
+
     try:
         parsed = AgentExecutionJobPayload.model_validate(job.payload)
         agent_run = await execute_agent_run(
@@ -58,6 +94,7 @@ async def handle_agent_execution(
             ),
             timeout_override_seconds=parsed.timeout_override_seconds,
             max_total_tokens_override=parsed.max_total_tokens_override,
+            on_run_created=_on_agent_run_created,
         )
     except AgentNotFoundError as exc:
         return HandlerOutcome(
@@ -103,7 +140,26 @@ async def handle_evaluation_execution(
     settings: Settings,
     job: ExecutionJob,
 ) -> HandlerOutcome:
-    """Execute an EvaluationRun through evaluation_service with full isolation."""
+    """Execute or resume an EvaluationRun through evaluation_service."""
+    existing_eval_run_id: uuid.UUID | None = None
+    if isinstance(job.result_reference, dict) and job.result_reference.get(
+        "evaluation_run_id"
+    ):
+        try:
+            existing_eval_run_id = uuid.UUID(
+                str(job.result_reference["evaluation_run_id"])
+            )
+        except ValueError:
+            existing_eval_run_id = None
+
+    def _on_eval_run_created(eval_run_id: uuid.UUID) -> None:
+        update_job_result_reference(
+            db,
+            job_id=job.id,
+            worker_id=job.worker_id,
+            result_reference={"evaluation_run_id": str(eval_run_id)},
+        )
+
     try:
         parsed = EvaluationExecutionJobPayload.model_validate(job.payload)
         eval_run = await run_evaluation_suite(
@@ -114,8 +170,10 @@ async def handle_evaluation_execution(
                 agent_id=parsed.agent_id,
                 evaluator_config=parsed.evaluator_config,
             ),
+            existing_run_id=existing_eval_run_id,
+            on_run_created=_on_eval_run_created,
         )
-    except (AgentNotFoundError, DatasetNotFoundError) as exc:
+    except (AgentNotFoundError, DatasetNotFoundError, EvaluationRunNotFoundError) as exc:
         return HandlerOutcome(
             succeeded=False,
             error_category="permanent_failure",

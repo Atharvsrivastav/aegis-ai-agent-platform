@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0007_durable_execution_jobs"
+            assert version == "0008_worker_heartbeats"
         finally:
             engine.dispose()
 
@@ -632,4 +632,226 @@ def test_postgres_skip_locked_concurrent_claiming_and_fencing(
                     {"jid": jid},
                 )
         engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_independent_api_and_worker_processes(
+    pg_settings: Settings,
+) -> None:
+    """End-to-end verification across separate API and Worker OS processes on PostgreSQL 16."""
+    import socket
+    import subprocess
+    import sys
+    import time
+
+    import httpx
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    backend_dir = str(Path(__file__).resolve().parents[1])
+    worker_id = f"pg-e2e-worker-{uuid.uuid4().hex[:8]}"
+    env = os.environ.copy()
+    env.update(
+        {
+            "ENVIRONMENT": "test",
+            "DATABASE_URL": pg_settings.database_url,
+            "API_KEY": "pg-e2e-secret-key",
+            "WORKER_ID": worker_id,
+            "WORKER_POLL_INTERVAL_SECONDS": "0.2",
+            "WORKER_HEARTBEAT_INTERVAL_SECONDS": "1.0",
+            "WORKER_LEASE_DURATION_SECONDS": "10",
+            "WORKER_SHUTDOWN_GRACE_SECONDS": "5.0",
+        }
+    )
+
+    api_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ],
+        cwd=backend_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    worker_proc = subprocess.Popen(
+        [sys.executable, "-m", "app.orchestration.worker"],
+        cwd=backend_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    base_url = f"http://127.0.0.1:{port}"
+    headers = {"X-API-Key": "pg-e2e-secret-key"}
+    created_job_ids: list[str] = []
+    created_agent_id: str | None = None
+    created_dataset_id: str | None = None
+    created_agent_run_ids: list[str] = []
+    created_eval_run_id: str | None = None
+
+    try:
+        with httpx.Client(base_url=base_url, headers=headers, timeout=5.0) as http:
+            # Wait for API + worker fleet health
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                try:
+                    if http.get("/health/orchestration").status_code == 200:
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+            else:
+                raise AssertionError("API/Worker failed to report healthy orchestration.")
+
+            # Register agent & submit agent_execution job
+            agent_resp = http.post(
+                "/api/v1/agents",
+                json={
+                    "name": f"pg-e2e-agent-{uuid.uuid4().hex[:8]}",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Be concise.",
+                },
+            )
+            assert agent_resp.status_code == 201
+            created_agent_id = agent_resp.json()["id"]
+
+            j1_resp = http.post(
+                "/api/v1/jobs",
+                json={
+                    "job_type": "agent_execution",
+                    "payload": {
+                        "agent_id": created_agent_id,
+                        "prompt": "Separate process hello",
+                    },
+                },
+            )
+            assert j1_resp.status_code == 202
+            j1_id = j1_resp.json()["job_id"]
+            created_job_ids.append(j1_id)
+
+            # Poll until worker process completes job 1
+            j1_data: dict[str, object] = {}
+            poll_end = time.monotonic() + 20.0
+            while time.monotonic() < poll_end:
+                j1_data = http.get(f"/api/v1/jobs/{j1_id}").json()
+                if j1_data["status"] in {"succeeded", "failed", "dead_letter"}:
+                    break
+                time.sleep(0.2)
+            assert j1_data["status"] == "succeeded"
+            ref1 = j1_data["result_reference"]
+            assert isinstance(ref1, dict)
+            assert ref1.get("agent_run_id") is not None
+            assert ref1.get("trace_id") is not None
+            created_agent_run_ids.append(str(ref1["agent_run_id"]))
+
+            # Create dataset + 2 cases and submit evaluation_execution job
+            ds_resp = http.post(
+                "/api/v1/evaluations/datasets",
+                json={"name": f"pg-e2e-ds-{uuid.uuid4().hex[:8]}"},
+            )
+            assert ds_resp.status_code == 201
+            created_dataset_id = ds_resp.json()["id"]
+            for idx in range(2):
+                http.post(
+                    f"/api/v1/evaluations/datasets/{created_dataset_id}/cases",
+                    json={"case_key": f"e2e-{idx}", "input_prompt": f"Case {idx}"},
+                )
+
+            j2_resp = http.post(
+                "/api/v1/jobs",
+                json={
+                    "job_type": "evaluation_execution",
+                    "payload": {
+                        "dataset_id": created_dataset_id,
+                        "agent_id": created_agent_id,
+                    },
+                },
+            )
+            assert j2_resp.status_code == 202
+            j2_id = j2_resp.json()["job_id"]
+            created_job_ids.append(j2_id)
+
+            j2_data: dict[str, object] = {}
+            poll_end2 = time.monotonic() + 25.0
+            while time.monotonic() < poll_end2:
+                j2_data = http.get(f"/api/v1/jobs/{j2_id}").json()
+                if j2_data["status"] in {"succeeded", "failed", "dead_letter"}:
+                    break
+                time.sleep(0.2)
+            assert j2_data["status"] == "succeeded"
+            ref2 = j2_data["result_reference"]
+            assert isinstance(ref2, dict)
+            created_eval_run_id = str(ref2["evaluation_run_id"])
+            assert ref2.get("completed_cases") == 2
+
+            # Graceful worker shutdown updates worker_heartbeats to stopped
+            worker_proc.terminate()
+            worker_proc.wait(timeout=10)
+            assert worker_proc.returncode == 0
+            orch_after = http.get("/health/orchestration")
+            assert orch_after.status_code == 503
+    finally:
+        for proc in (worker_proc, api_proc):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM worker_heartbeats WHERE worker_id = :wid"),
+                    {"wid": worker_id},
+                )
+                for jid in created_job_ids:
+                    conn.execute(
+                        text("DELETE FROM execution_jobs WHERE id = :jid"),
+                        {"jid": jid},
+                    )
+                if created_eval_run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM evaluation_runs WHERE id = :erid"),
+                        {"erid": created_eval_run_id},
+                    )
+                for arid in created_agent_run_ids:
+                    conn.execute(
+                        text("DELETE FROM execution_traces WHERE run_id = :rid"),
+                        {"rid": arid},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE id = :rid"),
+                        {"rid": arid},
+                    )
+                if created_dataset_id is not None:
+                    conn.execute(
+                        text("DELETE FROM evaluation_datasets WHERE id = :did"),
+                        {"did": created_dataset_id},
+                    )
+                if created_agent_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_traces WHERE agent_id = :aid"),
+                        {"aid": created_agent_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE agent_id = :aid"),
+                        {"aid": created_agent_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE id = :aid"),
+                        {"aid": created_agent_id},
+                    )
+        finally:
+            engine.dispose()
         get_settings.cache_clear()

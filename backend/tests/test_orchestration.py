@@ -424,3 +424,155 @@ async def test_durable_worker_executes_agent_and_evaluation_jobs(
         # Sanity check DB record exists
         with sf() as db:
             assert db.get(ExecutionJob, uuid.UUID(job1_id)) is not None
+
+        # Verify worker heartbeat fleet endpoint reflects stopped worker
+        fleet = client.get("/api/v1/jobs/workers").json()
+        assert len(fleet["workers"]) >= 1
+        assert fleet["healthy_workers"] == 0
+
+
+@pytest.mark.anyio
+async def test_evaluation_resumption_and_agent_idempotent_retry(
+    client: TestClient,
+    test_settings: Settings,
+) -> None:
+    """Interrupted evaluation jobs resume the same EvaluationRun without duplicating results."""
+    from app.models.agent import AgentRun
+    from app.models.evaluation import EvaluationResult, EvaluationRun
+    from app.orchestration.handlers import (
+        handle_agent_execution,
+        handle_evaluation_execution,
+    )
+
+    sf = cast(Any, client.app).state.session_factory
+    agent_id = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "resume-eval-agent",
+            "model_provider": "test",
+            "model_name": "test-model-v1",
+            "system_prompt": "Be concise.",
+        },
+    ).json()["id"]
+
+    ds_id = client.post(
+        "/api/v1/evaluations/datasets",
+        json={"name": "resume-eval-ds"},
+    ).json()["id"]
+    for i in range(3):
+        client.post(
+            f"/api/v1/evaluations/datasets/{ds_id}/cases",
+            json={"case_key": f"r{i}", "input_prompt": f"Resume prompt {i}"},
+        )
+
+    # Simulate an EvaluationRun that completed 1 case and wrote 2 unexecuted placeholders
+    with sf() as db:
+        job, _ = enqueue_job(
+            db,
+            JobSubmitRequest(
+                job_type="evaluation_execution",
+                payload={"dataset_id": ds_id, "agent_id": agent_id},
+            ),
+        )
+        claim_next_jobs(db, worker_id="w-resume", limit=1)
+
+        from app.models.evaluation import EvaluationCase
+
+        cases = list(
+            db.query(EvaluationCase)
+            .filter(EvaluationCase.dataset_id == uuid.UUID(ds_id))
+            .order_by(EvaluationCase.case_key.asc())
+            .all()
+        )
+        eval_run = EvaluationRun(
+            dataset_id=uuid.UUID(ds_id),
+            agent_id=uuid.UUID(agent_id),
+            status="partial_failure",
+            dataset_version=1,
+            agent_snapshot={"id": agent_id},
+            evaluator_config={},
+            total_cases=3,
+            completed_cases=1,
+            passed_cases=1,
+            failed_cases=2,
+            pass_rate=0.3333,
+            total_tokens=60,
+        )
+        db.add(eval_run)
+        db.commit()
+        db.refresh(eval_run)
+
+        existing_agent_run = AgentRun(
+            agent_id=uuid.UUID(agent_id),
+            status="completed",
+            input={"prompt": "Resume prompt 0", "context": {}},
+        )
+        db.add(existing_agent_run)
+        db.commit()
+        db.refresh(existing_agent_run)
+
+        # Case 0 executed, Cases 1 & 2 are unexecuted placeholders
+        db.add(
+            EvaluationResult(
+                evaluation_run_id=eval_run.id,
+                case_id=cases[0].id,
+                agent_run_id=existing_agent_run.id,
+                passed=True,
+                details={"executed": True},
+            )
+        )
+        for idx in (1, 2):
+            db.add(
+                EvaluationResult(
+                    evaluation_run_id=eval_run.id,
+                    case_id=cases[idx].id,
+                    agent_run_id=None,
+                    passed=False,
+                    details={"executed": False},
+                )
+            )
+        job.result_reference = {"evaluation_run_id": str(eval_run.id)}
+        db.commit()
+        db.refresh(job)
+
+        outcome = await handle_evaluation_execution(db, test_settings, job)
+        assert outcome.succeeded is True
+        assert outcome.result_reference is not None
+        assert outcome.result_reference["evaluation_run_id"] == str(eval_run.id)
+
+        resumed_run = db.get(EvaluationRun, eval_run.id)
+        assert resumed_run is not None
+        assert resumed_run.status == "completed"
+        assert resumed_run.completed_cases == 3
+        assert resumed_run.passed_cases == 3
+        # Case 0 kept its original agent_run_id without re-execution
+        c0_res = (
+            db.query(EvaluationResult)
+            .filter(
+                EvaluationResult.evaluation_run_id == eval_run.id,
+                EvaluationResult.case_id == cases[0].id,
+            )
+            .one()
+        )
+        assert c0_res.agent_run_id == existing_agent_run.id
+
+        # AgentRun idempotent short-circuit: completed AgentRun in result_reference skips LLM
+        agent_job, _ = enqueue_job(
+            db,
+            JobSubmitRequest(
+                job_type="agent_execution",
+                payload={"agent_id": agent_id, "prompt": "Already done"},
+            ),
+        )
+        claim_next_jobs(db, worker_id="w-agent-idem", limit=1)
+        agent_job.result_reference = {"agent_run_id": str(existing_agent_run.id)}
+        db.commit()
+        db.refresh(agent_job)
+
+        before_count = db.query(AgentRun).count()
+        a_outcome = await handle_agent_execution(db, test_settings, agent_job)
+        after_count = db.query(AgentRun).count()
+        assert a_outcome.succeeded is True
+        assert a_outcome.result_reference is not None
+        assert a_outcome.result_reference["agent_run_id"] == str(existing_agent_run.id)
+        assert after_count == before_count

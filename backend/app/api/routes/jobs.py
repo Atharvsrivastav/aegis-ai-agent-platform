@@ -16,6 +16,7 @@ from app.orchestration.queue import (
     get_job,
     get_job_metrics,
     list_jobs,
+    list_worker_heartbeats,
     retry_job,
 )
 from app.orchestration.schemas import (
@@ -25,6 +26,8 @@ from app.orchestration.schemas import (
     JobSubmitRequest,
     JobSubmitResponse,
     JobType,
+    WorkerFleetResponse,
+    WorkerHeartbeatResponse,
 )
 from app.orchestration.states import JobStatus
 
@@ -65,6 +68,24 @@ def read_job_metrics(
 ) -> JobMetricsResponse:
     """Return queue depth, retry totals, active workers, and latency averages."""
     return get_job_metrics(db)
+
+
+@router.get(
+    "/workers",
+    response_model=WorkerFleetResponse,
+    summary="Inspect worker fleet liveness and heartbeats",
+)
+def read_worker_fleet(
+    db: Annotated[Session, Depends(get_db)],
+    stale_after_seconds: Annotated[int, Query(ge=5, le=3600)] = 45,
+) -> WorkerFleetResponse:
+    """Return persisted worker heartbeats and count of currently healthy workers."""
+    rows, healthy = list_worker_heartbeats(db, stale_after_seconds=stale_after_seconds)
+    return WorkerFleetResponse(
+        healthy_workers=healthy,
+        stale_after_seconds=stale_after_seconds,
+        workers=[WorkerHeartbeatResponse.model_validate(row) for row in rows],
+    )
 
 
 @router.get(

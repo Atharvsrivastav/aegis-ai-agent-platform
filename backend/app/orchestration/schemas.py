@@ -141,3 +141,25 @@ class JobMetricsResponse(BaseModel):
     expired_leases: int
     avg_queue_wait_ms: float | None
     avg_execution_duration_ms: float | None
+
+
+class WorkerHeartbeatResponse(BaseModel):
+    """Persisted worker liveness record."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    worker_id: str
+    status: str
+    active_jobs: int
+    max_concurrent_jobs: int
+    started_at: datetime
+    last_heartbeat_at: datetime
+    updated_at: datetime
+
+
+class WorkerFleetResponse(BaseModel):
+    """Worker fleet liveness summary."""
+
+    healthy_workers: int
+    stale_after_seconds: int
+    workers: list[WorkerHeartbeatResponse]

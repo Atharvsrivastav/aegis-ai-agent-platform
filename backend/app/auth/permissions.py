@@ -1,0 +1,50 @@
+"""Central RBAC permission definitions and role-to-permission mapping."""
+
+from enum import StrEnum
+
+
+class Permission(StrEnum):
+    """Fine-grained organization-scoped permissions."""
+
+    AGENTS_READ = "agents:read"
+    AGENTS_WRITE = "agents:write"
+    AGENTS_EXECUTE = "agents:execute"
+    TOOLS_MANAGE = "tools:manage"
+    EVALUATIONS_WRITE = "evaluations:write"
+    JOBS_MANAGE = "jobs:manage"
+    MEMBERS_MANAGE = "members:manage"
+    ORG_ADMIN = "org:admin"
+
+
+ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
+    "viewer": frozenset({
+        Permission.AGENTS_READ,
+    }),
+    "developer": frozenset({
+        Permission.AGENTS_READ,
+        Permission.AGENTS_WRITE,
+        Permission.AGENTS_EXECUTE,
+        Permission.EVALUATIONS_WRITE,
+        Permission.JOBS_MANAGE,
+    }),
+    "admin": frozenset({
+        Permission.AGENTS_READ,
+        Permission.AGENTS_WRITE,
+        Permission.AGENTS_EXECUTE,
+        Permission.TOOLS_MANAGE,
+        Permission.EVALUATIONS_WRITE,
+        Permission.JOBS_MANAGE,
+        Permission.MEMBERS_MANAGE,
+    }),
+    "owner": frozenset(Permission),
+}
+
+
+def permissions_for_role(role: str) -> frozenset[Permission]:
+    """Return the immutable permission set for an organization role."""
+    return ROLE_PERMISSIONS.get(role, frozenset())
+
+
+def has_permission(role: str, permission: Permission) -> bool:
+    """Check whether a role grants the requested permission."""
+    return permission in permissions_for_role(role)

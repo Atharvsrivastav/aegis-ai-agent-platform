@@ -21,6 +21,7 @@ function getBackendApiKey(): string | null {
 export interface AegisFetchOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
+  headers?: Record<string, string>;
   requireAuth?: boolean;
   timeoutMs?: number;
 }
@@ -29,9 +30,16 @@ export async function aegisFetch<T>(
   path: string,
   options: AegisFetchOptions = {},
 ): Promise<T> {
-  const { method = "GET", body, requireAuth = true, timeoutMs = 15_000 } = options;
+  const {
+    method = "GET",
+    body,
+    headers: extraHeaders,
+    requireAuth = true,
+    timeoutMs = 15_000,
+  } = options;
   const headers: Record<string, string> = {
     Accept: "application/json",
+    ...extraHeaders,
   };
 
   if (requireAuth) {

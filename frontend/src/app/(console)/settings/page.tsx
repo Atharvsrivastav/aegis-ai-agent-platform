@@ -8,13 +8,15 @@ import {
   getObservabilityHealth,
   getOrchestrationHealth,
 } from "@/lib/api/health.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 
 export const metadata: Metadata = {
   title: "Settings",
 };
 
 export default async function SettingsPage() {
-  const [healthRes, readyRes, orchRes, obsRes] = await Promise.all([
+  const [session, healthRes, readyRes, orchRes, obsRes] = await Promise.all([
+    requireOperatorSession(),
     getApiHealth(),
     getApiReadiness(),
     getOrchestrationHealth(),
@@ -27,6 +29,36 @@ export default async function SettingsPage() {
         title="Console Settings & Connectivity"
         description="Backend health probes, environment metadata, and security boundary documentation."
       />
+
+      <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
+        <h2 className="text-sm font-medium text-zinc-200">
+          Identity &amp; Active Organization (M7.1)
+        </h2>
+        <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+          <div>
+            <dt className="text-zinc-400">Signed-in User</dt>
+            <dd className="mt-0.5 font-medium text-zinc-200">
+              {session.user.full_name} ({session.user.email})
+            </dd>
+          </div>
+          <div>
+            <dt className="text-zinc-400">Active Organization</dt>
+            <dd className="mt-0.5 font-medium text-zinc-200">
+              {session.active_organization?.name ?? "None selected"}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-zinc-400">Organization Role</dt>
+            <dd className="mt-0.5 font-mono text-indigo-300">
+              {session.active_organization?.role ?? "none"}
+            </dd>
+          </div>
+        </dl>
+        <p className="mt-3 text-[11px] text-zinc-400">
+          M7.1 establishes user authentication and organization membership. Full
+          tenant-scoped resource isolation completes in M7.2 and M7.3.
+        </p>
+      </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">

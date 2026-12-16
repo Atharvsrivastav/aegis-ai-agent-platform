@@ -43,3 +43,10 @@
 - [x] Server-side BFF `X-API-Key` isolation and HMAC-signed `HttpOnly` operator session gate (`/login`)
 - [x] Implemented all operational views: `/overview`, `/agents`, `/executions`, `/traces`, `/evaluations`, `/tools`, `/jobs`, `/jobs/workers`, `/costs`, and `/settings`
 - [x] **M6.1 Security Hardening & Browser E2E Verification** ([ADR-0012](adr/0012-console-security-hardening.md), [Verification Report](m6-1-verification-report.md)): PostgreSQL-backed login rate limiting (`429` + `Retry-After`), server-side `console_sessions` revocation (`0010_console_auth_state`), `Origin`/`Host` CSRF + bounded JSON BFF validation, real-browser Playwright E2E, responsive viewports, and `@axe-core/playwright` WCAG 2.1 AA verification
+
+## Milestone 7: Multi-Tenant Identity, Isolation & Production Readiness (In Progress)
+- [x] **M7.1 Identity & Organization Foundation** ([ADR-0013](adr/0013-identity-and-organization-foundation.md), [Verification Report](m7-1-verification-report.md)): `Organization`, `User`, `OrganizationMembership` (`0011_identity_organization_foundation`), Argon2id password hashing, `/api/v1/auth/*`, `ConsoleShell` organization switcher, and initial Owner bootstrap CLI
+- [ ] **M7.2 Authorization & Tenant Isolation**: `organization_id` scoping on domain models, service-level isolation, and cross-tenant IDOR test suite
+- [ ] **M7.3 Background Job Isolation**: Tenant-aware `ExecutionJob` claiming, `idempotency_key` scoping, and worker ownership revalidation
+- [ ] **M7.4 Frontend Organization Experience**: Member management, role-based navigation, and multi-org Playwright E2E
+- [ ] **M7.5 Production Deployment Readiness**: `frontend/Dockerfile`, structured JSON logging, backup/restore & migration runbooks

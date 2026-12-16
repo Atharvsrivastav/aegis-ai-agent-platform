@@ -8,6 +8,7 @@ from app.models.evaluation import (
     EvaluationResult,
     EvaluationRun,
 )
+from app.models.identity import Organization, OrganizationMembership, User
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
 from app.models.tool import ToolAuditLog, ToolPolicy
 from app.orchestration.models import ExecutionJob, WorkerHeartbeat
@@ -25,7 +26,10 @@ __all__ = [
     "ExecutionTrace",
     "LoginRateLimit",
     "ModelPricing",
+    "Organization",
+    "OrganizationMembership",
     "ToolAuditLog",
     "ToolPolicy",
+    "User",
     "WorkerHeartbeat",
 ]

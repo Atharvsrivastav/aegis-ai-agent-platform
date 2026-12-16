@@ -2,35 +2,66 @@ import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 
-const OPERATOR_PASSPHRASE =
-  process.env.AEGIS_CONSOLE_ACCESS_SECRET || "e2e_console_pass_999";
+const E2E_EMAIL = "e2e-owner@aegis.local";
+const E2E_PASSWORD = "E2eStrongPassword!99";
+const E2E_FULL_NAME = "E2E Owner";
+const E2E_ORG_NAME = "E2E Workspace";
 const SCREENSHOT_DIR = path.resolve(__dirname, "..", "..", "docs", "screenshots", "m6-1");
+
+let registeredUser = false;
 
 async function signIn(page: Page) {
   await page.goto("/login");
-  await page.getByLabel("Operator Passphrase").fill(OPERATOR_PASSPHRASE);
+  if (!registeredUser) {
+    await page.getByRole("button", { name: "Create Account" }).click();
+    await page.getByLabel("Full Name").fill(E2E_FULL_NAME);
+    await page.getByLabel("Organization Name (optional)").fill(E2E_ORG_NAME);
+    await page.getByLabel("Email Address").fill(E2E_EMAIL);
+    await page.getByLabel("Password").fill(E2E_PASSWORD);
+    await page.getByRole("button", { name: "Create Account & Sign In" }).click();
+    await expect(page).toHaveURL(/\/overview/);
+    registeredUser = true;
+    return;
+  }
+  await page.getByLabel("Email Address").fill(E2E_EMAIL);
+  await page.getByLabel("Password").fill(E2E_PASSWORD);
   await page.getByRole("button", { name: "Sign in to Console" }).click();
   await expect(page).toHaveURL(/\/overview/);
 }
 
-test.describe("AEGIS M6.1 Browser E2E, Security, Responsive & Accessibility", () => {
-  test("Workflow 1: Authentication, logout revocation, cookie replay rejection & rate limit", async ({
+test.describe("AEGIS M7.1 Browser E2E, Identity, Security, Responsive & Accessibility", () => {
+  test("Workflow 1: Identity login, org switcher, unauthorized org rejection, logout & replay", async ({
     browser,
   }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
 
+    // Ensure account exists via Create Account, then sign out to test invalid + valid login
+    await signIn(page);
+    await expect(page.getByLabel("Active organization")).toBeVisible();
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(page).toHaveURL(/\/login/);
+
     // Invalid credentials
-    await page.goto("/login");
-    await page.getByLabel("Operator Passphrase").fill("wrong-passphrase");
+    await page.getByLabel("Email Address").fill(E2E_EMAIL);
+    await page.getByLabel("Password").fill("wrong-password");
     await page.getByRole("button", { name: "Sign in to Console" }).click();
-    await expect(page.getByText(/Invalid operator credentials/i)).toBeVisible();
+    await expect(page.getByText(/Invalid email or password/i)).toBeVisible();
 
     // Valid login
-    await page.getByLabel("Operator Passphrase").fill(OPERATOR_PASSPHRASE);
+    await page.getByLabel("Email Address").fill(E2E_EMAIL);
+    await page.getByLabel("Password").fill(E2E_PASSWORD);
     await page.getByRole("button", { name: "Sign in to Console" }).click();
     await expect(page).toHaveURL(/\/overview/);
     await expect(page.getByRole("heading", { name: "Platform Overview" })).toBeVisible();
+
+    // Unauthorized organization switch must fail with 403
+    const originHeaders = { Origin: "http://127.0.0.1:13000" };
+    const badSwitch = await page.request.post("/api/auth/switch-organization", {
+      headers: originHeaders,
+      data: { organization_id: "00000000-0000-0000-0000-000000000001" },
+    });
+    expect(badSwitch.status()).toBe(403);
 
     // Save cookie before logout to test server-side revocation / replay rejection
     const cookiesBeforeLogout = await context.cookies();
@@ -54,37 +85,16 @@ test.describe("AEGIS M6.1 Browser E2E, Security, Responsive & Accessibility", ()
     await expect(page).toHaveURL(/\/login/);
 
     const replayApi = await page.request.post("/api/console/agents", {
+      headers: originHeaders,
       data: { name: "replay-blocked" },
     });
-    expect([401, 403]).toContain(replayApi.status());
+    expect(replayApi.status()).toBe(401);
 
-    // Rate-limit check (6th consecutive wrong passphrase returns 429 + Retry-After)
-    const originHeaders = { Origin: "http://127.0.0.1:13000" };
+    // Missing-Origin CSRF rejection
     const noOriginLogin = await page.request.post("/api/auth/login", {
-      data: { passphrase: "bad-attempt-rate-limit" },
+      data: { email: E2E_EMAIL, password: "bad-attempt-rate-limit" },
     });
     expect(noOriginLogin.status()).toBe(403);
-
-    for (let i = 0; i < 5; i += 1) {
-      const r = await page.request.post("/api/auth/login", {
-        headers: originHeaders,
-        data: { passphrase: "bad-attempt-rate-limit" },
-      });
-      expect(r.status()).toBe(401);
-    }
-    const blocked = await page.request.post("/api/auth/login", {
-      headers: originHeaders,
-      data: { passphrase: "bad-attempt-rate-limit" },
-    });
-    expect(blocked.status()).toBe(429);
-    expect(Number(blocked.headers()["retry-after"])).toBeGreaterThanOrEqual(1);
-
-    // Clear rate limit with valid login
-    const ok = await page.request.post("/api/auth/login", {
-      headers: originHeaders,
-      data: { passphrase: OPERATOR_PASSPHRASE },
-    });
-    expect(ok.status()).toBe(200);
 
     await context.close();
   });
@@ -243,5 +253,24 @@ test.describe("AEGIS M6.1 Browser E2E, Security, Responsive & Accessibility", ()
         fullPage: false,
       });
     }
+  });
+
+  test("Workflow 8: Login brute-force rate limit returns 429 and Retry-After", async ({
+    request,
+  }) => {
+    const originHeaders = { Origin: "http://127.0.0.1:13000" };
+    for (let i = 0; i < 5; i += 1) {
+      const r = await request.post("/api/auth/login", {
+        headers: originHeaders,
+        data: { email: E2E_EMAIL, password: "wrong-rate-limit-password" },
+      });
+      expect(r.status()).toBe(401);
+    }
+    const blocked = await request.post("/api/auth/login", {
+      headers: originHeaders,
+      data: { email: E2E_EMAIL, password: "wrong-rate-limit-password" },
+    });
+    expect(blocked.status()).toBe(429);
+    expect(Number(blocked.headers()["retry-after"])).toBeGreaterThanOrEqual(1);
   });
 });

@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0010_console_auth_state"
+            assert version == "0011_identity_organization_foundation"
         finally:
             engine.dispose()
 
@@ -958,5 +958,118 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
                     text("DELETE FROM agent_definitions WHERE id = :aid"),
                     {"aid": agent_id},
                 )
+        engine.dispose()
+        get_settings.cache_clear()
+
+
+@pytest.mark.postgres
+def test_postgres_identity_session_and_membership_concurrency(pg_settings: Settings) -> None:
+    """Verify M7.1 PG 16 user/org/session persistence and concurrent last-owner protection."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.db.session import create_session_factory
+    from app.models.identity import OrganizationMembership
+    from app.services.auth_service import (
+        AuthConflictError,
+        AuthSessionError,
+        login_user,
+        register_user_and_organization,
+        revoke_user_session,
+        update_membership_role_or_status,
+        verify_user_session,
+    )
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    created_org_ids: list[str] = []
+    created_user_ids: list[str] = []
+
+    try:
+        suffix = uuid.uuid4().hex[:8]
+        with session_factory() as db:
+            u1, org1, _ = register_user_and_organization(
+                db,
+                pg_settings,
+                email=f"pg-owner-{suffix}@example.com",
+                password="PgStrongPassword!123",
+                full_name="PG Owner",
+                organization_name=f"PG Org {suffix}",
+            )
+            u2, org2, _ = register_user_and_organization(
+                db,
+                pg_settings,
+                email=f"pg-second-{suffix}@example.com",
+                password="PgStrongPassword!123",
+                full_name="PG Second",
+                organization_name=f"PG Org2 {suffix}",
+            )
+            created_org_ids.extend([str(org1.id), str(org2.id)])
+            created_user_ids.extend([str(u1.id), str(u2.id)])
+
+            # Add u2 as second owner on org1
+            db.add(
+                OrganizationMembership(
+                    organization_id=org1.id,
+                    user_id=u2.id,
+                    role="owner",
+                    status="active",
+                )
+            )
+            db.commit()
+
+            ctx, raw_token = login_user(
+                db,
+                pg_settings,
+                email=f"pg-owner-{suffix}@example.com",
+                password="PgStrongPassword!123",
+            )
+            assert raw_token is not None
+            assert ctx.active_organization is not None
+            sess_hash = ctx.session.session_id_hash
+
+            # Concurrent demotion attempts on the two owners: at least one must remain active owner
+            def _demote(target_uid: uuid.UUID) -> str:
+                with session_factory() as wdb:
+                    try:
+                        update_membership_role_or_status(
+                            wdb,
+                            organization_id=org1.id,
+                            user_id=target_uid,
+                            new_role="admin",
+                        )
+                        return "demoted"
+                    except AuthConflictError:
+                        return "blocked"
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(_demote, [u1.id, u2.id]))
+            assert "blocked" in outcomes or outcomes.count("demoted") <= 1
+
+            # Revoke session and confirm replay fails
+            assert revoke_user_session(db, session_id_hash=sess_hash) is True
+            with pytest.raises(AuthSessionError):
+                verify_user_session(db, session_id_hash=sess_hash)
+    finally:
+        with engine.begin() as conn:
+            for uid in created_user_ids:
+                conn.execute(
+                    text("DELETE FROM console_sessions WHERE user_id = :uid"),
+                    {"uid": uid},
+                )
+                conn.execute(
+                    text("DELETE FROM organization_memberships WHERE user_id = :uid"),
+                    {"uid": uid},
+                )
+            for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM organization_memberships WHERE organization_id = :oid"),
+                    {"oid": oid},
+                )
+                conn.execute(
+                    text("DELETE FROM organizations WHERE id = :oid"),
+                    {"oid": oid},
+                )
+            for uid in created_user_ids:
+                conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
         engine.dispose()
         get_settings.cache_clear()

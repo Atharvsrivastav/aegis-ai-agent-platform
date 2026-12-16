@@ -127,7 +127,7 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000` and sign in with `AEGIS_CONSOLE_ACCESS_SECRET` (see [Frontend Development Guide](docs/frontend-development.md) and [M6.1 Verification Report](docs/m6-1-verification-report.md)). Console login enforces PostgreSQL-backed rate limiting (`0010_console_auth_state`), server-side session revocation, and `Origin`/`Host` CSRF protection.
+Open `http://localhost:3000` and sign in with an email/password account (or create one on `/login`, or bootstrap an initial Organization and Owner via `cd backend && uv run python -m app.cli.bootstrap --org-name "My Org" --org-slug my-org --email owner@example.com --full-name "Owner"` with `AEGIS_BOOTSTRAP_PASSWORD` set; see [Frontend Development Guide](docs/frontend-development.md) and [M7.1 Verification Report](docs/m7-1-verification-report.md)). Console login enforces Argon2id password hashing, PostgreSQL-backed rate limiting (`0010_console_auth_state`), user/organization session binding (`0011_identity_organization_foundation`), and `Origin`/`Host` CSRF protection.
 
 Verify the endpoints:
 - `GET http://localhost:8000/health` — Service liveness information

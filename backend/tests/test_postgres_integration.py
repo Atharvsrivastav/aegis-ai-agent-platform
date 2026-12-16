@@ -199,12 +199,18 @@ def test_postgres_agent_and_run_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-agent-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -264,12 +270,18 @@ def test_postgres_observability_and_pricing_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-obs-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -337,12 +349,18 @@ def test_postgres_tool_policy_and_audit_persistence(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     run_id: str | None = None
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-tool-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -423,6 +441,8 @@ def test_postgres_evaluation_suite_and_immutability(
     cfg = _alembic_config()
     command.upgrade(cfg, "head")
 
+    from tests.auth_helpers import authenticate_test_client
+
     app = create_app(pg_settings)
     agent_id: str | None = None
     dataset_id: str | None = None
@@ -430,7 +450,11 @@ def test_postgres_evaluation_suite_and_immutability(
     agent_run_ids: list[str] = []
     try:
         with TestClient(app) as client:
-            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            authenticate_test_client(
+                client,
+                api_key="pg-integration-api-key",
+                email=f"pg-eval-{uuid.uuid4().hex[:8]}@example.com",
+            )
             agent_resp = client.post(
                 "/api/v1/agents",
                 json={
@@ -738,6 +762,25 @@ def test_postgres_independent_api_and_worker_processes(
                 time.sleep(0.25)
             else:
                 raise AssertionError("API/Worker failed to report healthy orchestration.")
+
+            # Register & log in user for session-scoped API calls
+            e2e_email = f"pg-e2e-{uuid.uuid4().hex[:8]}@example.com"
+            reg_resp = http.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": e2e_email,
+                    "password": "PgE2eStrongPassword!123",
+                    "full_name": "PG E2E Owner",
+                    "organization_name": f"PG E2E Org {uuid.uuid4().hex[:8]}",
+                },
+            )
+            assert reg_resp.status_code == 201, reg_resp.text
+            login_resp = http.post(
+                "/api/v1/auth/login",
+                json={"email": e2e_email, "password": "PgE2eStrongPassword!123"},
+            )
+            assert login_resp.status_code == 200, login_resp.text
+            http.headers["X-Session-Token"] = login_resp.json()["session_token"]
 
             # Register agent & submit agent_execution job
             agent_resp = http.post(

@@ -491,6 +491,13 @@ def update_membership_role_or_status(
     new_status: str | None = None,
 ) -> OrganizationMembership:
     """Update a membership while guaranteeing at least one active Owner remains."""
+    # Serialize concurrent owner/membership updates per organization on PostgreSQL.
+    org_stmt = select(Organization).where(Organization.id == organization_id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        org_stmt = org_stmt.with_for_update()
+    if db.scalar(org_stmt) is None:
+        raise AuthForbiddenError("Organization not found.")
+
     stmt = select(OrganizationMembership).where(
         OrganizationMembership.organization_id == organization_id,
         OrganizationMembership.user_id == user_id,

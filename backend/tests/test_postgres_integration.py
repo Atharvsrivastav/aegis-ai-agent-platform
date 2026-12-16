@@ -142,7 +142,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0004_tool_policies_audit"
+            assert version == "0005_eval_suites_results"
         finally:
             engine.dispose()
 
@@ -403,6 +403,107 @@ def test_postgres_tool_policy_and_audit_persistence(
                         text("DELETE FROM tool_policies WHERE agent_id = :aid"),
                         {"aid": agent_id},
                     )
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE id = :aid"),
+                        {"aid": agent_id},
+                    )
+        finally:
+            engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_evaluation_suite_and_immutability(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify EvaluationDataset, EvaluationRun, Results, and immutability on PG."""
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    get_settings.cache_clear()
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+
+    app = create_app(pg_settings)
+    agent_id: str | None = None
+    dataset_id: str | None = None
+    eval_run_id: str | None = None
+    agent_run_ids: list[str] = []
+    try:
+        with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            agent_resp = client.post(
+                "/api/v1/agents",
+                json={
+                    "name": "pg-eval-agent",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Be concise.",
+                },
+            )
+            assert agent_resp.status_code == 201
+            agent_id = agent_resp.json()["id"]
+
+            ds_resp = client.post(
+                "/api/v1/evaluations/datasets",
+                json={"name": "pg-eval-suite", "description": "PG integration suite"},
+            )
+            assert ds_resp.status_code == 201
+            dataset_id = ds_resp.json()["id"]
+
+            case_resp = client.post(
+                f"/api/v1/evaluations/datasets/{dataset_id}/cases",
+                json={
+                    "case_key": "case-1",
+                    "input_prompt": "Summarize PostgreSQL ACID.",
+                    "assertions": {"required_keywords": ["Deterministic"]},
+                },
+            )
+            assert case_resp.status_code == 201
+
+            run_resp = client.post(
+                "/api/v1/evaluations/runs",
+                json={"dataset_id": dataset_id, "agent_id": agent_id},
+            )
+            assert run_resp.status_code == 201
+            run_data = run_resp.json()
+            eval_run_id = run_data["id"]
+            assert run_data["status"] == "completed"
+            assert run_data["passed_cases"] == 1
+            agent_run_ids = [
+                r["agent_run_id"]
+                for r in run_data["results"]
+                if r["agent_run_id"] is not None
+            ]
+
+            # Dataset must now be immutable (409 on case addition)
+            mut_resp = client.post(
+                f"/api/v1/evaluations/datasets/{dataset_id}/cases",
+                json={"case_key": "case-2", "input_prompt": "Should fail"},
+            )
+            assert mut_resp.status_code == 409
+    finally:
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.begin() as conn:
+                if eval_run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM evaluation_runs WHERE id = :erid"),
+                        {"erid": eval_run_id},
+                    )
+                for arid in agent_run_ids:
+                    conn.execute(
+                        text("DELETE FROM execution_traces WHERE run_id = :rid"),
+                        {"rid": arid},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE id = :rid"),
+                        {"rid": arid},
+                    )
+                if dataset_id is not None:
+                    conn.execute(
+                        text("DELETE FROM evaluation_datasets WHERE id = :did"),
+                        {"did": dataset_id},
+                    )
+                if agent_id is not None:
                     conn.execute(
                         text("DELETE FROM agent_definitions WHERE id = :aid"),
                         {"aid": agent_id},

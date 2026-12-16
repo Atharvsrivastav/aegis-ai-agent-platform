@@ -19,15 +19,17 @@
 - [x] Implement versioned `ModelPricing` cost accounting without fabricated pricing
 - [x] Expose authenticated `/api/v1/observability/*` trace, cost, and reliability metrics endpoints
 
-## Milestone 3: Tool Permission & Security Guardrails (Current)
+## Milestone 3: Tool Permission & Security Guardrails
 - [x] Implement default-deny `ToolRegistry` (`echo`, `utc_now`, `text_stats`, AST-only `safe_math`)
 - [x] Enforce per-agent `ToolPolicy`, per-run call limits, and strict Pydantic argument schemas
 - [x] Persist immutable `ToolAuditLog` records and `tool_invocation:<name>` spans for allowed/denied calls
 
-## Milestone 4: Output Evaluation & Failure Analysis
-- Build deterministic and LLM-as-judge evaluator pipelines.
-- Classify failures (timeout, policy denial, schema validation error, provider error).
-- Introduce Redis only if asynchronous job queueing or rate-limiting requires it.
+## Milestone 4: Output Evaluation & Failure Analysis (Current)
+- [x] Finalize architecture, threat model, and schema design ([ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md))
+- [x] Implement `EvaluationDataset`, `EvaluationCase`, `EvaluationRun`, and `EvaluationResult` models + migration `0005_eval_suites_results`
+- [x] Build deterministic evaluators + isolated tool-free LLM-as-judge evaluator
+- [x] Implement canonical failure taxonomy classifier and `/api/v1/evaluations/*` APIs
+- [x] Add unit and PostgreSQL 16 integration tests
 
 ## Milestone 5: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.

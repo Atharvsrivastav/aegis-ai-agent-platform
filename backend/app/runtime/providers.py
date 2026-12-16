@@ -4,7 +4,13 @@ import asyncio
 import json
 from decimal import Decimal
 
-from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -52,6 +58,53 @@ def _build_test_model(model_name: str, config: AgentConfiguration) -> FunctionMo
             )
 
         last_prompt = ""
+
+        if behavior == "tool_call":
+            has_tool_return = any(
+                isinstance(part, ToolReturnPart)
+                for msg in messages
+                for part in msg.parts
+            )
+            if not has_tool_return:
+                tool_name = "echo"
+                tool_args: dict[str, object] = {"message": "hello"}
+                if messages:
+                    for part in reversed(messages[-1].parts):
+                        content = getattr(part, "content", None)
+                        if isinstance(content, str) and "Context:\n" in content:
+                            _, raw_ctx = content.split("Context:\n", 1)
+                            try:
+                                ctx = json.loads(raw_ctx)
+                                if isinstance(ctx.get("tool_name"), str):
+                                    tool_name = ctx["tool_name"]
+                                if isinstance(ctx.get("tool_args"), dict):
+                                    tool_args = ctx["tool_args"]
+                            except json.JSONDecodeError:
+                                pass
+                            break
+                return ModelResponse(
+                    parts=[ToolCallPart(tool_name=tool_name, args=tool_args)],
+                    usage=RequestUsage(input_tokens=15, output_tokens=12),
+                )
+
+            tool_output = ""
+            for msg in reversed(messages):
+                for part in msg.parts:
+                    if isinstance(part, ToolReturnPart):
+                        tool_output = str(part.content)
+                        break
+                if tool_output:
+                    break
+            payload = {
+                "summary": f"Completed tool_call with {model_name}",
+                "answer": f"Tool returned: {tool_output}",
+                "confidence": 0.99,
+                "metadata": {"provider": "test", "tool_invoked": True},
+            }
+            return ModelResponse(
+                parts=[TextPart(json.dumps(payload))],
+                usage=RequestUsage(input_tokens=20, output_tokens=25),
+            )
         if messages:
             for part in reversed(messages[-1].parts):
                 content = getattr(part, "content", None)

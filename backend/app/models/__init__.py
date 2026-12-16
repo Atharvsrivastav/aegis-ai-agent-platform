@@ -2,6 +2,7 @@
 
 from app.models.agent import AgentDefinition, AgentRun
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
+from app.models.tool import ToolAuditLog, ToolPolicy
 
 __all__ = [
     "AgentDefinition",
@@ -9,4 +10,6 @@ __all__ = [
     "ExecutionSpan",
     "ExecutionTrace",
     "ModelPricing",
+    "ToolAuditLog",
+    "ToolPolicy",
 ]

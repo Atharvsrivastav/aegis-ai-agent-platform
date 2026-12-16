@@ -14,15 +14,15 @@
 - [x] Implement `POST/GET /api/v1/agents` and `POST/GET /api/v1/agents/runs` with pagination
 - [x] Enforce per-run timeout, input size limits, and token budget limits
 
-## Milestone 2: Execution Tracing & Cost Accounting (Current)
+## Milestone 2: Execution Tracing & Cost Accounting
 - [x] Persist structured `ExecutionTrace` and hierarchical `ExecutionSpan` records per run
 - [x] Implement versioned `ModelPricing` cost accounting without fabricated pricing
 - [x] Expose authenticated `/api/v1/observability/*` trace, cost, and reliability metrics endpoints
 
-## Milestone 3: Tool Permission & Security Guardrails
-- Implement default-deny tool registry and per-agent permission policies.
-- Validate tool arguments with Pydantic schemas before execution.
-- Add audit logging for allowed and denied tool calls.
+## Milestone 3: Tool Permission & Security Guardrails (Current)
+- [x] Implement default-deny `ToolRegistry` (`echo`, `utc_now`, `text_stats`, AST-only `safe_math`)
+- [x] Enforce per-agent `ToolPolicy`, per-run call limits, and strict Pydantic argument schemas
+- [x] Persist immutable `ToolAuditLog` records and `tool_invocation:<name>` spans for allowed/denied calls
 
 ## Milestone 4: Output Evaluation & Failure Analysis
 - Build deterministic and LLM-as-judge evaluator pipelines.

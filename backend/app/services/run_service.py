@@ -16,6 +16,7 @@ from app.schemas.agent import AgentRunCreateRequest
 from app.services.agent_service import get_agent
 from app.telemetry.pricing import CostBreakdown, calculate_cost_for_execution
 from app.telemetry.tracer import ExecutionTracer
+from app.tools.guard import ToolGuard
 
 
 class AgentRunNotFoundError(Exception):
@@ -51,6 +52,12 @@ async def execute_agent_run(
     db.refresh(run)
 
     tracer = ExecutionTracer()
+    tool_guard = ToolGuard(
+        db=db,
+        agent_id=agent.id,
+        run_id=run.id,
+        tracer=tracer,
+    )
     executor = AgentExecutor(settings)
     try:
         result = await executor.execute(
@@ -61,6 +68,7 @@ async def execute_agent_run(
             prompt=payload.input.prompt,
             context=payload.input.context,
             tracer=tracer,
+            tool_guard=tool_guard,
         )
     except Exception:
         db.rollback()

@@ -433,3 +433,31 @@ def test_unexpected_executor_crash_persists_failed_run(client: TestClient) -> No
     assert run["error"]["category"] == "internal_error"
     assert "unhandled crash" not in run["error"]["message"]
     assert run["completed_at"] is not None
+
+
+def test_update_agent_definition(client: TestClient) -> None:
+    """PATCH /api/v1/agents/{id} updates mutable fields and enforces provider rules."""
+    agent = client.post("/api/v1/agents", json=_agent_payload("patch-agent")).json()
+    res = client.patch(
+        f"/api/v1/agents/{agent['id']}",
+        json={
+            "description": "Updated description",
+            "system_prompt": "Updated prompt",
+            "configuration": {"temperature": 0.3, "max_tokens": 256},
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["description"] == "Updated description"
+    assert data["system_prompt"] == "Updated prompt"
+    assert data["configuration"]["temperature"] == 0.3
+
+    bad = client.patch(
+        f"/api/v1/agents/{agent['id']}",
+        json={
+            "model_provider": "openai",
+            "model_name": "gpt-4o-mini",
+            "configuration": {"test_behavior": "slow"},
+        },
+    )
+    assert bad.status_code == 422

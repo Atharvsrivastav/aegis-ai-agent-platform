@@ -16,6 +16,7 @@ from app.schemas.agent import (
     AgentRunCreateRequest,
     AgentRunListResponse,
     AgentRunResponse,
+    AgentUpdateRequest,
 )
 from app.services.agent_service import (
     AgentNameConflictError,
@@ -23,6 +24,7 @@ from app.services.agent_service import (
     create_agent,
     get_agent,
     list_agents,
+    update_agent,
 )
 from app.services.run_service import (
     AgentRunNotFoundError,
@@ -153,6 +155,39 @@ def get_agent_by_id(
     except AgentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return AgentResponse.model_validate(agent)
+
+
+@router.patch(
+    "/{agent_id}",
+    response_model=AgentResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update an agent definition",
+)
+def patch_agent(
+    agent_id: uuid.UUID,
+    payload: AgentUpdateRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AgentResponse:
+    """Update an existing AgentDefinition."""
+    try:
+        agent = update_agent(
+            db,
+            agent_id,
+            payload,
+            environment=settings.environment,
+        )
+    except AgentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
     return AgentResponse.model_validate(agent)

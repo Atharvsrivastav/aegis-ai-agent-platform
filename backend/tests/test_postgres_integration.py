@@ -880,7 +880,7 @@ def test_postgres_concurrent_evaluation_recovery_and_budget_integrity(
     eval_run_id: str | None = None
 
     try:
-        app = create_app(pg_settings)
+        app = create_app()
         with TestClient(app) as client:
             client.headers.update({"X-API-Key": "pg-test-key"})
             agent_id = client.post(

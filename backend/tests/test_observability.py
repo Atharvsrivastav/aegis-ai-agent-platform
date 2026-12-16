@@ -358,8 +358,8 @@ def test_metrics_p50_p95_partial_cost_date_filter_and_pagination(
         assert metrics["unpriced_executions"] == 2
         assert metrics["priced_successful_executions"] == 2
         assert metrics["total_estimated_cost"] == "0.350000"
-        # 0.350000 / 2 priced_successful_executions = 0.175000 (not diluted by unpriced)
-        assert metrics["cost_per_priced_successful_execution"] == "0.175000"
+        # Only completed priced runs (0.10 + 0.20) / 2 = 0.150000 (excludes 0.05 failed)
+        assert metrics["cost_per_priced_successful_execution"] == "0.150000"
         assert metrics["currency"] == "USD"
         assert len(metrics["costs_by_currency"]) == 1
 
@@ -420,8 +420,11 @@ def test_multi_currency_costs_never_summed_together(
             db.commit()
             db.refresh(agent)
 
-            entries = [
-                ("USD", Decimal("1.250000"), "completed"),
+            entries: list[tuple[str, Decimal | None, str]] = [
+                ("USD", Decimal("1.000000"), "completed"),
+                ("USD", Decimal("9.000000"), "failed"),
+                ("USD", Decimal("2.000000"), "completed"),
+                ("USD", None, "completed"),
                 ("EUR", Decimal("2.500000"), "completed"),
                 ("EUR", Decimal("0.500000"), "failed"),
             ]
@@ -448,7 +451,7 @@ def test_multi_currency_costs_never_summed_together(
                         input_tokens=100,
                         output_tokens=50,
                         total_tokens=150,
-                        pricing_version="v1",
+                        pricing_version="v1" if cost is not None else None,
                         total_estimated_cost=cost,
                         currency=ccy,
                         metadata_={},
@@ -461,19 +464,24 @@ def test_multi_currency_costs_never_summed_together(
         assert overview["total_estimated_cost"] is None
         assert overview["cost_per_priced_successful_execution"] is None
         assert overview["currency"] is None
+        assert overview["priced_executions"] == 5
+        assert overview["unpriced_executions"] == 1
+        assert overview["priced_successful_executions"] == 3
 
         by_ccy = {c["currency"]: c for c in overview["costs_by_currency"]}
         assert set(by_ccy.keys()) == {"EUR", "USD"}
-        assert by_ccy["USD"]["total_estimated_cost"] == "1.250000"
-        assert by_ccy["USD"]["priced_successful_executions"] == 1
-        assert by_ccy["USD"]["cost_per_priced_successful_execution"] == "1.250000"
+        # USD: $1 completed + $9 failed + $2 completed = $12 total; ($1+$2)/2 = $1.50
+        assert by_ccy["USD"]["total_estimated_cost"] == "12.000000"
+        assert by_ccy["USD"]["priced_successful_executions"] == 2
+        assert by_ccy["USD"]["cost_per_priced_successful_execution"] == "1.500000"
+        # EUR: 2.50 completed + 0.50 failed = 3.00 total; 2.50/1 = 2.50
         assert by_ccy["EUR"]["total_estimated_cost"] == "3.000000"
         assert by_ccy["EUR"]["priced_successful_executions"] == 1
-        assert by_ccy["EUR"]["cost_per_priced_successful_execution"] == "3.000000"
+        assert by_ccy["EUR"]["cost_per_priced_successful_execution"] == "2.500000"
 
         costs = client.get("/api/v1/observability/costs").json()
         assert costs["total_estimated_cost"] is None
         assert costs["currency"] is None
         cost_ccy = {c["currency"]: c for c in costs["totals_by_currency"]}
-        assert cost_ccy["USD"]["total_estimated_cost"] == "1.250000"
+        assert cost_ccy["USD"]["total_estimated_cost"] == "12.000000"
         assert cost_ccy["EUR"]["total_estimated_cost"] == "3.000000"

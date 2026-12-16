@@ -184,7 +184,7 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 - `failure_rate = failed_executions / total_executions` (where `failed_executions` includes `failed` and `timed_out`)
 - `p50_latency_ms` & `p95_latency_ms`: linear interpolation on sorted `duration_ms` (`None` on empty dataset)
 - `priced_successful_executions`: count of executions with `status == "completed"` and non-null `total_estimated_cost`
-- `cost_per_priced_successful_execution = total_estimated_cost / priced_successful_executions` (per currency; `None` if `priced_successful_executions == 0`)
+- `cost_per_priced_successful_execution = sum(total_estimated_cost where status == "completed" and total_estimated_cost is not null) / priced_successful_executions` (per currency; `None` if `priced_successful_executions == 0`)
 
 ### Observability Endpoints (`/api/v1/observability`, `X-API-Key` required)
 - `GET /api/v1/observability/overview` — Platform reliability, latency, token, and cost metrics (filterable by `start_date`, `end_date`, `agent_id`, `provider`, `model`, `status`)

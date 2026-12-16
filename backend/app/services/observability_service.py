@@ -93,6 +93,15 @@ def _compute_costs_by_currency(
                 0,
             ),
             func.sum(ExecutionTrace.total_estimated_cost),
+            func.sum(
+                case(
+                    (
+                        ExecutionTrace.status == "completed",
+                        ExecutionTrace.total_estimated_cost,
+                    ),
+                    else_=None,
+                )
+            ),
         )
         .where(ExecutionTrace.total_estimated_cost.is_not(None))
         .group_by(ExecutionTrace.currency)
@@ -112,9 +121,12 @@ def _compute_costs_by_currency(
         priced_count = int(row[1] or 0)
         priced_success_count = int(row[2] or 0)
         total_cost = Decimal(str(row[3])).quantize(_QUANTIZE_6)
+        successful_priced_cost = (
+            Decimal(str(row[4])).quantize(_QUANTIZE_6) if row[4] is not None else None
+        )
         per_priced_success = (
-            (total_cost / Decimal(priced_success_count)).quantize(_QUANTIZE_6)
-            if priced_success_count > 0
+            (successful_priced_cost / Decimal(priced_success_count)).quantize(_QUANTIZE_6)
+            if priced_success_count > 0 and successful_priced_cost is not None
             else None
         )
         summaries.append(

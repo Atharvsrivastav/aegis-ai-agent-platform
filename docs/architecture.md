@@ -83,3 +83,10 @@ The web console is not implemented in Milestone 0. When introduced under `fronte
 - **Strict Validation**: Every API boundary uses Pydantic v2 models; invalid payloads fail fast with structured 422 responses.
 - **Safe Error Reporting**: Readiness failures return `503 Service Unavailable` without exposing database credentials, internal hostnames, or raw stack traces.
 - **Graceful Lifecycle**: Database engines are initialized cleanly and disposed during FastAPI lifespan shutdown.
+
+## Durable Job Orchestration (Milestone 5)
+
+- **PostgreSQL-Backed Queue**: `execution_jobs` (migration `0007_durable_execution_jobs`) stores durable background jobs with `SELECT ... FOR UPDATE SKIP LOCKED` claiming (`app/orchestration/queue.py`) so multiple independent `DurableWorker` processes can claim distinct jobs concurrently without external brokers (see [ADR-0008](adr/0008-durable-job-orchestration.md)).
+- **Leases, Heartbeats, and Fencing**: Claimed jobs receive `worker_id` and `lease_expires_at`. Workers renew leases periodically and all renewals, completions, and failure transitions are fenced on `(id, worker_id, status='running')` so stale workers cannot overwrite newer outcomes.
+- **Retry & Dead-Letter**: Transient failures (`transient_provider_error`, `provider_rate_limited`, `provider_timeout`, `worker_interrupted`, `database_transient_error`) retry with exponential backoff + jitter until `max_attempts`, then move to `dead_letter`. Non-retryable failures (`validation_error`, `tool_permission_denied`, `provider_auth_error`, `budget_exceeded`, `permanent_failure`) fail immediately.
+- **Static Handler Registry**: Only `agent_execution` and `evaluation_execution` handlers are registered (`app/orchestration/handlers.py`), reusing `run_service.py` and `evaluation_service.py` with full `ToolGuard`, token-budget, and judge-isolation enforcement.

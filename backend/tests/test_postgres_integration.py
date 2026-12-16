@@ -142,7 +142,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0003_observability_and_pricing"
+            assert version == "0004_tool_policies_and_audit_logs"
         finally:
             engine.dispose()
 
@@ -317,6 +317,92 @@ def test_postgres_observability_and_pricing_persistence(
                         {"rid": run_id},
                     )
                 if agent_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE id = :aid"),
+                        {"aid": agent_id},
+                    )
+        finally:
+            engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_tool_policy_and_audit_persistence(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ToolPolicy and ToolAuditLog persistence and enforcement on PostgreSQL."""
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    get_settings.cache_clear()
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+
+    app = create_app(pg_settings)
+    agent_id: str | None = None
+    run_id: str | None = None
+    try:
+        with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            agent_resp = client.post(
+                "/api/v1/agents",
+                json={
+                    "name": "pg-tool-agent",
+                    "description": "PG tool policy test",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Use tools safely.",
+                    "configuration": {"test_behavior": "tool_call"},
+                },
+            )
+            assert agent_resp.status_code == 201
+            agent_id = agent_resp.json()["id"]
+
+            put_resp = client.put(
+                f"/api/v1/agents/{agent_id}/tool-policies/echo",
+                json={"effect": "allow", "max_calls_per_run": 2},
+            )
+            assert put_resp.status_code == 200
+
+            run_resp = client.post(
+                "/api/v1/agents/runs",
+                json={
+                    "agent_id": agent_id,
+                    "input": {
+                        "prompt": "Call echo",
+                        "context": {"tool_name": "echo", "tool_args": {"message": "pg-ok"}},
+                    },
+                },
+            )
+            assert run_resp.status_code == 201
+            run_data = run_resp.json()
+            run_id = run_data["id"]
+            assert run_data["status"] == "completed"
+
+            audit_resp = client.get(f"/api/v1/tools/audit-logs?run_id={run_id}")
+            assert audit_resp.status_code == 200
+            assert audit_resp.json()["total"] == 1
+            assert audit_resp.json()["items"][0]["decision"] == "allowed"
+    finally:
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.begin() as conn:
+                if run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM tool_audit_logs WHERE run_id = :rid"),
+                        {"rid": run_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM execution_traces WHERE run_id = :rid"),
+                        {"rid": run_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE id = :rid"),
+                        {"rid": run_id},
+                    )
+                if agent_id is not None:
+                    conn.execute(
+                        text("DELETE FROM tool_policies WHERE agent_id = :aid"),
+                        {"aid": agent_id},
+                    )
                     conn.execute(
                         text("DELETE FROM agent_definitions WHERE id = :aid"),
                         {"aid": agent_id},

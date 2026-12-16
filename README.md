@@ -4,7 +4,7 @@
 
 AEGIS is a production-oriented platform for executing AI agents, inspecting execution traces, evaluating outputs, controlling tool permissions, analyzing failures, and monitoring execution costs.
 
-> **Current Status:** Milestone 2 (Observability & Cost Intelligence). Core FastAPI service, PostgreSQL/Alembic schema (`agent_definitions`, `agent_runs`, `execution_traces`, `execution_spans`, `model_pricings`), PydanticAI execution runtime, OpenTelemetry-compatible trace/span instrumentation, versioned cost accounting, and `/api/v1/observability` endpoints are implemented. Tool permission policies, evaluation pipelines, and the Next.js frontend are planned in the [Development Roadmap](docs/development-roadmap.md).
+> **Current Status:** Milestone 3 (Tool Permission & Security Guardrails). Core FastAPI service, PostgreSQL/Alembic schema (`agent_definitions`, `agent_runs`, `execution_traces`, `execution_spans`, `model_pricings`, `tool_policies`, `tool_audit_logs`), PydanticAI execution runtime, OpenTelemetry-compatible trace/span instrumentation, versioned cost accounting, default-deny tool registry & policy guardrails, and `/api/v1/agents`, `/api/v1/observability`, `/api/v1/tools` endpoints are implemented. Evaluation pipelines and the Next.js frontend are planned in the [Development Roadmap](docs/development-roadmap.md).
 
 ## Technology Stack
 

@@ -11,6 +11,7 @@ ErrorCategory = Literal[
     "timeout",
     "budget_exceeded",
     "validation_error",
+    "tool_permission_denied",
     "provider_auth_error",
     "provider_error",
     "internal_error",
@@ -26,7 +27,10 @@ class AgentConfiguration(BaseModel):
     max_tokens: int = Field(default=1024, ge=1, le=16384)
     max_total_tokens: int = Field(default=4096, ge=1, le=128000)
     timeout_seconds: int = Field(default=30, ge=1, le=300)
-    test_behavior: Literal["normal", "slow", "error", "invalid_json", "high_tokens"] | None = None
+    test_behavior: (
+        Literal["normal", "slow", "error", "invalid_json", "high_tokens", "tool_call"]
+        | None
+    ) = None
 
 
 class StructuredAgentOutput(BaseModel):

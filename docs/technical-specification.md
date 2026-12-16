@@ -88,6 +88,7 @@ Purpose: Readiness probe verifying that the application and its required Postgre
 - Revision `0001_baseline` establishes `alembic_version`.
 - Revision `0002_agent_definitions_and_runs` creates `agent_definitions` and `agent_runs` (JSONB on PostgreSQL, `Numeric(12, 6)` for `estimated_cost`, `RESTRICT` foreign key on `agent_runs.agent_id`, and composite index `ix_agent_runs_agent_id_created_at`).
 - Revision `0003_observability_and_pricing` creates `execution_traces` (1:1 with `agent_runs`), `execution_spans` (1:N with `execution_traces` via `trace_id`, `ON DELETE CASCADE`), and `model_pricings` (unique `(provider, model_name, pricing_version)`).
+- Revision `0004_tool_policies_and_audit_logs` creates `tool_policies` (unique `(agent_id, tool_name)`) and `tool_audit_logs` (immutable audit trail of allowed/denied tool invocations).
 
 ## 6. Milestone 1 API Contract (`/api/v1/agents`)
 
@@ -195,7 +196,21 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 - `GET /api/v1/observability/costs` — Grouped cost breakdown by `(provider, model, pricing_version, currency)`
 - `GET /api/v1/observability/health` — Observability table health and counts
 
-## 8. Security, Key Rotation & Rate Limiting Plan
+## 8. Milestone 3 Tool Permission & Security Guardrails
+
+### Default-Deny Policy & Safe Built-In Registry
+- Built-in tools (`echo`, `utc_now`, `text_stats`, `safe_math` using AST-only arithmetic) are registered in `DEFAULT_TOOL_REGISTRY`. Shell, `eval`/`exec`, arbitrary filesystem, and outbound HTTP tools are excluded.
+- `ToolGuard` enforces default-deny: every `(agent_id, tool_name)` requires an active `ToolPolicy` with `effect="allow"`, within `max_calls_per_run`, passing `argument_constraints` (`max_arg_bytes`, `blocked_substrings`), and passing the tool's strict Pydantic `args_schema`.
+- Every allowed and denied attempt is persisted to `tool_audit_logs` and allowed executions record a `tool_invocation:<tool_name>` span.
+
+### Tool & Policy Endpoints (`X-API-Key` required)
+- `GET /api/v1/tools` — List registered built-in tools and JSON parameter schemas
+- `PUT /api/v1/agents/{agent_id}/tool-policies/{tool_name}` — Create/update `ToolPolicy`
+- `GET /api/v1/agents/{agent_id}/tool-policies` — List policies for an agent
+- `DELETE /api/v1/agents/{agent_id}/tool-policies/{tool_name}` — Delete policy (reverts to default-deny)
+- `GET /api/v1/tools/audit-logs` — Paginated `ToolAuditLog` query (`agent_id`, `run_id`, `tool_name`, `decision`, `start_date`, `end_date`)
+
+## 9. Security, Key Rotation & Rate Limiting Plan
 
 ### Authentication & Key Rotation
 - All `/api/v1/agents*` endpoints require `X-API-Key` validated with constant-time comparison (`secrets.compare_digest`).
@@ -207,7 +222,7 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 - An in-memory per-process rate limiter is intentionally omitted because it is bypassed across multiple Uvicorn workers or horizontally scaled replicas.
 - When Redis is introduced (per ADR-0002), implement a distributed sliding-window or token-bucket rate limiter (keyed by API key hash / client IP) as a FastAPI dependency on `/api/v1/agents/runs` and `/api/v1/agents`, returning `429 Too Many Requests` with `Retry-After`.
 
-## 9. Testing Strategy
+## 10. Testing Strategy
 
 - Tests live in `backend/tests/`.
 - `GET /health` is tested for status code, required fields, and valid ISO-8601 UTC timestamp.

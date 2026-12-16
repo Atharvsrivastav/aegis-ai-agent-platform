@@ -3,10 +3,11 @@
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
-from pydantic_ai import Agent, UsageLimits
+from pydantic_ai import Agent, Tool, UsageLimits
 from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.settings import ModelSettings
 
@@ -24,6 +25,8 @@ from app.runtime.schemas import (
     TokenUsage,
 )
 from app.telemetry.tracer import ExecutionTracer
+from app.tools.guard import ToolGuard, ToolPermissionDeniedError
+from app.tools.registry import DEFAULT_TOOL_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,28 @@ def _format_user_input(prompt: str, context: dict[str, Any]) -> str:
         return prompt
     serialized_context = json.dumps(context, sort_keys=True)
     return f"{prompt}\n\nContext:\n{serialized_context}"
+
+
+def _build_guarded_tools(tool_guard: ToolGuard) -> list[Tool[None]]:
+    """Build PydanticAI Tool wrappers backed by ToolGuard."""
+    tools: list[Tool[None]] = []
+    for spec in DEFAULT_TOOL_REGISTRY.list_specs():
+        def _make_handler(name: str) -> Callable[..., dict[str, Any]]:
+            def _handler(**kwargs: Any) -> dict[str, Any]:
+                return tool_guard.invoke(name, kwargs)
+
+            return _handler
+
+        tools.append(
+            Tool.from_schema(
+                function=_make_handler(spec.name),
+                name=spec.name,
+                description=spec.description,
+                json_schema=spec.args_schema.model_json_schema(),
+                takes_ctx=False,
+            )
+        )
+    return tools
 
 
 class AgentExecutor:
@@ -52,6 +77,7 @@ class AgentExecutor:
         prompt: str,
         context: dict[str, Any],
         tracer: ExecutionTracer | None = None,
+        tool_guard: ToolGuard | None = None,
     ) -> ExecutionResult:
         """Execute a single agent run with bounded duration, token limits, and spans."""
         active_tracer = tracer or ExecutionTracer()
@@ -99,10 +125,12 @@ class AgentExecutor:
                 ),
             )
 
+        tools = _build_guarded_tools(tool_guard) if tool_guard is not None else []
         agent: Agent[None, StructuredAgentOutput] = Agent(
             model=model,
             output_type=StructuredAgentOutput,
             instructions=system_prompt,
+            tools=tools,
             retries=0,
         )
 
@@ -137,6 +165,15 @@ class AgentExecutor:
                     message=(
                         f"Execution exceeded token budget of {effective_token_budget} tokens."
                     ),
+                    retryable=False,
+                ),
+            )
+        except ToolPermissionDeniedError as exc:
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="tool_permission_denied",
+                    message=str(exc),
                     retryable=False,
                 ),
             )

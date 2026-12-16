@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import create_engine, text
 from starlette.requests import Request
 
@@ -89,6 +89,7 @@ def test_production_disables_openapi_docs_and_debug() -> None:
         environment="production",
         debug=True,
         database_url="postgresql+psycopg://prod_user:strong_secret@db.internal:5432/aegis",
+        api_key=SecretStr("prod-strong-api-key"),
     )
     app = create_app(prod_settings)
 
@@ -145,7 +146,7 @@ def test_alembic_upgrade_downgrade_and_check(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0001_baseline"
+            assert version == "0002_agent_definitions_and_runs"
         finally:
             engine.dispose()
 

@@ -1,0 +1,174 @@
+"""Bounded PydanticAI agent execution engine."""
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from pydantic import ValidationError
+from pydantic_ai import Agent, UsageLimits
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.settings import ModelSettings
+
+from app.core.config import Settings
+from app.runtime.providers import (
+    ProviderConfigurationError,
+    estimate_cost_usd,
+    resolve_model,
+)
+from app.runtime.schemas import (
+    AgentConfiguration,
+    ExecutionResult,
+    RunError,
+    StructuredAgentOutput,
+    TokenUsage,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _format_user_input(prompt: str, context: dict[str, Any]) -> str:
+    """Build a deterministic user message from prompt and optional context."""
+    if not context:
+        return prompt
+    serialized_context = json.dumps(context, sort_keys=True)
+    return f"{prompt}\n\nContext:\n{serialized_context}"
+
+
+class AgentExecutor:
+    """Executes AgentDefinitions with strict validation, timeouts, and token budgets."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    async def execute(
+        self,
+        *,
+        model_provider: str,
+        model_name: str,
+        system_prompt: str,
+        config: AgentConfiguration,
+        prompt: str,
+        context: dict[str, Any],
+    ) -> ExecutionResult:
+        """Execute a single agent run with bounded duration and token limits."""
+        effective_timeout = min(
+            config.timeout_seconds,
+            self._settings.max_execution_timeout_seconds,
+        )
+        effective_token_budget = min(
+            config.max_total_tokens,
+            self._settings.max_allowed_total_tokens,
+        )
+
+        try:
+            model = resolve_model(
+                provider=model_provider,
+                model_name=model_name,
+                settings=self._settings,
+                config=config,
+            )
+        except ProviderConfigurationError as exc:
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="provider_auth_error",
+                    message=str(exc),
+                    retryable=False,
+                ),
+            )
+
+        agent: Agent[None, StructuredAgentOutput] = Agent(
+            model=model,
+            output_type=StructuredAgentOutput,
+            instructions=system_prompt,
+            retries=0,
+        )
+        user_message = _format_user_input(prompt, context)
+        model_settings = ModelSettings(
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+        )
+        usage_limits = UsageLimits(total_tokens_limit=effective_token_budget)
+
+        try:
+            run_result = await asyncio.wait_for(
+                agent.run(
+                    user_message,
+                    model_settings=model_settings,
+                    usage_limits=usage_limits,
+                ),
+                timeout=effective_timeout,
+            )
+        except TimeoutError:
+            logger.warning("Agent execution timed out after %ss", effective_timeout)
+            return ExecutionResult(
+                status="timed_out",
+                error=RunError(
+                    category="timeout",
+                    message=f"Execution exceeded timeout of {effective_timeout}s.",
+                    retryable=True,
+                ),
+            )
+        except UsageLimitExceeded:
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="budget_exceeded",
+                    message=(
+                        f"Execution exceeded token budget of {effective_token_budget} tokens."
+                    ),
+                    retryable=False,
+                ),
+            )
+        except (UnexpectedModelBehavior, ValidationError):
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="validation_error",
+                    message="Agent output failed structured output validation.",
+                    retryable=False,
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Agent execution failed with %s", type(exc).__name__)
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="provider_error",
+                    message=f"Provider execution failed ({type(exc).__name__}).",
+                    retryable=True,
+                ),
+            )
+
+        raw_usage = run_result.usage
+        input_tokens = int(raw_usage.input_tokens or 0)
+        output_tokens = int(raw_usage.output_tokens or 0)
+        total_tokens = int(raw_usage.total_tokens or (input_tokens + output_tokens))
+        token_usage = TokenUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+        )
+
+        if token_usage.total_tokens > effective_token_budget:
+            return ExecutionResult(
+                status="failed",
+                token_usage=token_usage,
+                error=RunError(
+                    category="budget_exceeded",
+                    message=(
+                        f"Token usage ({token_usage.total_tokens}) exceeded "
+                        f"budget ({effective_token_budget})."
+                    ),
+                    retryable=False,
+                ),
+            )
+
+        estimated_cost = estimate_cost_usd(model_provider, model_name, token_usage)
+        return ExecutionResult(
+            status="completed",
+            output=run_result.output,
+            token_usage=token_usage,
+            estimated_cost=estimated_cost,
+        )

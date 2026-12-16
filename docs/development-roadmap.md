@@ -1,6 +1,6 @@
 # AEGIS Development Roadmap
 
-## Milestone 0: Backend Foundation (Current)
+## Milestone 0: Backend Foundation
 - [x] Architecture documentation and initial ADRs
 - [x] FastAPI application skeleton (`create_app`, lifespan, typed config)
 - [x] PostgreSQL Docker Compose configuration and `.env.example`
@@ -8,11 +8,11 @@
 - [x] `GET /health` and `GET /ready` endpoints
 - [x] Initial Pytest suite
 
-## Milestone 1: Agent Execution Core & Provider Abstraction
-- Design and implement `AgentDefinition` and `AgentRun` domain models + Alembic migrations.
-- Integrate PydanticAI with a clean LLM provider abstraction and structured output schemas.
-- Implement `POST /api/v1/agents/runs` and `GET /api/v1/agents/runs/{run_id}`.
-- Enforce per-run timeout and token budget limits.
+## Milestone 1: Agent Execution Core & Provider Abstraction (Current)
+- [x] Design and implement `AgentDefinition` and `AgentRun` domain models + Alembic migrations
+- [x] Integrate PydanticAI with LLM provider abstraction (`test`, `openai`, `anthropic`) and structured output schemas
+- [x] Implement `POST/GET /api/v1/agents` and `POST/GET /api/v1/agents/runs` with pagination
+- [x] Enforce per-run timeout, input size limits, and token budget limits
 
 ## Milestone 2: Execution Tracing & Cost Accounting
 - Instrument agent steps, LLM calls, and tool invocations with OpenTelemetry.

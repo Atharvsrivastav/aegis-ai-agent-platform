@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import text
 from starlette.requests import Request
 
@@ -48,6 +49,7 @@ def pg_settings() -> Settings:
         log_level="WARNING",
         database_url=POSTGRES_URL,
         db_connect_timeout=2,
+        api_key=SecretStr("pg-integration-api-key"),
     )
 
 
@@ -140,7 +142,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0001_baseline"
+            assert version == "0002_agent_definitions_and_runs"
         finally:
             engine.dispose()
 
@@ -184,3 +186,64 @@ def test_postgres_connection_failure_handling() -> None:
     assert data["checks"] == {"database": "unavailable"}
     assert "secret_pg_pass" not in response.text
     assert "59999" not in response.text
+
+
+def test_postgres_agent_and_run_persistence(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify AgentDefinition and AgentRun JSONB/Numeric persistence on PostgreSQL."""
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    get_settings.cache_clear()
+    cfg = _alembic_config()
+    command.upgrade(cfg, "head")
+
+    app = create_app(pg_settings)
+    agent_id: str | None = None
+    run_id: str | None = None
+    try:
+        with TestClient(app) as client:
+            client.headers.update({"X-API-Key": "pg-integration-api-key"})
+            agent_resp = client.post(
+                "/api/v1/agents",
+                json={
+                    "name": "pg-integration-agent",
+                    "description": "PG JSONB persistence test",
+                    "model_provider": "test",
+                    "model_name": "test-model-v1",
+                    "system_prompt": "Be concise.",
+                },
+            )
+            assert agent_resp.status_code == 201
+            agent_id = agent_resp.json()["id"]
+
+            run_resp = client.post(
+                "/api/v1/agents/runs",
+                json={
+                    "agent_id": agent_id,
+                    "input": {"prompt": "Verify PostgreSQL persistence."},
+                },
+            )
+            assert run_resp.status_code == 201
+            run_data = run_resp.json()
+            run_id = run_data["id"]
+            assert run_data["status"] == "completed"
+            assert run_data["output"]["confidence"] == 0.95
+            assert run_data["estimated_cost"] == "0.000000"
+    finally:
+        engine = create_db_engine(pg_settings)
+        try:
+            with engine.begin() as conn:
+                if run_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_runs WHERE id = :rid"),
+                        {"rid": run_id},
+                    )
+                if agent_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE id = :aid"),
+                        {"aid": agent_id},
+                    )
+        finally:
+            engine.dispose()
+        get_settings.cache_clear()

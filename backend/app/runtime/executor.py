@@ -78,22 +78,51 @@ class AgentExecutor:
         context: dict[str, Any],
         tracer: ExecutionTracer | None = None,
         tool_guard: ToolGuard | None = None,
+        timeout_override_seconds: float | None = None,
+        max_total_tokens_override: int | None = None,
     ) -> ExecutionResult:
         """Execute a single agent run with bounded duration, token limits, and spans."""
         active_tracer = tracer or ExecutionTracer()
+
+        effective_timeout: float = min(
+            float(config.timeout_seconds),
+            float(self._settings.max_execution_timeout_seconds),
+        )
+        if timeout_override_seconds is not None:
+            effective_timeout = min(effective_timeout, timeout_override_seconds)
+
+        effective_token_budget = min(
+            config.max_total_tokens,
+            self._settings.max_allowed_total_tokens,
+        )
+        if max_total_tokens_override is not None:
+            effective_token_budget = min(
+                effective_token_budget, max_total_tokens_override
+            )
+
+        if effective_timeout <= 0:
+            return ExecutionResult(
+                status="timed_out",
+                error=RunError(
+                    category="timeout",
+                    message="Remaining execution deadline expired before invocation.",
+                    retryable=True,
+                ),
+            )
+        if effective_token_budget <= 0:
+            return ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="budget_exceeded",
+                    message="Remaining token budget exhausted before invocation.",
+                    retryable=False,
+                ),
+            )
 
         with active_tracer.span(
             "agent_initialization",
             metadata={"provider": model_provider, "model": model_name},
         ) as init_meta:
-            effective_timeout = min(
-                config.timeout_seconds,
-                self._settings.max_execution_timeout_seconds,
-            )
-            effective_token_budget = min(
-                config.max_total_tokens,
-                self._settings.max_allowed_total_tokens,
-            )
             user_message = _format_user_input(prompt, context)
             model_settings = ModelSettings(
                 temperature=config.temperature,

@@ -194,6 +194,11 @@ class EvaluationResult(Base):
 
     __tablename__ = "evaluation_results"
     __table_args__ = (
+        UniqueConstraint(
+            "evaluation_run_id",
+            "case_id",
+            name="uq_eval_result_run_case",
+        ),
         Index("ix_eval_results_run_passed", "evaluation_run_id", "passed"),
     )
 

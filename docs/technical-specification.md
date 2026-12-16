@@ -90,6 +90,7 @@ Purpose: Readiness probe verifying that the application and its required Postgre
 - Revision `0003_observability_and_pricing` creates `execution_traces` (1:1 with `agent_runs`), `execution_spans` (1:N with `execution_traces` via `trace_id`, `ON DELETE CASCADE`), and `model_pricings` (unique `(provider, model_name, pricing_version)`).
 - Revision `0004_tool_policies_and_audit_logs` creates `tool_policies` (unique `(agent_id, tool_name)`) and `tool_audit_logs` (immutable audit trail of allowed/denied tool invocations).
 - Revision `0005_eval_suites_results` creates `evaluation_datasets`, `evaluation_cases`, `evaluation_runs`, and `evaluation_results` (see [ADR-0007](adr/0007-output-evaluation-and-failure-analysis.md)).
+- Revision `0006_eval_result_unique` adds `uq_eval_result_run_case` on `(evaluation_run_id, case_id)` to prevent duplicate results during recovery.
 
 ## 6. Milestone 1 API Contract (`/api/v1/agents`)
 
@@ -223,7 +224,13 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 - An in-memory per-process rate limiter is intentionally omitted because it is bypassed across multiple Uvicorn workers or horizontally scaled replicas.
 - When Redis is introduced (per ADR-0002), implement a distributed sliding-window or token-bucket rate limiter (keyed by API key hash / client IP) as a FastAPI dependency on `/api/v1/agents/runs` and `/api/v1/agents`, returning `429 Too Many Requests` with `Retry-After`.
 
-## 10. Testing Strategy
+## 10. Evaluation Runtime Hardening (Milestone 4.1)
+
+- **Strict Budget & Deadline Propagation**: Before every target agent and LLM-as-judge call, `run_evaluation_suite` computes remaining suite tokens (`suite_token_budget - cumulative_tokens`) and remaining monotonic wall-clock time (`suite_deadline_mono - time.perf_counter()`), passing them as `max_total_tokens_override` and `timeout_override_seconds`.
+- **Provider Limitations**: A timeout or `UsageLimits` passed to an external LLM provider cancels the local `asyncio.wait_for` wait and marks the run `timed_out`/`budget_exceeded`, but does not guarantee immediate remote cancellation of in-flight provider work, and a provider may still return usage exceeding a requested limit (which is recorded when available).
+- **Incremental Persistence & Stale-Run Recovery**: Each case commits its `EvaluationResult` and updated `EvaluationRun` counters immediately. Interrupted `running`/`pending` runs can be idempotently finalized via `POST /api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=300` (with `SELECT ... FOR UPDATE` locking). Automatic mid-provider-call resumption is deferred until durable background workers are introduced.
+
+## 11. Testing Strategy
 
 - Tests live in `backend/tests/`.
 - `GET /health` is tested for status code, required fields, and valid ISO-8601 UTC timestamp.

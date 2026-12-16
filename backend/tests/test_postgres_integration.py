@@ -142,7 +142,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0005_eval_suites_results"
+            assert version == "0006_eval_result_unique"
         finally:
             engine.dispose()
 
@@ -480,6 +480,13 @@ def test_postgres_evaluation_suite_and_immutability(
                 json={"case_key": "case-2", "input_prompt": "Should fail"},
             )
             assert mut_resp.status_code == 409
+
+            # Recovering an already-completed run is idempotent
+            rec_resp = client.post(
+                f"/api/v1/evaluations/runs/{eval_run_id}/recover?stale_after_seconds=1"
+            )
+            assert rec_resp.status_code == 200
+            assert len(rec_resp.json()["results"]) == 1
     finally:
         engine = create_db_engine(pg_settings)
         try:

@@ -1,7 +1,6 @@
 """Service layer for datasets, reproducible evaluation runs, and failure analytics."""
 
 import asyncio
-import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -32,6 +31,7 @@ from app.schemas.evaluation import (
     EvaluationDatasetCreateRequest,
     EvaluationDatasetVersionRequest,
     EvaluationRunCreateRequest,
+    EvaluatorConfig,
     FailureCategoryCount,
 )
 from app.services.agent_service import get_agent
@@ -329,6 +329,12 @@ def list_cases(
     return items, total
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
 async def run_evaluation_suite(
     db: Session,
     settings: Settings,
@@ -336,8 +342,10 @@ async def run_evaluation_suite(
     *,
     existing_run_id: uuid.UUID | None = None,
     on_run_created: Callable[[uuid.UUID], None] | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> EvaluationRun:
     """Execute or resume a reproducible EvaluationRun with strict case isolation and budgets."""
+    now_fn = clock or (lambda: datetime.now(UTC))
     agent = get_agent(db, payload.agent_id)
 
     dataset = db.scalar(
@@ -411,14 +419,25 @@ async def run_evaluation_suite(
                 ).quantize(_QUANTIZE_6)
 
         eval_run.status = "running"
+        eval_run.recovery_count = int(eval_run.recovery_count or 0) + 1
         eval_run.completed_at = None
         eval_run.error_message = None
         if eval_run.started_at is None:
-            eval_run.started_at = datetime.now(UTC)
+            eval_run.started_at = _ensure_utc(now_fn())
+        effective_config = (
+            EvaluatorConfig.model_validate(eval_run.evaluator_config)
+            if eval_run.evaluator_config
+            else payload.evaluator_config
+        )
+        if eval_run.deadline_at is None:
+            eval_run.deadline_at = _ensure_utc(eval_run.started_at) + timedelta(
+                seconds=effective_config.suite_deadline_seconds
+            )
         db.commit()
         db.refresh(eval_run)
         cases_to_run = [c for c in cases if c.id not in executed_case_ids]
     else:
+        effective_config = payload.evaluator_config
         agent_snapshot = {
             "id": str(agent.id),
             "name": agent.name,
@@ -433,25 +452,28 @@ async def run_evaluation_suite(
             status="pending",
             dataset_version=dataset.version,
             agent_snapshot=agent_snapshot,
-            evaluator_config=payload.evaluator_config.model_dump(mode="json"),
+            evaluator_config=effective_config.model_dump(mode="json"),
             total_cases=len(cases),
         )
         db.add(eval_run)
         db.commit()
         db.refresh(eval_run)
 
+        started_now = _ensure_utc(now_fn())
         eval_run.status = "running"
-        eval_run.started_at = datetime.now(UTC)
+        eval_run.started_at = started_now
+        eval_run.deadline_at = started_now + timedelta(
+            seconds=effective_config.suite_deadline_seconds
+        )
         db.commit()
         db.refresh(eval_run)
         if on_run_created is not None:
             on_run_created(eval_run.id)
 
-    suite_deadline_mono = (
-        time.perf_counter() + payload.evaluator_config.suite_deadline_seconds
-    )
-    token_budget = payload.evaluator_config.suite_token_budget
-    judge_cfg = payload.evaluator_config.judge
+    assert eval_run.deadline_at is not None
+    suite_deadline_at = _ensure_utc(eval_run.deadline_at)
+    token_budget = effective_config.suite_token_budget
+    judge_cfg = effective_config.judge
 
     interrupted_reason: str | None = None
     interrupted_category: str | None = None
@@ -470,7 +492,7 @@ async def run_evaluation_suite(
 
     try:
         for case in cases_to_run:
-            remaining_time = suite_deadline_mono - time.perf_counter()
+            remaining_time = (suite_deadline_at - _ensure_utc(now_fn())).total_seconds()
             remaining_tokens = (
                 token_budget - cumulative_tokens
                 if token_budget is not None
@@ -478,7 +500,7 @@ async def run_evaluation_suite(
             )
 
             if remaining_time <= 0:
-                deadline_s = payload.evaluator_config.suite_deadline_seconds
+                deadline_s = effective_config.suite_deadline_seconds
                 interrupted_reason = f"Suite deadline of {deadline_s}s exceeded."
                 interrupted_category = "timeout"
             elif suite_budget_exhausted or (
@@ -550,25 +572,53 @@ async def run_evaluation_suite(
             judge_outcome: JudgeOutcome | None = None
             judge_failed = False
             if judge_cfg.enabled and agent_run.status == "completed":
-                judge_remaining_time = suite_deadline_mono - time.perf_counter()
+                judge_remaining_time = (
+                    suite_deadline_at - _ensure_utc(now_fn())
+                ).total_seconds()
                 judge_remaining_tokens = (
                     token_budget - cumulative_tokens
                     if token_budget is not None
                     else None
                 )
-                judge_outcome = await run_llm_judge(
-                    settings=settings,
-                    judge_config=judge_cfg,
-                    input_prompt=case.input_prompt,
-                    agent_output=agent_run.output,
-                    expected_output=case.expected_output,
-                    timeout_override_seconds=judge_remaining_time,
-                    max_total_tokens_override=judge_remaining_tokens,
-                )
-                if judge_outcome.token_usage is not None:
-                    cumulative_tokens += judge_outcome.token_usage.total_tokens
-                if not judge_outcome.succeeded:
+                if judge_remaining_time <= 0:
                     judge_failed = True
+                    judge_outcome = JudgeOutcome(
+                        succeeded=False,
+                        error_message="Suite deadline exceeded before judge invocation.",
+                    )
+                    interrupted_reason = (
+                        f"Suite deadline of {effective_config.suite_deadline_seconds}s exceeded."
+                    )
+                    interrupted_category = "timeout"
+                elif judge_remaining_tokens is not None and judge_remaining_tokens <= 0:
+                    judge_failed = True
+                    judge_outcome = JudgeOutcome(
+                        succeeded=False,
+                        error_message="Suite token budget exhausted before judge invocation.",
+                    )
+                    suite_budget_exhausted = True
+                else:
+                    judge_outcome = await run_llm_judge(
+                        settings=settings,
+                        judge_config=judge_cfg,
+                        input_prompt=case.input_prompt,
+                        agent_output=agent_run.output,
+                        expected_output=case.expected_output,
+                        timeout_override_seconds=judge_remaining_time,
+                        max_total_tokens_override=judge_remaining_tokens,
+                    )
+                    if judge_outcome.token_usage is not None:
+                        cumulative_tokens += judge_outcome.token_usage.total_tokens
+                    if not judge_outcome.succeeded:
+                        judge_failed = True
+                        err_lower = (judge_outcome.error_message or "").lower()
+                        if (
+                            token_budget is not None
+                            and judge_remaining_tokens is not None
+                            and judge_remaining_tokens <= judge_cfg.max_total_tokens
+                            and ("budget" in err_lower or "limit" in err_lower)
+                        ):
+                            suite_budget_exhausted = True
 
             run_err_cat = (
                 agent_run.error.get("category")

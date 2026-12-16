@@ -166,7 +166,9 @@ class EvaluationRunSummaryResponse(BaseModel):
     total_tokens: int
     costs_by_currency: list[dict[str, Any]]
     error_message: str | None
+    recovery_count: int = 0
     started_at: datetime | None
+    deadline_at: datetime | None = None
     completed_at: datetime | None
     created_at: datetime
 

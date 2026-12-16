@@ -592,3 +592,221 @@ def test_stale_run_recovery_idempotency_and_unique_result_constraint(
         )
         assert rec_2.status_code == 200
         assert len(rec_2.json()["results"]) == 2
+
+
+@pytest.mark.anyio
+async def test_persistent_deadline_survives_resume_with_deterministic_clock(
+    client: TestClient,
+    test_settings: Settings,
+) -> None:
+    """60s deadline with 40s elapsed before interrupt must leave ~20s (not 60s) on resume."""
+    from typing import Any, cast
+
+    if True:
+        ds = client.post(
+            "/api/v1/evaluations/datasets",
+            json={"name": "m52-deadline-ds"},
+        ).json()
+        for i in range(2):
+            client.post(
+                f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+                json={"case_key": f"d{i}", "input_prompt": f"Deadline {i}"},
+            )
+        agent_id = _register_agent(client, "m52-deadline-agent")
+
+        sf = cast(Any, client.app).state.session_factory
+        t0 = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
+        current_time = [t0]
+
+        def _clock() -> datetime:
+            return current_time[0]
+
+        from app.schemas.evaluation import EvaluationRunCreateRequest, EvaluatorConfig
+        from app.services.evaluation_service import run_evaluation_suite
+        from app.services.run_service import execute_agent_run as orig_exec
+
+        recorded_timeouts: list[float | None] = []
+        call_num = 0
+
+        async def _spy_exec(*args: object, **kwargs: object) -> object:
+            nonlocal call_num
+            call_num += 1
+            recorded_timeouts.append(kwargs.get("timeout_override_seconds"))  # type: ignore[arg-type]
+            if call_num == 1:
+                # Case 1 runs, then 40s elapse before Case 2 triggers interruption
+                res = await orig_exec(*args, **kwargs)  # type: ignore[arg-type]
+                current_time[0] = t0 + timedelta(seconds=40)
+                return res
+            if call_num == 2:
+                raise asyncio.CancelledError()
+            return await orig_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+        req = EvaluationRunCreateRequest(
+            dataset_id=uuid.UUID(ds["id"]),
+            agent_id=uuid.UUID(agent_id),
+            evaluator_config=EvaluatorConfig(suite_deadline_seconds=60),
+        )
+
+        created_id: uuid.UUID | None = None
+
+        def _capture_id(rid: uuid.UUID) -> None:
+            nonlocal created_id
+            created_id = rid
+
+        with sf() as db:
+            with patch(
+                "app.services.evaluation_service.execute_agent_run",
+                new=AsyncMock(side_effect=_spy_exec),
+            ):
+                with pytest.raises(asyncio.CancelledError):
+                    await run_evaluation_suite(
+                        db,
+                        test_settings,
+                        req,
+                        on_run_created=_capture_id,
+                        clock=_clock,
+                    )
+
+        assert created_id is not None
+        assert recorded_timeouts == [60.0, 20.0]
+
+        # Resume at t0 + 40s: deadline_at must stay t0 + 60s, remaining must be 20s!
+        with sf() as db:
+            with patch(
+                "app.services.evaluation_service.execute_agent_run",
+                new=AsyncMock(side_effect=_spy_exec),
+            ):
+                resumed = await run_evaluation_suite(
+                    db,
+                    test_settings,
+                    req,
+                    existing_run_id=created_id,
+                    clock=_clock,
+                )
+
+        assert resumed.status == "completed"
+        assert resumed.recovery_count == 1
+        assert resumed.deadline_at is not None
+        dl = (
+            resumed.deadline_at.replace(tzinfo=UTC)
+            if resumed.deadline_at.tzinfo is None
+            else resumed.deadline_at.astimezone(UTC)
+        )
+        assert dl == t0 + timedelta(seconds=60)
+        assert recorded_timeouts[-1] == 20.0
+        # Total tokens must not double-count Case 1 (60 tokens each -> 120 total)
+        assert resumed.total_tokens == 120
+
+        # If resumed AFTER deadline_at (t0 + 65s), no new agent runs execute
+        current_time[0] = t0 + timedelta(seconds=65)
+        with sf() as db:
+            # Mark run partial_failure to simulate a retry after deadline expired
+            r_row = db.get(EvaluationRun, created_id)
+            assert r_row is not None
+            r_row.status = "partial_failure"
+            db.commit()
+
+            # Delete one result to simulate an unexecuted case after deadline
+            from app.models.evaluation import EvaluationResult as EvalResModel
+
+            res_rows = db.query(EvalResModel).filter(
+                EvalResModel.evaluation_run_id == created_id
+            ).all()
+            db.delete(res_rows[-1])
+            db.commit()
+
+            with patch(
+                "app.services.evaluation_service.execute_agent_run",
+                new=AsyncMock(side_effect=AssertionError("Should not execute past deadline")),
+            ):
+                expired_run = await run_evaluation_suite(
+                    db,
+                    test_settings,
+                    req,
+                    existing_run_id=created_id,
+                    clock=_clock,
+                )
+            assert expired_run.status == "partial_failure"
+            assert expired_run.recovery_count == 2
+            assert expired_run.deadline_at is not None
+
+
+@pytest.mark.anyio
+async def test_judge_budget_exhaustion_and_expired_deadline_job_non_retryable(
+    client: TestClient,
+    test_settings: Settings,
+) -> None:
+    """Judge hitting suite budget halts next cases; expired suite deadline is non-retryable."""
+    from typing import Any, cast
+
+    from app.orchestration.handlers import handle_evaluation_execution
+    from app.orchestration.queue import claim_next_jobs, enqueue_job
+    from app.orchestration.schemas import JobSubmitRequest
+
+    if True:
+        ds = client.post(
+            "/api/v1/evaluations/datasets",
+            json={"name": "m52-judge-budget-ds"},
+        ).json()
+        for i in range(2):
+            client.post(
+                f"/api/v1/evaluations/datasets/{ds['id']}/cases",
+                json={"case_key": f"jb{i}", "input_prompt": f"Prompt {i}"},
+            )
+        agent_id = _register_agent(client, "m52-judge-budget-agent")
+
+        # Case 1 consumes 60 tokens of 60 -> 0 left for judge -> judge not called, Case 2 halted
+        run = client.post(
+            "/api/v1/evaluations/runs",
+            json={
+                "dataset_id": ds["id"],
+                "agent_id": agent_id,
+                "evaluator_config": {
+                    "suite_token_budget": 60,
+                    "judge": {
+                        "enabled": True,
+                        "model_provider": "test",
+                        "model_name": "test-model-v1",
+                    },
+                },
+            },
+        ).json()
+        assert run["status"] == "partial_failure"
+        assert run["results"][0]["details"]["judge"]["succeeded"] is False
+        assert "exhausted" in run["results"][0]["details"]["judge"]["error_message"].lower()
+        assert run["results"][1]["details"]["executed"] is False
+        assert run["results"][1]["failure_category"] == "budget_exceeded"
+
+        # Expired suite deadline in handle_evaluation_execution -> permanent_failure (non-retryable)
+        sf = cast(Any, client.app).state.session_factory
+        with sf() as db:
+            eval_run = EvaluationRun(
+                dataset_id=uuid.UUID(ds["id"]),
+                agent_id=uuid.UUID(agent_id),
+                status="timed_out",
+                dataset_version=1,
+                agent_snapshot={"id": agent_id},
+                evaluator_config={"suite_deadline_seconds": 10},
+                total_cases=2,
+                deadline_at=datetime.now(UTC) - timedelta(seconds=30),
+                error_message="Suite deadline of 10s exceeded.",
+            )
+            db.add(eval_run)
+            db.commit()
+            db.refresh(eval_run)
+
+            job, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="evaluation_execution",
+                    payload={"dataset_id": ds["id"], "agent_id": agent_id},
+                ),
+            )
+            claim_next_jobs(db, worker_id="w-expired-eval", limit=1)
+            job.result_reference = {"evaluation_run_id": str(eval_run.id)}
+            db.commit()
+            db.refresh(job)
+
+            outcome = await handle_evaluation_execution(db, test_settings, job)
+            assert outcome.succeeded is False
+            assert outcome.error_category == "permanent_failure"

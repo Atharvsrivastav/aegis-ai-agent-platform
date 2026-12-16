@@ -3,6 +3,7 @@
 import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -196,7 +197,18 @@ async def handle_evaluation_execution(
         return HandlerOutcome(succeeded=True, result_reference=result_ref)
 
     err_msg = eval_run.error_message or f"EvaluationRun ended with status '{eval_run.status}'."
-    if eval_run.status == "timed_out":
+    deadline_expired = False
+    if eval_run.deadline_at is not None:
+        dl = (
+            eval_run.deadline_at.replace(tzinfo=UTC)
+            if eval_run.deadline_at.tzinfo is None
+            else eval_run.deadline_at.astimezone(UTC)
+        )
+        deadline_expired = dl <= datetime.now(UTC)
+
+    if deadline_expired or "suite deadline" in err_msg.lower():
+        category = "permanent_failure"
+    elif eval_run.status == "timed_out":
         category = "provider_timeout"
     elif "budget" in err_msg.lower():
         category = "budget_exceeded"

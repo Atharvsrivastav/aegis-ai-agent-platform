@@ -123,7 +123,7 @@ Verify the endpoints:
 - `GET http://localhost:8000/ready` — Application and PostgreSQL readiness check
 - `GET http://localhost:8000/health/orchestration` — Overall orchestration health (PostgreSQL + active worker fleet)
 - `GET http://localhost:8000/docs` — Interactive OpenAPI documentation (enabled in non-production environments)
-- `POST http://localhost:8000/api/v1/jobs` — Submit durable background `agent_execution` or `evaluation_execution` jobs (`202 Accepted`)
+- `POST http://localhost:8000/api/v1/jobs` — Submit durable background `agent_execution` or `evaluation_execution` jobs (`202 Accepted`; resumed evaluations preserve their original `deadline_at` and `suite_token_budget`)
 
 ### 6. Run Tests
 

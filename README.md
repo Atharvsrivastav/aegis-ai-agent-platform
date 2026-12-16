@@ -111,10 +111,18 @@ cd backend
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
+### 6. Run the Durable Background Worker
+
+```bash
+cd backend
+uv run python -m app.orchestration.worker
+```
+
 Verify the endpoints:
 - `GET http://localhost:8000/health` — Service liveness information
 - `GET http://localhost:8000/ready` — Application and PostgreSQL readiness check
 - `GET http://localhost:8000/docs` — Interactive OpenAPI documentation (enabled in non-production environments)
+- `POST http://localhost:8000/api/v1/jobs` — Submit durable background `agent_execution` or `evaluation_execution` jobs (`202 Accepted`)
 
 ### 6. Run Tests
 

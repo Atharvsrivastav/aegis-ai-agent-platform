@@ -7,6 +7,7 @@ to execute these tests against a real PostgreSQL server.
 
 import contextlib
 import os
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -142,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0006_eval_result_unique"
+            assert version == "0007_durable_execution_jobs"
         finally:
             engine.dispose()
 
@@ -517,4 +518,118 @@ def test_postgres_evaluation_suite_and_immutability(
                     )
         finally:
             engine.dispose()
+        get_settings.cache_clear()
+
+
+def test_postgres_skip_locked_concurrent_claiming_and_fencing(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify PostgreSQL 16 FOR UPDATE SKIP LOCKED, idempotency, lease recovery, and fencing."""
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, datetime, timedelta
+
+    from app.db.session import create_session_factory
+    from app.orchestration.cancellation import request_job_cancellation
+    from app.orchestration.queue import claim_next_jobs, complete_job, enqueue_job
+    from app.orchestration.recovery import recover_expired_leases
+    from app.orchestration.retry import RetryPolicy
+    from app.orchestration.schemas import JobSubmitRequest
+
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", "pg-test-key")
+    get_settings.cache_clear()
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    created_ids: list[str] = []
+    try:
+        now = datetime.now(UTC)
+        idem_key = f"pg-idem-{uuid.uuid4()}"
+        with session_factory() as db:
+            j1, created1 = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "p1"},
+                    idempotency_key=idem_key,
+                ),
+                now=now,
+            )
+            j1_dup, created2 = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "p1"},
+                    idempotency_key=idem_key,
+                ),
+                now=now,
+            )
+            assert created1 is True
+            assert created2 is False
+            assert j1_dup.id == j1.id
+            created_ids.append(str(j1.id))
+
+            for idx in range(5):
+                j, _ = enqueue_job(
+                    db,
+                    JobSubmitRequest(
+                        job_type="agent_execution",
+                        payload={"agent_id": str(uuid.uuid4()), "prompt": f"batch-{idx}"},
+                    ),
+                    now=now,
+                )
+                created_ids.append(str(j.id))
+
+        # 4 concurrent workers claiming 2 jobs each -> 6 total jobs, 0 duplicates
+        def _worker_claim(wid: str) -> list[str]:
+            with session_factory() as wdb:
+                claimed = claim_next_jobs(
+                    wdb,
+                    worker_id=wid,
+                    limit=2,
+                    lease_duration_seconds=10,
+                    now=now,
+                )
+                return [str(c.id) for c in claimed]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            batches = list(pool.map(_worker_claim, ["pg-w1", "pg-w2", "pg-w3", "pg-w4"]))
+
+        claimed_all = [jid for batch in batches for jid in batch]
+        assert len(claimed_all) == 6
+        assert len(set(claimed_all)) == 6
+
+        # Lease expiration + recovery + stale worker fencing
+        with session_factory() as db:
+            target_cancel = uuid.UUID(claimed_all[0])
+            cancelled = request_job_cancellation(db, target_cancel, now=now)
+            assert cancelled.cancel_requested is True
+
+            recovered = recover_expired_leases(
+                db,
+                retry_policy=RetryPolicy(
+                    base_delay_seconds=1.0, max_delay_seconds=5.0, jitter_ratio=0.0
+                ),
+                now=now + timedelta(seconds=30),
+            )
+            assert len(recovered) == 6
+            for r_job in recovered:
+                assert (
+                    complete_job(
+                        db,
+                        job_id=r_job.id,
+                        worker_id="pg-w1",
+                        now=now + timedelta(seconds=31),
+                    )
+                    is False
+                )
+    finally:
+        with engine.begin() as conn:
+            for jid in created_ids:
+                conn.execute(
+                    text("DELETE FROM execution_jobs WHERE id = :jid"),
+                    {"jid": jid},
+                )
+        engine.dispose()
         get_settings.cache_clear()

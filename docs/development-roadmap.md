@@ -35,3 +35,7 @@
 ## Milestone 5: Web Console (Next.js)
 - Scaffold Next.js + TypeScript + Tailwind CSS + shadcn/ui frontend.
 - Build trace timeline viewer, cost analytics, and tool policy management views.
+
+## Milestone 5: Durable Agent Orchestration & Background Execution (Completed)
+- PostgreSQL-backed `ExecutionJob` queue (`0007_durable_execution_jobs`) with `FOR UPDATE SKIP LOCKED` claiming.
+- Standalone `DurableWorker` (`python -m app.orchestration.worker`) with bounded concurrency, lease heartbeats, expired-lease recovery, exponential backoff + jitter, dead-letter queue, cooperative cancellation, and `/api/v1/jobs` APIs.

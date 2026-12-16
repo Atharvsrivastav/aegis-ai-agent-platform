@@ -49,6 +49,16 @@ class Settings(BaseSettings):
     max_allowed_total_tokens: int = Field(default=16_384, ge=1, le=128_000)
     max_input_chars: int = Field(default=32_000, ge=100, le=200_000)
 
+    # Durable worker & retry configuration
+    worker_id: str | None = Field(default=None, min_length=1, max_length=128)
+    worker_poll_interval_seconds: float = Field(default=1.0, gt=0.0, le=60.0)
+    worker_max_concurrent_jobs: int = Field(default=4, ge=1, le=64)
+    worker_lease_duration_seconds: int = Field(default=60, ge=5, le=3600)
+    worker_heartbeat_interval_seconds: float = Field(default=15.0, gt=0.0, le=300.0)
+    worker_shutdown_grace_seconds: float = Field(default=30.0, gt=0.0, le=300.0)
+    job_retry_base_delay_seconds: float = Field(default=2.0, gt=0.0, le=300.0)
+    job_retry_max_delay_seconds: float = Field(default=60.0, gt=1.0, le=3600.0)
+
     @model_validator(mode="after")
     def validate_non_dev_database_url(self) -> Self:
         """Prevent staging/production deployments from using insecure defaults."""

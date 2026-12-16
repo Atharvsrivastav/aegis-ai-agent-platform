@@ -228,9 +228,20 @@ List paginated runs for a registered agent (`200 OK` or `404 Not Found` if `agen
 
 - **Strict Budget & Deadline Propagation**: Before every target agent and LLM-as-judge call, `run_evaluation_suite` computes remaining suite tokens (`suite_token_budget - cumulative_tokens`) and remaining monotonic wall-clock time (`suite_deadline_mono - time.perf_counter()`), passing them as `max_total_tokens_override` and `timeout_override_seconds`.
 - **Provider Limitations**: A timeout or `UsageLimits` passed to an external LLM provider cancels the local `asyncio.wait_for` wait and marks the run `timed_out`/`budget_exceeded`, but does not guarantee immediate remote cancellation of in-flight provider work, and a provider may still return usage exceeding a requested limit (which is recorded when available).
-- **Incremental Persistence & Stale-Run Recovery**: Each case commits its `EvaluationResult` and updated `EvaluationRun` counters immediately. Interrupted `running`/`pending` runs can be idempotently finalized via `POST /api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=300` (with `SELECT ... FOR UPDATE` locking). Automatic mid-provider-call resumption is deferred until durable background workers are introduced.
+- **Incremental Persistence & Stale-Run Recovery**: Each case commits its `EvaluationResult` and updated `EvaluationRun` counters immediately. Interrupted `running`/`pending` runs can be idempotently finalized via `POST /api/v1/evaluations/runs/{run_id}/recover?stale_after_seconds=300` (with `SELECT ... FOR UPDATE` locking).
 
-## 11. Testing Strategy
+## 11. Durable Job Orchestration (Milestone 5)
+
+- **API Endpoints** (all `X-API-Key` authenticated):
+  - `POST /api/v1/jobs` (`202 Accepted` with `job_id`, `status`, `status_url`, `created_at`; supports `idempotency_key`, `priority`, `max_attempts`, `scheduled_at`)
+  - `GET /api/v1/jobs/{job_id}`, `GET /api/v1/jobs` (paginated, filterable by `status`, `job_type`, `worker_id`)
+  - `POST /api/v1/jobs/{job_id}/cancel` (immediate for `queued`/`scheduled`/`retrying`, cooperative `cancel_requested` for `running`, idempotent for `cancelled`, `409` for terminal states)
+  - `POST /api/v1/jobs/{job_id}/retry` (re-enqueues `failed` or `dead_letter` jobs)
+  - `GET /api/v1/jobs/dead-letter`, `GET /api/v1/jobs/dead-letter/{job_id}`, `GET /api/v1/jobs/metrics`
+- **Worker Entrypoint & Config**: `uv run python -m app.orchestration.worker` configured via `WORKER_ID`, `WORKER_POLL_INTERVAL_SECONDS`, `WORKER_MAX_CONCURRENT_JOBS`, `WORKER_LEASE_DURATION_SECONDS`, `WORKER_HEARTBEAT_INTERVAL_SECONDS`, `WORKER_SHUTDOWN_GRACE_SECONDS`, `JOB_RETRY_BASE_DELAY_SECONDS`, `JOB_RETRY_MAX_DELAY_SECONDS`.
+- **Delivery & Idempotency Guarantees**: At-least-once job delivery with idempotent DB submission (`uq_execution_jobs_idempotency_key`) and fenced worker updates. External LLM calls are not guaranteed to be exactly-once across crash retries and may incur additional provider costs.
+
+## 12. Testing Strategy
 
 - Tests live in `backend/tests/`.
 - `GET /health` is tested for status code, required fields, and valid ISO-8601 UTC timestamp.

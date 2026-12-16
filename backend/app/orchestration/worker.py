@@ -1,0 +1,346 @@
+"""Standalone durable background worker for AEGIS ExecutionJobs."""
+
+import asyncio
+import contextlib
+import logging
+import os
+import signal
+import socket
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.db.session import create_db_engine, create_session_factory
+from app.orchestration.cancellation import finalize_cancelled_job
+from app.orchestration.handlers import HandlerOutcome, get_registered_handler
+from app.orchestration.models import ExecutionJob
+from app.orchestration.queue import (
+    claim_next_jobs,
+    complete_job,
+    fail_or_retry_job,
+    renew_lease,
+)
+from app.orchestration.recovery import recover_expired_leases
+from app.orchestration.retry import RetryPolicy, classify_exception
+
+logger = logging.getLogger(__name__)
+
+
+def _default_worker_id() -> str:
+    return f"worker-{socket.gethostname()}-{os.getpid()}"
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    """Configuration for a DurableWorker instance."""
+
+    worker_id: str = field(default_factory=_default_worker_id)
+    poll_interval_seconds: float = 1.0
+    max_concurrent_jobs: int = 4
+    lease_duration_seconds: int = 60
+    heartbeat_interval_seconds: float = 15.0
+    lease_recovery_interval_seconds: float = 30.0
+    shutdown_grace_seconds: float = 30.0
+    retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
+
+
+class DurableWorker:
+    """Asynchronous PostgreSQL-backed worker with leases, heartbeats, and graceful shutdown."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        settings: Settings,
+        config: WorkerConfig | None = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._settings = settings
+        self.config = config or WorkerConfig()
+        self._semaphore = asyncio.Semaphore(self.config.max_concurrent_jobs)
+        self._active_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        self._shutdown_event = asyncio.Event()
+        self._last_recovery_mono: float = 0.0
+
+    def request_shutdown(self) -> None:
+        """Signal the worker to stop claiming new jobs and drain active work."""
+        self._shutdown_event.set()
+
+    async def run_once(self) -> int:
+        """Run one recovery + claim cycle; returns number of jobs dispatched."""
+        now_mono = time.monotonic()
+        if (
+            self._last_recovery_mono == 0.0
+            or (now_mono - self._last_recovery_mono)
+            >= self.config.lease_recovery_interval_seconds
+        ):
+            self._last_recovery_mono = now_mono
+            with self._session_factory() as rec_db:
+                recovered = recover_expired_leases(
+                    rec_db,
+                    retry_policy=self.config.retry_policy,
+                )
+                if recovered:
+                    logger.warning(
+                        "Recovered %d expired job lease(s).",
+                        len(recovered),
+                    )
+
+        if self._shutdown_event.is_set():
+            return 0
+
+        available = self.config.max_concurrent_jobs - len(self._active_tasks)
+        if available <= 0:
+            return 0
+
+        with self._session_factory() as claim_db:
+            claimed = claim_next_jobs(
+                claim_db,
+                worker_id=self.config.worker_id,
+                limit=available,
+                lease_duration_seconds=self.config.lease_duration_seconds,
+            )
+
+        for job in claimed:
+            job_id = job.id
+            task = asyncio.create_task(self._execute_claimed_job(job))
+            self._active_tasks[job_id] = task
+
+            def _cleanup(_done_task: asyncio.Task[None], jid: uuid.UUID = job_id) -> None:
+                self._active_tasks.pop(jid, None)
+
+            task.add_done_callback(_cleanup)
+        return len(claimed)
+
+    async def _heartbeat_loop(
+        self,
+        job_id: uuid.UUID,
+        target_task: asyncio.Task[HandlerOutcome],
+        cancel_flag: dict[str, bool],
+    ) -> None:
+        """Periodically renew job lease and poll cooperative cancellation."""
+        while not target_task.done():
+            await asyncio.sleep(self.config.heartbeat_interval_seconds)
+            if target_task.done():
+                break
+            with self._session_factory() as hb_db:
+                lease_valid, cancel_requested = renew_lease(
+                    hb_db,
+                    job_id=job_id,
+                    worker_id=self.config.worker_id,
+                    lease_duration_seconds=self.config.lease_duration_seconds,
+                )
+            if not lease_valid:
+                logger.warning(
+                    "Worker '%s' lost lease on job '%s'; cancelling local execution.",
+                    self.config.worker_id,
+                    job_id,
+                )
+                cancel_flag["lease_lost"] = True
+                target_task.cancel()
+                return
+            if cancel_requested:
+                logger.info(
+                    "Cancellation requested for job '%s'; cancelling local task.",
+                    job_id,
+                )
+                cancel_flag["cancelled"] = True
+                target_task.cancel()
+                return
+
+    async def _execute_claimed_job(self, job: ExecutionJob) -> None:
+        """Execute a single claimed job inside an isolated DB session with lease renewal."""
+        async with self._semaphore:
+            handler = get_registered_handler(job.job_type)
+            if handler is None:
+                with self._session_factory() as err_db:
+                    fail_or_retry_job(
+                        err_db,
+                        job_id=job.id,
+                        worker_id=self.config.worker_id,
+                        error_category="permanent_failure",
+                        error_message=f"Unsupported job_type '{job.job_type}'.",
+                        retry_policy=self.config.retry_policy,
+                    )
+                return
+
+            cancel_flag = {"cancelled": False, "lease_lost": False}
+            with self._session_factory() as exec_db:
+                handler_task = asyncio.create_task(
+                    handler(exec_db, self._settings, job)
+                )
+                hb_task = asyncio.create_task(
+                    self._heartbeat_loop(job.id, handler_task, cancel_flag)
+                )
+                try:
+                    outcome = await handler_task
+                except asyncio.CancelledError:
+                    with self._session_factory() as cancel_db:
+                        if cancel_flag["lease_lost"]:
+                            return
+                        if cancel_flag["cancelled"]:
+                            finalize_cancelled_job(
+                                cancel_db,
+                                job_id=job.id,
+                                worker_id=self.config.worker_id,
+                            )
+                            return
+                        # Worker shutdown interrupted execution before completion
+                        fail_or_retry_job(
+                            cancel_db,
+                            job_id=job.id,
+                            worker_id=self.config.worker_id,
+                            error_category="worker_interrupted",
+                            error_message="Worker shutdown interrupted active job.",
+                            retry_policy=self.config.retry_policy,
+                        )
+                        return
+                except Exception as exc:
+                    category = classify_exception(exc)
+                    with self._session_factory() as err_db:
+                        fail_or_retry_job(
+                            err_db,
+                            job_id=job.id,
+                            worker_id=self.config.worker_id,
+                            error_category=category,
+                            error_message=(
+                                f"Job execution failed unexpectedly ({type(exc).__name__})."
+                            ),
+                            retry_policy=self.config.retry_policy,
+                        )
+                    return
+                finally:
+                    hb_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await hb_task
+
+            if cancel_flag["lease_lost"]:
+                return
+
+            with self._session_factory() as finish_db:
+                if cancel_flag["cancelled"]:
+                    finalize_cancelled_job(
+                        finish_db,
+                        job_id=job.id,
+                        worker_id=self.config.worker_id,
+                        result_reference=outcome.result_reference,
+                    )
+                    return
+
+                if outcome.succeeded:
+                    saved = complete_job(
+                        finish_db,
+                        job_id=job.id,
+                        worker_id=self.config.worker_id,
+                        result_reference=outcome.result_reference,
+                    )
+                    if not saved:
+                        logger.warning(
+                            "Worker '%s' skipped completion for job '%s' (ownership lost).",
+                            self.config.worker_id,
+                            job.id,
+                        )
+                else:
+                    fail_or_retry_job(
+                        finish_db,
+                        job_id=job.id,
+                        worker_id=self.config.worker_id,
+                        error_category=outcome.error_category or "permanent_failure",
+                        error_message=outcome.error_message or "Job execution failed.",
+                        retry_policy=self.config.retry_policy,
+                        result_reference=outcome.result_reference,
+                    )
+
+    async def run(self) -> None:
+        """Run the worker polling loop until shutdown is requested."""
+        logger.info(
+            "Starting DurableWorker '%s' (max_concurrent=%d, lease=%ds).",
+            self.config.worker_id,
+            self.config.max_concurrent_jobs,
+            self.config.lease_duration_seconds,
+        )
+        while not self._shutdown_event.is_set():
+            try:
+                dispatched = await self.run_once()
+            except Exception as exc:
+                logger.exception("Worker poll cycle failed (%s).", type(exc).__name__)
+                dispatched = 0
+
+            if self._shutdown_event.is_set():
+                break
+
+            if dispatched == 0:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._shutdown_event.wait(),
+                        timeout=self.config.poll_interval_seconds,
+                    )
+
+        await self.shutdown()
+
+    async def shutdown(self) -> None:
+        """Drain active tasks up to shutdown_grace_seconds, then cancel remaining."""
+        if not self._active_tasks:
+            return
+        pending = list(self._active_tasks.values())
+        logger.info(
+            "Worker '%s' draining %d active task(s) (grace=%ss).",
+            self.config.worker_id,
+            len(pending),
+            self.config.shutdown_grace_seconds,
+        )
+        done, still_running = await asyncio.wait(
+            pending,
+            timeout=self.config.shutdown_grace_seconds,
+        )
+        _ = done
+        if still_running:
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*still_running, return_exceptions=True)
+
+
+def _install_signal_handlers(worker: DurableWorker) -> None:
+    def _handle_sig(_signum: int, _frame: object) -> None:
+        worker.request_shutdown()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, _handle_sig)
+
+
+def main() -> None:
+    """CLI entrypoint: `uv run python -m app.orchestration.worker`."""
+    settings = get_settings()
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level, logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+    engine = create_db_engine(settings)
+    session_factory = create_session_factory(engine)
+    config = WorkerConfig(
+        worker_id=settings.worker_id or _default_worker_id(),
+        poll_interval_seconds=settings.worker_poll_interval_seconds,
+        max_concurrent_jobs=settings.worker_max_concurrent_jobs,
+        lease_duration_seconds=settings.worker_lease_duration_seconds,
+        heartbeat_interval_seconds=settings.worker_heartbeat_interval_seconds,
+        shutdown_grace_seconds=settings.worker_shutdown_grace_seconds,
+        retry_policy=RetryPolicy(
+            base_delay_seconds=settings.job_retry_base_delay_seconds,
+            max_delay_seconds=settings.job_retry_max_delay_seconds,
+        ),
+    )
+    worker = DurableWorker(session_factory, settings, config=config)
+    _install_signal_handlers(worker)
+    try:
+        asyncio.run(worker.run())
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()

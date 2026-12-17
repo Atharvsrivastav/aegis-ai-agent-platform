@@ -428,3 +428,37 @@ def test_security_audit_logs_events_isolation_immutability_and_redaction(
                 commit=True,
             )
         db.rollback()
+
+        # If rate-limit audit write fails after 429, enforce_route_rate_limit still blocks with 429
+        from fastapi import HTTPException
+
+        from app.api.rate_limit import enforce_route_rate_limit
+
+        rl_settings = _make_settings(rate_limit_jobs_max=1, rate_limit_jobs_window_seconds=60)
+        rl_org = uuid.uuid4()
+        rl_user = uuid.uuid4()
+        enforce_route_rate_limit(
+            db,
+            rl_settings,
+            endpoint_group="jobs",
+            organization_id=rl_org,
+            user_id=rl_user,
+        )
+        with (
+            patch(
+                "app.api.rate_limit._record_rate_limit_audit_isolated",
+                side_effect=OperationalError("stmt", {}, Exception("audit db error")),
+            ),
+            pytest.raises(HTTPException) as http_exc,
+        ):
+            enforce_route_rate_limit(
+                db,
+                rl_settings,
+                endpoint_group="jobs",
+                organization_id=rl_org,
+                user_id=rl_user,
+            )
+        assert http_exc.value.status_code == 429
+        assert http_exc.value.headers is not None
+        assert int(http_exc.value.headers["Retry-After"]) >= 1
+        assert "audit db error" not in str(http_exc.value.detail)

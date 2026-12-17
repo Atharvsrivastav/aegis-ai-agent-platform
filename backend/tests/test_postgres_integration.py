@@ -2101,3 +2101,179 @@ def test_postgres_concurrent_api_rate_limit_and_audit_isolation() -> None:
                 conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id})
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> None:
+    """Simulate M8.2 FORCE RLS on security_audit_logs and verify isolated audit_db context."""
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.api.rate_limit import enforce_route_rate_limit
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    role_name = f"aegis_rls_sim_{uuid.uuid4().hex[:8]}"
+    role_pw = "SimRlsPass!123"
+    org_a_id: uuid.UUID | None = None
+    org_b_id: uuid.UUID | None = None
+    sim_engine = None
+
+    try:
+        with admin_factory() as db:
+            org_a = Organization(
+                name="PG RLS Sim A",
+                slug=f"pg-rls-a-{uuid.uuid4().hex[:8]}",
+                status="active",
+            )
+            org_b = Organization(
+                name="PG RLS Sim B",
+                slug=f"pg-rls-b-{uuid.uuid4().hex[:8]}",
+                status="active",
+            )
+            db.add_all([org_a, org_b])
+            db.commit()
+            db.refresh(org_a)
+            db.refresh(org_b)
+            org_a_id = org_a.id
+            org_b_id = org_b.id
+
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(
+                    f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            conn.execute(
+                text(f"GRANT SELECT, INSERT, UPDATE ON api_rate_limits TO {role_name}")
+            )
+            conn.execute(
+                text(f"GRANT SELECT, INSERT ON security_audit_logs TO {role_name}")
+            )
+            conn.execute(text("ALTER TABLE security_audit_logs ENABLE ROW LEVEL SECURITY"))
+            conn.execute(text("ALTER TABLE security_audit_logs FORCE ROW LEVEL SECURITY"))
+            conn.execute(
+                text(
+                    "CREATE POLICY p_sim_audit_org ON security_audit_logs "
+                    "USING ("
+                    "  organization_id = CASE "
+                    "    WHEN current_setting('app.current_organization_id', true) "
+                    "      ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                    "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "
+                    "    THEN current_setting('app.current_organization_id', true)::uuid "
+                    "    ELSE NULL "
+                    "  END"
+                    ") "
+                    "WITH CHECK ("
+                    "  organization_id = CASE "
+                    "    WHEN current_setting('app.current_organization_id', true) "
+                    "      ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                    "[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' "
+                    "    THEN current_setting('app.current_organization_id', true)::uuid "
+                    "    ELSE NULL "
+                    "  END"
+                    ")"
+                )
+            )
+
+        # Build a pool_size=1 engine as the non-owner, NOBYPASSRLS role
+        from sqlalchemy.engine import make_url
+
+        parsed = make_url(POSTGRES_URL)
+        sim_url = parsed.set(username=role_name, password=role_pw).render_as_string(
+            hide_password=False
+        )
+        sim_engine = create_engine(sim_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+        sim_factory = create_session_factory(sim_engine)
+        sim_settings = admin_settings.model_copy(
+            update={
+                "rate_limit_jobs_max": 1,
+                "rate_limit_jobs_window_seconds": 60,
+            }
+        )
+
+        with sim_factory() as sim_db:
+            assert org_a_id is not None and org_b_id is not None
+            # Without app.current_organization_id set, direct INSERT fails WITH CHECK
+            with pytest.raises(ProgrammingError):
+                sim_db.execute(
+                    text(
+                        "INSERT INTO security_audit_logs "
+                        "(id, organization_id, event_type, safe_metadata, created_at) "
+                        "VALUES (:id, :oid, 'unscoped.test', '{}'::jsonb, now())"
+                    ),
+                    {"id": uuid.uuid4(), "oid": org_a_id},
+                )
+            sim_db.rollback()
+
+            # 1st request allowed; 2nd request hits 429 and isolated audit_db sets GUC & succeeds!
+            enforce_route_rate_limit(
+                sim_db,
+                sim_settings,
+                endpoint_group="jobs",
+                organization_id=org_a_id,
+                user_id=None,
+            )
+            with pytest.raises(HTTPException) as exc_info:
+                enforce_route_rate_limit(
+                    sim_db,
+                    sim_settings,
+                    endpoint_group="jobs",
+                    organization_id=org_a_id,
+                    user_id=None,
+                )
+            assert exc_info.value.status_code == 429
+
+            # Pooled connection reuse must NOT retain app.current_organization_id
+            guc_after = sim_db.execute(
+                text("SELECT current_setting('app.current_organization_id', true)")
+            ).scalar()
+            assert guc_after in (None, "")
+
+        # Verify audit row actually persisted for Org A
+        with admin_factory() as db:
+            count_a = int(
+                db.execute(
+                    text(
+                        "SELECT count(*) FROM security_audit_logs "
+                        "WHERE organization_id = :oid "
+                        "AND event_type = 'security.rate_limit_exceeded'"
+                    ),
+                    {"oid": org_a_id},
+                ).scalar_one()
+            )
+            assert count_a == 1
+    finally:
+        if sim_engine is not None:
+            sim_engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(text("DROP POLICY IF EXISTS p_sim_audit_org ON security_audit_logs"))
+            conn.execute(text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY"))
+            conn.execute(text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY"))
+            if org_a_id is not None:
+                conn.execute(
+                    text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                )
+                conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_a_id})
+            if org_b_id is not None:
+                conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id})
+            conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
+            conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
+            conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+        admin_engine.dispose()
+        get_settings.cache_clear()

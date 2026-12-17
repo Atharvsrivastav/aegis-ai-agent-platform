@@ -3043,9 +3043,7 @@ def test_postgres_m8_2a_concurrent_claim_single_owner() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -3779,9 +3777,7 @@ def test_postgres_m8_2a_concurrent_auth_during_revocation() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -4107,9 +4103,7 @@ def test_postgres_m8_2a_staged_partial_failure_and_retry() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -4326,11 +4320,11 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
             # Recover old role cleanup
             cleanup_revoked_pg_role(db, db_role=r_q1)
 
-        # 5. Failure during old-role privilege cleanup -> recover via cleanup_revoked_pg_role
+        # 5. Failure during Stage C privilege cleanup -> recover via cleanup_revoked_pg_role
         with (
             patch.object(
                 provision_mod,
-                "_revoke_pg_role_privileges",
+                "_finalize_pg_role_cleanup",
                 side_effect=RoleRevocationError("priv cleanup fail"),
             ),
             admin_factory() as db,
@@ -4400,9 +4394,7 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -4809,9 +4801,7 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -5003,9 +4993,7 @@ def test_postgres_m8_2a_exec_rotation_existing_session_blocked() -> None:
                         {"rn": rn},
                     ).scalar()
                     if exists:
-                        conn.execute(
-                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
-                        )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()

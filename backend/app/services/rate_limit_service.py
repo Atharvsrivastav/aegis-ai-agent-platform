@@ -8,7 +8,6 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import case, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -48,6 +47,7 @@ def _increment_bucket_postgres(
     new_expires_at: datetime,
 ) -> tuple[int, datetime]:
     """Atomically upsert and increment/reset a rate-limit bucket on PostgreSQL."""
+    table = ApiRateLimit.__table__
     stmt = pg_insert(ApiRateLimit).values(
         bucket_key=bucket_key,
         endpoint_group=endpoint_group,
@@ -58,7 +58,6 @@ def _increment_bucket_postgres(
         window_expires_at=new_expires_at,
         updated_at=now,
     )
-    table = ApiRateLimit.__table__
     expired = table.c.window_expires_at <= now
     upsert_stmt = stmt.on_conflict_do_update(
         index_elements=[table.c.bucket_key],
@@ -119,7 +118,8 @@ def _check_single_bucket(
     max_requests: int,
     window_seconds: int,
     now: datetime,
-) -> None:
+) -> int | None:
+    """Increment bucket in the caller's isolated transaction; return retry_after if exceeded."""
     bucket_key = _hash_bucket_key(raw_key)
     new_expires_at = now + timedelta(seconds=window_seconds)
     dialect = db.get_bind().dialect.name
@@ -143,14 +143,11 @@ def _check_single_bucket(
             now=now,
             new_expires_at=new_expires_at,
         )
-    db.commit()
 
     if count > max_requests:
         remaining = math.ceil((expires_at - now).total_seconds())
-        raise ApiRateLimitedError(
-            f"Rate limit exceeded for '{endpoint_group}'. Try again later.",
-            retry_after_seconds=max(1, remaining),
-        )
+        return max(1, remaining)
+    return None
 
 
 def _resolve_policy(settings: Settings, endpoint_group: str) -> tuple[int, int]:
@@ -186,7 +183,7 @@ def enforce_api_rate_limit(
     user_id: uuid.UUID | None,
     now: datetime | None = None,
 ) -> None:
-    """Enforce PostgreSQL-backed rate limits atomically; fail closed on storage errors."""
+    """Enforce rate limits in an isolated transaction; fail closed on storage errors."""
     if user_id is None and organization_id is None:
         raise RateLimitStorageError("Authenticated identity is required for API rate limiting.")
     if endpoint_group != "change_password" and organization_id is None:
@@ -195,41 +192,54 @@ def enforce_api_rate_limit(
     max_requests, window_seconds = _resolve_policy(settings, endpoint_group)
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
 
+    # Use an isolated Session bound to the same Engine so rate-limit commits never
+    # prematurely commit unrelated pending changes on the caller's request Session.
+    bind = db.get_bind()
+    retry_afters: list[int] = []
     try:
-        if organization_id is not None:
-            _check_single_bucket(
-                db,
-                raw_key=f"org:{organization_id}:{endpoint_group}",
-                endpoint_group=endpoint_group,
-                organization_id=organization_id,
-                user_id=None,
-                max_requests=max_requests,
-                window_seconds=window_seconds,
-                now=ref_now,
-            )
-        if user_id is not None:
-            user_scope = (
-                f"org:{organization_id}:user:{user_id}:{endpoint_group}"
-                if organization_id is not None
-                else f"user:{user_id}:{endpoint_group}"
-            )
-            _check_single_bucket(
-                db,
-                raw_key=user_scope,
-                endpoint_group=endpoint_group,
-                organization_id=organization_id,
-                user_id=user_id,
-                max_requests=max_requests,
-                window_seconds=window_seconds,
-                now=ref_now,
-            )
-    except ApiRateLimitedError:
-        raise
-    except (SQLAlchemyError, OSError) as exc:
-        db.rollback()
+        with Session(bind=bind, autoflush=False, autocommit=False, expire_on_commit=False) as rl_db:
+            if organization_id is not None:
+                org_retry = _check_single_bucket(
+                    rl_db,
+                    raw_key=f"org:{organization_id}:{endpoint_group}",
+                    endpoint_group=endpoint_group,
+                    organization_id=organization_id,
+                    user_id=None,
+                    max_requests=max_requests,
+                    window_seconds=window_seconds,
+                    now=ref_now,
+                )
+                if org_retry is not None:
+                    retry_afters.append(org_retry)
+            if user_id is not None:
+                user_scope = (
+                    f"org:{organization_id}:user:{user_id}:{endpoint_group}"
+                    if organization_id is not None
+                    else f"user:{user_id}:{endpoint_group}"
+                )
+                user_retry = _check_single_bucket(
+                    rl_db,
+                    raw_key=user_scope,
+                    endpoint_group=endpoint_group,
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    max_requests=max_requests,
+                    window_seconds=window_seconds,
+                    now=ref_now,
+                )
+                if user_retry is not None:
+                    retry_afters.append(user_retry)
+            rl_db.commit()
+    except Exception as exc:
         logger.warning(
             "rate_limit.storage_error endpoint_group=%s error=%s",
             endpoint_group,
             type(exc).__name__,
         )
         raise RateLimitStorageError("Rate limit enforcement unavailable.") from exc
+
+    if retry_afters:
+        raise ApiRateLimitedError(
+            f"Rate limit exceeded for '{endpoint_group}'. Try again later.",
+            retry_after_seconds=max(retry_afters),
+        )

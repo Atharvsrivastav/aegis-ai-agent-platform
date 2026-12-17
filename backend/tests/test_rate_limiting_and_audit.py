@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -239,19 +239,47 @@ def test_rate_limit_window_expiration_and_fail_closed_storage_error(
                 user_id=None,
             )
 
-        # Storage failure fails closed
-        with patch(
-            "app.services.rate_limit_service._increment_bucket_generic",
-            side_effect=OperationalError("stmt", {}, Exception("db down")),
-        ), pytest.raises(RateLimitStorageError):
-            enforce_api_rate_limit(
-                db,
-                settings,
-                endpoint_group="jobs",
-                organization_id=org_id,
-                user_id=user_id,
-                now=t0 + timedelta(seconds=40),
-            )
+        # Storage failure (DB error, timeout, unexpected error) fails closed without leaking details
+        for err in (
+            OperationalError("stmt", {}, Exception("sensitive-db-host:5432")),
+            TimeoutError("pg socket timeout"),
+            RuntimeError("unexpected driver failure"),
+        ):
+            with patch(
+                "app.services.rate_limit_service._increment_bucket_generic",
+                side_effect=err,
+            ), pytest.raises(RateLimitStorageError) as storage_exc:
+                enforce_api_rate_limit(
+                    db,
+                    settings,
+                    endpoint_group="jobs",
+                    organization_id=org_id,
+                    user_id=user_id,
+                    now=t0 + timedelta(seconds=40),
+                )
+            assert "sensitive-db-host" not in str(storage_exc.value)
+            assert "pg socket timeout" not in str(storage_exc.value)
+
+        # Rate-limit check must NOT commit unrelated pending changes on caller's Session
+        from app.models.identity import Organization
+
+        uncommitted_org = Organization(
+            name="Uncommitted Org",
+            slug=f"uncommitted-{uuid.uuid4().hex[:8]}",
+            status="active",
+        )
+        db.add(uncommitted_org)
+        enforce_api_rate_limit(
+            db,
+            settings,
+            endpoint_group="jobs",
+            organization_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            now=t0 + timedelta(seconds=40),
+        )
+        assert uncommitted_org in db.new
+        db.rollback()
+        assert db.scalar(select(Organization).where(Organization.id == uncommitted_org.id)) is None
 
 
 def test_security_audit_logs_events_isolation_immutability_and_redaction(
@@ -363,6 +391,19 @@ def test_security_audit_logs_events_isolation_immutability_and_redaction(
             db.flush()
         db.rollback()
 
+        # Bulk Core SQL UPDATE / DELETE via Session must also be blocked
+        with pytest.raises(AuditLogImmutableError):
+            db.execute(
+                update(SecurityAuditLog)
+                .where(SecurityAuditLog.id == first_log.id)
+                .values(event_type="bulk_tampered")
+            )
+        db.rollback()
+
+        with pytest.raises(AuditLogImmutableError):
+            db.execute(delete(SecurityAuditLog).where(SecurityAuditLog.id == first_log.id))
+        db.rollback()
+
         # Uncommitted audit event disappears on rollback
         org_tmp = uuid.UUID(str(data_a["active_organization_id"]))
         _, before_total = list_security_audit_logs(db, organization_id=org_tmp)
@@ -375,3 +416,15 @@ def test_security_audit_logs_events_isolation_immutability_and_redaction(
         db.rollback()
         _, after_total = list_security_audit_logs(db, organization_id=org_tmp)
         assert after_total == before_total
+
+        # Missing security_audit_logs table must fail visibly (no silent suppression)
+        db.execute(text("DROP TABLE security_audit_logs"))
+        db.commit()
+        with pytest.raises(OperationalError):
+            record_security_audit_event(
+                db,
+                organization_id=uuid.UUID(str(data_a["active_organization_id"])),
+                event_type="should.fail",
+                commit=True,
+            )
+        db.rollback()

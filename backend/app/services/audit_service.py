@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.logging import request_id_var
@@ -66,11 +66,8 @@ def record_security_audit_event(
     metadata: dict[str, Any] | None = None,
     request_id: str | None = None,
     commit: bool = False,
-) -> SecurityAuditLog | None:
+) -> SecurityAuditLog:
     """Append a tenant-scoped SecurityAuditLog record."""
-    bind = db.get_bind()
-    if bind is not None and not inspect(bind).has_table(SecurityAuditLog.__tablename__):
-        return None
     resolved_request_id = request_id if request_id is not None else request_id_var.get()
     entry = SecurityAuditLog(
         organization_id=organization_id,

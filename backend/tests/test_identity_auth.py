@@ -370,6 +370,9 @@ def test_bootstrap_cli_and_migration_0010_to_0011(
     finally:
         engine.dispose()
 
+    # Upgrade remaining migrations so SecurityAuditLog exists before bootstrap_main
+    command.upgrade(alembic_cfg, "head")
+
     # Bootstrap CLI succeeds once and rejects repeated bootstrap
     rc1 = bootstrap_main([
         "--org-name",

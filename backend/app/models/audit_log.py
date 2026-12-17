@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Uuid, event
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import Mapped, ORMExecuteState, Session, mapped_column
 
 from app.db.base import Base
 
@@ -86,3 +86,14 @@ def _prevent_audit_log_mutation(
     for obj in session.deleted:
         if isinstance(obj, SecurityAuditLog):
             raise AuditLogImmutableError("SecurityAuditLog records cannot be deleted.")
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _prevent_bulk_audit_log_mutation(execute_state: ORMExecuteState) -> None:
+    """Block bulk SQL UPDATE/DELETE statements on SecurityAuditLog via Session."""
+    if not (execute_state.is_update or execute_state.is_delete):
+        return
+    statement = execute_state.statement
+    table = getattr(statement, "table", None)
+    if table is not None and table.name == SecurityAuditLog.__tablename__:
+        raise AuditLogImmutableError("Bulk UPDATE/DELETE on SecurityAuditLog is forbidden.")

@@ -33,19 +33,23 @@ def enforce_route_rate_limit(
         )
     except ApiRateLimitedError as exc:
         if organization_id is not None:
-            record_security_audit_event(
-                db,
-                organization_id=organization_id,
-                actor_user_id=user_id,
-                event_type="security.rate_limit_exceeded",
-                resource_type="endpoint_group",
-                resource_id=endpoint_group,
-                metadata={
-                    "endpoint_group": endpoint_group,
-                    "retry_after_seconds": exc.retry_after_seconds,
-                },
-                commit=True,
-            )
+            bind = db.get_bind()
+            with Session(
+                bind=bind, autoflush=False, autocommit=False, expire_on_commit=False
+            ) as audit_db:
+                record_security_audit_event(
+                    audit_db,
+                    organization_id=organization_id,
+                    actor_user_id=user_id,
+                    event_type="security.rate_limit_exceeded",
+                    resource_type="endpoint_group",
+                    resource_id=endpoint_group,
+                    metadata={
+                        "endpoint_group": endpoint_group,
+                        "retry_after_seconds": exc.retry_after_seconds,
+                    },
+                    commit=True,
+                )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=str(exc),

@@ -144,15 +144,15 @@ Inspected `backend/app/orchestration/worker.py`:
 - `_execute_claimed_job_inner(job)` (`worker.py:198-315`) creates `exec_db` (`worker.py:214`) and passes it to `handler(exec_db, self._settings, job)`.
 - **Exact M8.2 Worker Role & Session Split:**
 
-| Session | Location in `worker.py` | Purpose | Required DB Role | Tenant Context (`set_config`) |
+| Session | Location in `worker.py` | Purpose | Required DB Role (Proposed M8.2) | Tenant Context (`set_config` / `session_user`) |
 | :--- | :--- | :--- | :--- | :--- |
-| `rec_db` | `run_once` (`103-112`) | `recover_expired_leases` | `aegis_queue` | None (queue maintenance) |
-| `hb_db` | `run_once` (`117-124`), `shutdown` (`364-365`), `_heartbeat_loop` (`161-167`) | Worker heartbeats & `renew_lease` | `aegis_queue` | None |
-| `claim_db` | `run_once` (`130-137`) | `claim_next_jobs` | `aegis_queue` | None |
-| `err_db` | `_execute_claimed_job_inner` (`202-210`, `246-256`) | `fail_or_retry_job` | `aegis_queue` | None |
-| `cancel_db` | `_execute_claimed_job_inner` (`224-243`) | `finalize_cancelled_job` / `fail_or_retry_job` | `aegis_queue` | None |
-| `finish_db` | `_execute_claimed_job_inner` (`266-315`) | `complete_job` / `fail_or_retry_job` / `finalize_cancelled_job` | `aegis_queue` | None |
-| **`exec_db`** | `_execute_claimed_job_inner` (`214-222`) | `handler(exec_db, self._settings, job)` (agent/eval execution + `update_job_result_reference`) | **`aegis_app`** | **Set `exec_db.info["organization_id"] = str(job.organization_id)` (and `set_config` if `in_transaction()`) immediately inside `with` before `asyncio.create_task(handler(...))`; clear on exit** |
+| **`rec_db`** | `run_once` (`103-112`) | `recover_expired_leases` | **`aegis_reaper`** (separate control-plane recovery identity; **never** granted to ordinary workers) | None (returns job IDs/counts only; never reads `payload`) |
+| `hb_db` | `run_once` (`117-124`), `shutdown` (`364-365`), `_heartbeat_loop` (`161-167`) | Worker heartbeats & `renew_lease` | `aegis_queue` (Model 1) / `aegis_worker_<id>` (Model 2) / `aegis_tenant_worker_<org>` (Model 3) | Verified via `session_user` + `lease_token_hash` in Model 2/3 |
+| `claim_db` | `run_once` (`130-137`) | `claim_next_jobs` | `aegis_queue` (Model 1) / `aegis_worker_<id>` (Model 2) / `aegis_tenant_worker_<org>` (Model 3) | Scoped via `worker_organization_scopes` in Model 2/3 |
+| `err_db` | `_execute_claimed_job_inner` (`202-210`, `246-256`) | `fail_or_retry_job` | `aegis_queue` (Model 1) / `aegis_worker_<id>` (Model 2) / `aegis_tenant_worker_<org>` (Model 3) | Verified via `session_user` + `lease_token_hash` in Model 2/3 |
+| `cancel_db` | `_execute_claimed_job_inner` (`224-243`) | `finalize_cancelled_job` / `fail_or_retry_job` | `aegis_queue` (Model 1) / `aegis_worker_<id>` (Model 2) / `aegis_tenant_worker_<org>` (Model 3) | Verified via `session_user` + `lease_token_hash` in Model 2/3 |
+| `finish_db` | `_execute_claimed_job_inner` (`266-315`) | `complete_job` / `fail_or_retry_job` / `finalize_cancelled_job` | `aegis_queue` (Model 1) / `aegis_worker_<id>` (Model 2) / `aegis_tenant_worker_<org>` (Model 3) | Verified via `session_user` + `lease_token_hash` in Model 2/3 |
+| **`exec_db`** | `_execute_claimed_job_inner` (`214-222`) | `handler(exec_db, self._settings, job)` (agent/eval execution + `update_job_result_reference`) | **`aegis_app`** (Model 1 baseline only — accidental omission defense) / **`aegis_worker_exec_<id>`** (Model 2) / **`aegis_tenant_exec_<org>`** (Model 3) | **Set `exec_db.info["organization_id"] = str(job.organization_id)` (and `set_config` if `in_transaction()`) immediately inside `with` before `asyncio.create_task(handler(...))`; Model 2/3 RLS also binds `session_user` so GUC changes cannot escape scope; clear on exit** |
 
 ### 7.3 `aegis_queue` Privilege Review & Reassessment of `SECURITY DEFINER` Claims
 `ExecutionJob.payload` (`backend/app/orchestration/models.py:82-86`, JSONB) stores customer prompts, `context`, `agent_id`, `dataset_id`, and `evaluator_config`. Removing direct `execution_jobs` table grants from `aegis_queue` in favor of `SECURITY DEFINER` functions (`SET search_path = pg_catalog, public`, `REVOKE ALL FROM PUBLIC`) prevents direct `SELECT * FROM execution_jobs`, **but does NOT by itself prevent a compromised worker from enumerating payloads across organizations**:
@@ -183,6 +183,12 @@ To address both queue-side spoofing and `exec_db` `set_config` bypass under a co
    - **With `pgcrypto` (`CREATE EXTENSION IF NOT EXISTS pgcrypto;`):** Generate a 256-bit opaque token via `encode(gen_random_bytes(32), 'hex')` inside `aegis_claim_next_jobs`, and store its SHA-256 digest via PostgreSQL 16 built-in `pg_catalog.sha256(convert_to(v_lease_token, 'UTF8'))` (or `pgcrypto` `digest(convert_to(v_token, 'UTF8'), 'sha256')`) in `execution_jobs.lease_token_hash BYTEA`.
    - **Without `pgcrypto` (PG 16 built-ins only):** Concatenate `replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '')` (244 bits of CSPRNG entropy) and hash with built-in `pg_catalog.sha256(...)`.
    - Every lease mutation (`renew_lease`, `complete_job`, `fail_or_retry_job`, `finalize_cancelled_job`, `update_job_result_ref`) derives `v_worker_id` from `session_user` and verifies `id = p_job_id AND worker_id = v_worker_id AND status = 'running' AND lease_token_hash = pg_catalog.sha256(convert_to(p_lease_token, 'UTF8'))`.
+6. **Model 3 End-to-End Specification (Dedicated Per-Tenant Worker Pools — Proposed High-Isolation Option):**
+   - **Tenant-specific queue claim authorization:** Each tenant worker pool connects with a dedicated queue login (`aegis_tenant_worker_<org>`), mapped in `worker_principals` and `worker_organization_scopes` to **exactly one** `organization_id`. `aegis_claim_next_jobs` derives the worker identity from `session_user` and claims only jobs for that single `organization_id`.
+   - **Tenant-specific execution DB identity:** `exec_db` connects with a dedicated execution login (`aegis_tenant_exec_<org>`), mapped in `tenant_db_principals` to that single `organization_id`.
+   - **No cross-tenant payload retrieval through queue functions:** Because `aegis_tenant_worker_<org>` has zero direct table grants and `aegis_claim_next_jobs` filters by `worker_organization_scopes` via `session_user`, even a fully compromised worker cannot retrieve `ExecutionJob.payload` for any other tenant.
+   - **No cross-tenant domain access through execution sessions:** Because `exec_db` RLS binds directly to `tenant_db_principals` via `session_user` (Option 4B), changing `app.current_organization_id` via `set_config` grants zero access to any other tenant's domain tables.
+   - **Isolated control-plane recovery:** `aegis_recover_expired_leases` (`rec_db`) is never granted to `aegis_tenant_worker_<org>` or `aegis_tenant_exec_<org>`; it runs exclusively under the separate **`aegis_reaper`** control-plane identity.
 
 ### 7.5 11-Table RLS Policy Verification (`USING` + `WITH CHECK`)
 - **Context Expression (Fail-Closed):**

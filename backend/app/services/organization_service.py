@@ -100,6 +100,13 @@ def add_organization_member(
     if role == "owner" and Permission.ORG_ADMIN not in org_ctx.permissions:
         raise MembershipForbiddenError("Only an organization Owner can assign the owner role.")
 
+    # Consistent lock ordering: Organization row first, then membership lookup/mutation.
+    org_stmt = select(Organization).where(Organization.id == org_ctx.organization_id)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        org_stmt = org_stmt.with_for_update()
+    if db.scalar(org_stmt) is None:
+        raise OrganizationNotFoundError(f"Organization '{org_ctx.organization_id}' not found.")
+
     normalized_email = email.strip().lower()
     target_user = db.scalar(
         select(User).where(

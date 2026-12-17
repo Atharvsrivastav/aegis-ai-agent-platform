@@ -13,6 +13,12 @@ from dataclasses import dataclass, field
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
+from app.core.logging import (
+    configure_logging,
+    job_id_var,
+    organization_id_var,
+    worker_id_var,
+)
 from app.db.session import (
     check_database_connection,
     create_db_engine,
@@ -179,6 +185,17 @@ class DurableWorker:
 
     async def _execute_claimed_job(self, job: ExecutionJob) -> None:
         """Execute a single claimed job inside an isolated DB session with lease renewal."""
+        w_tok = worker_id_var.set(self.config.worker_id)
+        j_tok = job_id_var.set(str(job.id))
+        o_tok = organization_id_var.set(str(job.organization_id))
+        try:
+            await self._execute_claimed_job_inner(job)
+        finally:
+            organization_id_var.reset(o_tok)
+            job_id_var.reset(j_tok)
+            worker_id_var.reset(w_tok)
+
+    async def _execute_claimed_job_inner(self, job: ExecutionJob) -> None:
         async with self._semaphore:
             handler = get_registered_handler(job.job_type)
             if handler is None:
@@ -362,10 +379,7 @@ def _install_signal_handlers(worker: DurableWorker) -> None:
 def main() -> None:
     """CLI entrypoint: `uv run python -m app.orchestration.worker`."""
     settings = get_settings()
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    configure_logging(settings)
     engine = create_db_engine(settings)
     if not check_database_connection(engine):
         engine.dispose()

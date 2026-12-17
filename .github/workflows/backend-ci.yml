@@ -5,11 +5,14 @@ on:
     branches: [main, master]
     paths:
       - "backend/**"
+      - "docker-compose*.yml"
       - ".github/workflows/backend-ci.yml"
   pull_request:
     branches: [main, master]
     paths:
       - "backend/**"
+      - "frontend/**"
+      - "docker-compose*.yml"
       - ".github/workflows/backend-ci.yml"
 
 jobs:
@@ -73,3 +76,95 @@ jobs:
 
       - name: Run PostgreSQL integration tests (must not skip)
         run: uv run --no-sync pytest -v -m postgres
+
+  docker-and-ops:
+    name: Docker Build, Compose Validation, Health & PG Restore Drill
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose configurations
+        env:
+          POSTGRES_PASSWORD: ci_compose_password
+          API_KEY: ci_compose_api_key
+          AEGIS_CONSOLE_ACCESS_SECRET: ci_compose_console_secret
+        run: |
+          docker compose -f docker-compose.yml config > /dev/null
+          docker compose -f docker-compose.prod.yml config > /dev/null
+
+      - name: Build backend & frontend production Docker images
+        run: |
+          docker build -t aegis-backend:ci ./backend
+          docker build -t aegis-frontend:ci ./frontend
+
+      - name: Verify non-root runtime users
+        run: |
+          test "$(docker run --rm --entrypoint id aegis-backend:ci -u)" != "0"
+          test "$(docker run --rm --entrypoint id aegis-frontend:ci -u)" != "0"
+
+      - name: Container startup, health checks, and PostgreSQL backup/restore drill
+        run: |
+          set -euo pipefail
+          docker network create aegis_ci_net
+          cleanup() {
+            docker rm -f aegis_ci_fe aegis_ci_worker aegis_ci_api aegis_ci_pg 2>/dev/null || true
+            docker network rm aegis_ci_net 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          docker run -d --name aegis_ci_pg --network aegis_ci_net \
+            -e POSTGRES_USER=aegis -e POSTGRES_PASSWORD=ci_pg_pw -e POSTGRES_DB=aegis \
+            mirror.gcr.io/library/postgres:16-alpine
+
+          for i in $(seq 1 20); do
+            if docker exec aegis_ci_pg pg_isready -U aegis -d aegis >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          DB_URL="postgresql+psycopg://aegis:ci_pg_pw@aegis_ci_pg:5432/aegis"
+
+          # Controlled one-shot migration
+          docker run --rm --network aegis_ci_net \
+            -e ENVIRONMENT=production -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key \
+            aegis-backend:ci sh -c "alembic upgrade head && alembic check"
+
+          # Start API, Worker, and Frontend
+          docker run -d --name aegis_ci_api --network aegis_ci_net -p 18000:8000 \
+            -e ENVIRONMENT=production -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key \
+            aegis-backend:ci
+
+          docker run -d --name aegis_ci_worker --network aegis_ci_net \
+            -e ENVIRONMENT=production -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key \
+            aegis-backend:ci python -m app.orchestration.worker
+
+          docker run -d --name aegis_ci_fe --network aegis_ci_net -p 13000:3000 \
+            -e NODE_ENV=production -e AEGIS_BACKEND_URL=http://aegis_ci_api:8000 \
+            -e AEGIS_API_KEY=ci_api_key -e AEGIS_CONSOLE_ACCESS_SECRET=ci_console_secret \
+            -e AEGIS_ENVIRONMENT=production -e AEGIS_COOKIE_SECURE=false \
+            aegis-frontend:ci
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18000/ready >/dev/null && \
+               curl -fsS http://127.0.0.1:18000/health/orchestration >/dev/null && \
+               curl -fsS http://127.0.0.1:13000/login >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:18000/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:18000/ready | grep -q '"status":"ready"'
+          curl -fsS http://127.0.0.1:18000/health/orchestration | grep -q '"status":"healthy"'
+          curl -fsS -o /dev/null -w "%{http_code}" http://127.0.0.1:13000/login | grep -q "200"
+
+          # Backup & Restore Drill into separate temporary database
+          docker exec aegis_ci_pg pg_dump -U aegis -d aegis -Fc > /tmp/aegis_drill.dump
+          docker exec -i aegis_ci_pg pg_restore --list < /tmp/aegis_drill.dump > /dev/null
+          docker exec aegis_ci_pg createdb -U aegis aegis_restore_drill
+          docker exec -i aegis_ci_pg pg_restore -U aegis -d aegis_restore_drill --no-owner --no-privileges < /tmp/aegis_drill.dump
+          REV=$(docker exec aegis_ci_pg psql -U aegis -d aegis_restore_drill -tAc "SELECT version_num FROM alembic_version;")
+          test "$REV" = "0012_tenant_resource_isolation"
+          docker exec aegis_ci_pg dropdb -U aegis aegis_restore_drill

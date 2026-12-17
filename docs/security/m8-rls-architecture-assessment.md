@@ -169,13 +169,42 @@ Inspected `backend/app/orchestration/worker.py`:
 ### 7.4 Proposed Worker Identity, `exec_db` Scoping, Reaper Separation & Lease Tokens
 To address both queue-side spoofing and `exec_db` `set_config` bypass under a compromised worker:
 1. **Database-Verifiable Worker Identity (`session_user`):** Each worker instance (or dedicated tenant pool) uses **separate, non-interchangeable** PostgreSQL login roles for queue operations (`aegis_worker_<id>`) versus domain execution (`aegis_worker_exec_<id>`). A shared database login **cannot** distinguish individual worker processes.
-2. **Database-Controlled Mapping & Scope Tables (Non-Writable by Workers):**
-   - `worker_principals(db_role TEXT PRIMARY KEY, worker_id TEXT NOT NULL, role_kind TEXT NOT NULL CHECK (role_kind IN ('queue', 'execution')), status TEXT NOT NULL, UNIQUE (worker_id, role_kind))`
-   - `worker_organization_scopes(worker_id TEXT NOT NULL, organization_id UUID REFERENCES organizations(id), PRIMARY KEY (worker_id, organization_id))`
-   - For Model 3 (dedicated per-tenant execution): `tenant_db_principals(db_role TEXT PRIMARY KEY, organization_id UUID UNIQUE NOT NULL)`.
+2. **Canonical Worker Registry, Principals & Scope Tables (Proposed M8.2 Schema — Non-Writable by Workers):**
+   `worker_principals` is **not** the canonical worker registry because each worker has up to two principal rows (`queue` and `execution`). Instead, a canonical `workers` table owns worker identity and lifecycle:
+   ```sql
+   workers (
+       worker_id TEXT PRIMARY KEY,
+       status TEXT NOT NULL,
+       created_at TIMESTAMPTZ NOT NULL,
+       updated_at TIMESTAMPTZ NOT NULL
+   )
+
+   worker_principals (
+       db_role TEXT PRIMARY KEY,
+       worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE RESTRICT,
+       role_kind TEXT NOT NULL
+           CHECK (role_kind IN ('queue', 'execution')),
+       status TEXT NOT NULL,
+       UNIQUE (worker_id, role_kind)
+   )
+
+   worker_organization_scopes (
+       worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE RESTRICT,
+       organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT,
+       PRIMARY KEY (worker_id, organization_id)
+   )
+   ```
+   - For Model 3 (dedicated per-tenant execution): `tenant_db_principals(db_role TEXT PRIMARY KEY, organization_id UUID UNIQUE NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT)`.
+   - **Lifecycle & Referential-Integrity Rules:**
+     - **Canonical creation order:** Every worker must exist in `workers` before its `'queue'` or `'execution'` principal or `worker_organization_scopes` rows can be inserted (`FOREIGN KEY` enforcement).
+     - **At most one principal per kind:** `UNIQUE (worker_id, role_kind)` ensures each canonical worker has at most one `'queue'` (`aegis_worker_<id>`) and one `'execution'` (`aegis_worker_exec_<id>`) principal, both referencing the same `workers.worker_id`.
+     - **Canonical scope ownership:** Organization scopes belong to `workers.worker_id`, not individual `worker_principals` rows; a worker cannot access organizations absent from `worker_organization_scopes`.
+     - **Fail-closed inactive worker check:** Both queue functions and `exec_db` RLS check `w.status = 'active' AND p.status = 'active'`. An inactive `workers` row fails authorization for **both** `'queue'` and `'execution'` identities even if `worker_principals.status` remains `'active'`.
+     - **Deactivation & lease revocation:** Deactivating a worker (`workers.status != 'active'`) prevents new claims (`aegis_claim_next_jobs`), blocks domain execution (`exec_db` RLS returns `NULL` -> `0` rows), blocks lease renewal/completion, and invalidates existing leases (clearing `lease_token_hash` / marking active jobs recoverable by `aegis_reaper`).
+     - **Safe deletion (`ON DELETE RESTRICT` & soft deactivation preferred):** Foreign keys use `ON DELETE RESTRICT` so removing a worker cannot leave orphaned `worker_principals` or `worker_organization_scopes` rows. **Soft deactivation** (`workers.status = 'disabled'` / `'decommissioned'`) is preferred over `DELETE FROM workers` to preserve `execution_jobs.worker_id` audit history.
    - **Non-interchangeability:** `aegis_worker_<id>` (`role_kind = 'queue'`) has `EXECUTE` on worker queue functions only and **zero** grants on domain tables; `aegis_worker_exec_<id>` (`role_kind = 'execution'`) has domain-table grants under `FORCE RLS` and **zero `EXECUTE` grants** on queue claim/lease functions.
 3. **Stronger `exec_db` Tenant Validation (Cannot Be Bypassed by Changing a Custom GUC):**
-   - **Option 4A (Per-worker `exec_db` role + DB-scoped RLS — Model 2):** `exec_db` connects as **`aegis_worker_exec_<id>`** (never `aegis_worker_<id>` and never shared `aegis_app`). The RLS policy evaluates `app.current_organization_id` **only if** `EXISTS (SELECT 1 FROM worker_principals p JOIN worker_organization_scopes s ON s.worker_id = p.worker_id WHERE p.db_role = session_user AND p.role_kind = 'execution' AND p.status = 'active' AND s.organization_id = <guc_uuid>)`. Calling `set_config` with an ungranted org UUID returns `NULL` -> `0` rows. (Queue functions independently verify `p.db_role = session_user AND p.role_kind = 'queue' AND p.status = 'active'` for `aegis_worker_<id>`.)
+   - **Option 4A (Per-worker `exec_db` role + DB-scoped RLS — Model 2):** `exec_db` connects as **`aegis_worker_exec_<id>`** (never `aegis_worker_<id>` and never shared `aegis_app`). The RLS policy evaluates `app.current_organization_id` **only if** `EXISTS (SELECT 1 FROM workers w JOIN worker_principals p ON p.worker_id = w.worker_id JOIN worker_organization_scopes s ON s.worker_id = w.worker_id WHERE p.db_role = session_user AND p.role_kind = 'execution' AND w.status = 'active' AND p.status = 'active' AND s.organization_id = <guc_uuid>)`. Calling `set_config` with an ungranted org UUID returns `NULL` -> `0` rows. (Queue functions independently verify `w.status = 'active' AND p.db_role = session_user AND p.role_kind = 'queue' AND p.status = 'active'` for `aegis_worker_<id>`.)
    - **Option 4B (Per-tenant `exec_db` role — Model 3, Strongest):** `exec_db` connects as **`aegis_tenant_exec_<org>`**, and the RLS policy binds directly to `SELECT organization_id FROM tenant_db_principals WHERE db_role = session_user` with **no reliance on a mutable custom GUC**. Changing `app.current_organization_id` has zero effect.
 4. **Privileged Recovery Separation (`aegis_reaper` vs Ordinary Workers):**
    - Ordinary worker roles (`aegis_queue` / `aegis_worker_*`) may **only** execute claim, heartbeat, result-ref, complete, fail/retry, and cancel functions; they must have **zero `EXECUTE` privilege** on `aegis_recover_expired_leases`.
@@ -190,6 +219,12 @@ To address both queue-side spoofing and `exec_db` `set_config` bypass under a co
    - **No cross-tenant payload retrieval through queue functions:** Because `aegis_tenant_worker_<org>` has zero direct table grants and `aegis_claim_next_jobs` filters by `worker_organization_scopes` via `session_user`, even a fully compromised worker cannot retrieve `ExecutionJob.payload` for any other tenant.
    - **No cross-tenant domain access through execution sessions:** Because `exec_db` RLS binds directly to `tenant_db_principals` via `session_user` (Option 4B), changing `app.current_organization_id` via `set_config` grants zero access to any other tenant's domain tables.
    - **Isolated control-plane recovery:** `aegis_recover_expired_leases` (`rec_db`) is never granted to `aegis_tenant_worker_<org>` or `aegis_tenant_exec_<org>`; it runs exclusively under the separate **`aegis_reaper`** control-plane identity.
+7. **Concurrency, Revocation Edge Cases & Unresolved Design Decisions:**
+   - **Concurrent worker deactivation and job claiming:** `aegis_claim_next_jobs` should lock the canonical `workers` row (`SELECT ... FROM workers WHERE worker_id = v_worker_id FOR SHARE`) while admin deactivation acquires `FOR UPDATE`, ensuring a worker deactivated concurrently cannot claim a new job.
+   - **Revocation while holding active leases:** Deactivating `workers.status` immediately blocks `aegis_renew_lease` / `complete_job` / `fail_or_retry_job` (which verify `w.status = 'active'`). **Unresolved decision:** whether deactivation should synchronously clear `lease_token_hash` and expire `lease_expires_at = now()` on that worker's `running` jobs for immediate `aegis_reaper` recovery, or let the existing lease TTL expire.
+   - **Queue vs. execution principal status drift:** Checking `w.status = 'active' AND p.status = 'active'` in both queue functions and `exec_db` RLS ensures neither stale `'active'` principal row can bypass canonical worker deactivation, and disabling a single principal fails closed for that role kind.
+   - **Organization scope removal while jobs are running:** Removing a row from `worker_organization_scopes` immediately blocks subsequent `exec_db` queries (RLS evaluates to `NULL` -> `0` rows) and future `aegis_claim_next_jobs` calls. **Unresolved decision:** whether an in-flight `exec_db` transaction already past its last statement before `COMMIT` should be aborted via `pg_terminate_backend()` or allowed to fail on its next statement/lease renewal.
+   - **Stale DB credentials on already-open pooled connections:** Because PostgreSQL evaluates `session_user` + `workers.status` on every `SECURITY DEFINER` call and RLS check, an already-open session fails closed on its next query even before the TCP connection closes; **unresolved decision:** whether admin deactivation should also issue `ALTER ROLE ... NOLOGIN` and `pg_terminate_backend()` to terminate idle/in-flight sessions immediately.
 
 ### 7.5 11-Table RLS Policy Verification (`USING` + `WITH CHECK`)
 - **Context Expression (Fail-Closed):**

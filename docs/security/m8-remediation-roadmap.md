@@ -13,7 +13,7 @@
 - **AEGIS-SEC-08 (Medium):** Forward backend `Retry-After` header in `frontend/src/app/api/auth/login/route.ts:96-100`.
 
 ### M8.2 — Database-Level Tenant Isolation (PostgreSQL RLS)
-- **AEGIS-SEC-01 (Medium):** Implement transaction-local `SET LOCAL app.current_organization_id` (`after_begin` hook on `Session.info["organization_id"]`) with `FORCE ROW LEVEL SECURITY` on all **11** domain tables (`8` top-level + `3` child), using a dedicated non-owner `aegis_app` role for API & worker execution sessions and a strictly table-restricted `aegis_queue` role (or `SECURITY DEFINER` functions) for `SKIP LOCKED` queue claiming/recovery (per `docs/security/m8-rls-architecture-assessment.md`).
+- **AEGIS-SEC-01 (Medium):** Implement transaction-local `SET LOCAL app.current_organization_id` (explicit `set_config` on the active transaction in `require_active_organization` / `_execute_claimed_job` + `after_begin` hook on `Session.info["organization_id"]`) with `FORCE ROW LEVEL SECURITY` (`USING` + `WITH CHECK` + fail-closed UUID regex guard) on all **11** domain tables (`8` top-level + `3` child), using a dedicated non-owner `aegis_app` role for API & worker execution sessions and `SECURITY DEFINER` queue functions (zero direct `execution_jobs` grants) for `aegis_queue` (per `docs/security/m8-rls-architecture-assessment.md` Section 7).
 
 ### M8.3 — Web Security Headers, Secret Rotation & Hygiene
 - **AEGIS-SEC-06 (Medium):** Add `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` in `frontend/next.config.ts` and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on FastAPI `/api/v1/*`.

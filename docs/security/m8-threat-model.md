@@ -47,3 +47,10 @@
 | **Denial of Service** | Flood `/api/v1/agents/runs` or `/jobs` to drain LLM budget / DB pool | Malicious Customer | `max_concurrent_jobs_per_org` + token budgets | No HTTP rate limiting on execution/evaluation/job endpoints | AEGIS-SEC-02 (High) |
 | **Elevation of Privilege** | `admin` promotes self to `owner`; `viewer` calls `POST /agents` | Malicious Member | `require_permission` + `ORG_ADMIN` check in `organization_service` | Missing CSP/security headers on frontend | AEGIS-SEC-06 (Medium) |
 | **Elevation of Privilege** | Prompt injection triggers unauthorized tool or judge tool call | Malicious Agent Input / Compromised LLM | `ToolGuard` default-deny, 4 safe tools, judge `tools=[]` | No critical code path found; theoretical prompt-exfiltration if secrets placed in context | — |
+
+---
+
+## 4. Final Independent Review — Transaction Initialization and Queue Privileges
+
+- **First-Transaction RLS Initialization (`TB3`):** Because `require_verified_user_session` shares `get_db`'s `Session` and begins a transaction during `verify_user_session`, M8.2 must explicitly execute `set_config('app.current_organization_id', :org_id, true)` when `db.in_transaction()` is `True` (plus `after_begin` for subsequent transactions) rather than relying solely on `after_begin`.
+- **Queue `ExecutionJob.payload` Exposure (`TB4`):** `aegis_queue` must not receive direct `SELECT`/`UPDATE` grants on `execution_jobs`; instead, queue claiming, lease renewal, recovery, and completion must run through narrowly scoped `SECURITY DEFINER` functions with `worker_id` fencing and immutable `organization_id`/`payload` (see `m8-rls-architecture-assessment.md` Section 7).

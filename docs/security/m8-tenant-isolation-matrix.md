@@ -20,7 +20,7 @@ AEGIS separates **8 top-level tenant-owned tables** (direct `organization_id` co
 | `evaluation_cases` | **Inherited** (`dataset_id` -> `evaluation_datasets`) | `(dataset_id, case_key)` | Parent dataset ownership checked before case read/mutate | Loaded from verified dataset | Yes (`EXISTS` join) |
 | `evaluation_runs` | Direct (`organization_id`) | PK `id` | Scoped by `organization_id`; dataset + agent org verified | Verified on resumption in `handle_evaluation_execution` | Yes (`aegis_app`) |
 | `evaluation_results` | **Inherited** (`evaluation_run_id` -> `evaluation_runs`) | `(evaluation_run_id, case_id)` | Loaded via scoped `EvaluationRun` | Persisted under verified `EvaluationRun` | Yes (`EXISTS` join) |
-| `execution_jobs` | Direct (`organization_id`) | `(organization_id, idempotency_key)` | Scoped by `organization_id` in `queue.py` & `cancellation.py` | Claimed by `aegis_queue` (`Organization` `FOR UPDATE`); `job.organization_id` authoritative | Yes (`aegis_app`) |
+| `execution_jobs` | Direct (`organization_id`) | `(organization_id, idempotency_key)` | Scoped by `organization_id` in `queue.py` & `cancellation.py` | Claimed via `aegis_queue` `SECURITY DEFINER` functions (`Organization` `FOR UPDATE`); `job.organization_id` authoritative | Yes (`aegis_app` `USING` + `WITH CHECK`) |
 | `organizations` | Root tenant (`is_legacy`) | `slug` | `require_active_organization` rejects `is_legacy=True` & `status != 'active'` | `_verify_active_organization` fails closed | Exempt (identity) |
 | `organization_memberships` | Tenant-scoped (`organization_id`) | `(organization_id, user_id)` | Scoped by `org_ctx.organization_id` in `organization_service.py` | N/A | Exempt (identity) |
 | `users` | Global identity | `email` | Authenticated via `ConsoleSession`; no arbitrary user search | N/A | Exempt (identity) |
@@ -36,3 +36,10 @@ AEGIS separates **8 top-level tenant-owned tables** (direct `organization_id` co
 
 - **No Client-Supplied Organization Context:** `aegisFetch` (`frontend/src/lib/api/client.ts:58-70`) derives `X-Session-Hash` exclusively from the `HttpOnly` signed cookie.
 - **Stale-Free Organization Switching:** `ConsoleShell.handleOrganizationChange` (`frontend/src/components/layout/console-shell.tsx:96-119`) awaits `POST /api/auth/switch-organization` and executes `window.location.assign(pathname)` with `<main key={session.active_organization_id}>`.
+
+---
+
+## 3. Final Independent Review — Transaction Initialization and Queue Privileges
+
+- **API & Worker RLS Context (`aegis_app`):** `require_active_organization` must explicitly call `set_config('app.current_organization_id', :org_id, true)` on the already-open auth transaction (in addition to `after_begin` for subsequent commits), and all 3 child tables (`execution_spans`, `evaluation_cases`, `evaluation_results`) must enforce both `USING` and `WITH CHECK` `EXISTS` policies against their RLS-protected parent tables.
+- **Queue `ExecutionJob.payload` Protection (`aegis_queue`):** `aegis_queue` accesses `execution_jobs` exclusively through `SECURITY DEFINER` functions with `worker_id` fencing and immutable `organization_id`/`payload` (see `m8-rls-architecture-assessment.md` Section 7).

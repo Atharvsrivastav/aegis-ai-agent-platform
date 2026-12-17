@@ -12,6 +12,7 @@ on:
     paths:
       - "backend/**"
       - "frontend/**"
+      - "docs/**"
       - "docker-compose*.yml"
       - ".github/workflows/backend-ci.yml"
 

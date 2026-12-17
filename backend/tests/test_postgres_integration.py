@@ -1778,6 +1778,7 @@ def test_postgres_atomic_tenant_concurrency_and_release(
                             wdb,
                             job_id=j.id,
                             worker_id=wid,
+                            lease_token=get_job_lease_token(j),
                             now=later + timedelta(seconds=step),
                         )
 
@@ -2718,9 +2719,13 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
             exec_session_factory=be_factory,
             use_db_principal=True,
         )
-        dispatched = asyncio.run(worker_b.run_once())
+        async def _run_worker_b() -> int:
+            count = await worker_b.run_once()
+            await worker_b.shutdown()
+            return count
+
+        dispatched = asyncio.run(_run_worker_b())
         assert dispatched == 1
-        asyncio.run(worker_b.shutdown())
 
         with admin_factory() as db:
             from app.orchestration.models import ExecutionJob

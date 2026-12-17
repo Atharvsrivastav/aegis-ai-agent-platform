@@ -2061,6 +2061,7 @@ def test_postgres_concurrent_api_rate_limit_and_audit_isolation() -> None:
                 metadata={"role": "developer"},
                 commit=True,
             )
+            assert entry_a is not None
             items_a, total_a = list_security_audit_logs(db, organization_id=org_a_id)
             items_b, total_b = list_security_audit_logs(db, organization_id=org_b_id)
             assert total_a == 1

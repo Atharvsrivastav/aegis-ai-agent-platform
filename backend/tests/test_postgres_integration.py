@@ -2331,38 +2331,55 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
     finally:
         if sim_engine is not None:
             sim_engine.dispose()
-        with admin_engine.begin() as conn:
-            if ddl_committed:
-                conn.execute(
-                    text(f"DROP POLICY IF EXISTS {policy_name} ON security_audit_logs")
-                )
-                if not had_force_rls:
+        try:
+            # Admin cleanup uses the test/migration owner connection (privileged for DDL and
+            # test teardown) and sets transaction-local app.current_organization_id per org
+            # before deleting audit rows so teardown also succeeds if FORCE RLS is active.
+            with admin_engine.begin() as conn:
+                if ddl_committed:
                     conn.execute(
-                        text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY")
+                        text(f"DROP POLICY IF EXISTS {policy_name} ON security_audit_logs")
                     )
-                if not had_rls:
+                    if not had_force_rls:
+                        conn.execute(
+                            text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY")
+                        )
+                    if not had_rls:
+                        conn.execute(
+                            text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY")
+                        )
+                if org_a_id is not None:
                     conn.execute(
-                        text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY")
+                        text("SELECT set_config('app.current_organization_id', :oid, true)"),
+                        {"oid": str(org_a_id)},
                     )
-            if org_a_id is not None:
-                conn.execute(
-                    text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),
-                    {"oid": org_a_id},
-                )
-                conn.execute(
-                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
-                    {"oid": org_a_id},
-                )
-                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_a_id})
-            if org_b_id is not None:
-                conn.execute(
-                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
-                    {"oid": org_b_id},
-                )
-                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id})
-            if ddl_committed:
-                conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
-                conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
-                conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
-        admin_engine.dispose()
-        get_settings.cache_clear()
+                    conn.execute(
+                        text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),
+                        {"oid": org_a_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                        {"oid": org_a_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_a_id}
+                    )
+                if org_b_id is not None:
+                    conn.execute(
+                        text("SELECT set_config('app.current_organization_id', :oid, true)"),
+                        {"oid": str(org_b_id)},
+                    )
+                    conn.execute(
+                        text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                        {"oid": org_b_id},
+                    )
+                    conn.execute(
+                        text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id}
+                    )
+                if ddl_committed:
+                    conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
+                    conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
+                    conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()

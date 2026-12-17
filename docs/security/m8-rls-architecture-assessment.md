@@ -45,7 +45,7 @@ To avoid conflating SQL table protection with worker-compromise containment, the
 | Threat Scenario | Protected by Shared `aegis_app` + `set_config` RLS? | Why |
 | :--- | :--- | :--- |
 | **Accidental application query-filter omission** (bug omitting `.where(organization_id == ...)`) | **Yes** | `FORCE ROW LEVEL SECURITY` filters rows by the currently bound `app.current_organization_id`. |
-| **Compromised API process holding `aegis_app` credentials** | **No** | Any session connected as `aegis_app` can execute `SELECT set_config('app.current_organization_id', '<any_org_uuid>', true)` and access any tenant's 11 RLS tables. |
+| **Compromised API process holding `aegis_app` credentials** | **No** | Any session connected as `aegis_app` can execute `SELECT set_config('app.current_organization_id', '<any_org_uuid>', true)` and access any tenant's 12 RLS tables. |
 | **Compromised worker process (`exec_db` using shared `aegis_app`)** | **No** | Even if `claim_db` is restricted by Model 2 or Model 3, if `exec_db` connects as shared `aegis_app`, a compromised worker can bypass `claim_db` and call `set_config` on `exec_db` for **any** organization. |
 | **Malicious DB operator (`superuser` / table owner / `BYPASSRLS`)** | **No** | Superusers and `BYPASSRLS` roles bypass `FORCE ROW LEVEL SECURITY`. |
 
@@ -100,16 +100,16 @@ Inspected `backend/app/db/session.py:50-60`, `backend/app/api/routes/auth.py:67-
 
 ## 5. Table Classification (Consistent Across All Audit Docs)
 
-- **Top-level tenant-owned tables (`8`):** `agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`.
+- **Top-level tenant-owned tables (`9`):** `agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`, **`security_audit_logs`** (added in M8.1 `0014`, append-only: `SELECT`/`INSERT` only for `aegis_app`).
 - **Child tables with inherited ownership (`3`):** `execution_spans` (via `execution_traces`), `evaluation_cases` (via `evaluation_datasets`), `evaluation_results` (via `evaluation_runs`).
-- **Total domain tables requiring RLS policies (`11`):** All `8` top-level + `3` child tables under `aegis_app` (`ENABLE` + `FORCE ROW LEVEL SECURITY`).
-- **Exempt tables (`8`):** `organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits` (pre-auth / identity resolution), `model_pricings`, `worker_heartbeats`, `alembic_version` (global catalog/infra).
+- **Total domain/audit tables requiring RLS policies (`12`):** All `9` top-level + `3` child tables under `aegis_app` (`ENABLE` + `FORCE ROW LEVEL SECURITY`).
+- **Exempt tables (`8` M7.5 + M8.1/M8.2 infra/registry):** `organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits` (pre-auth / identity resolution), `model_pricings`, `worker_heartbeats`, `alembic_version` (global catalog/infra), plus proposed `api_rate_limits` (M8.1 `0013`) and `workers`, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals` (M8.2 `0015`).
 
 ---
 
 ## 6. Migration, Rollback & Required PostgreSQL 16 Tests
 
-- **Migration (`0013`):** Guarded with `if bind.dialect.name == "postgresql":`; creates fail-closed policies using `NULLIF(current_setting('app.current_organization_id', true), '')::uuid` and enables `ENABLE` + `FORCE ROW LEVEL SECURITY` on the 11 domain tables. `downgrade()` drops policies and disables RLS cleanly.
+- **Migration (`0016_postgres_rls_and_queue_functions`, after M8.1 `0013`–`0014` and M8.2 `0015`):** Guarded with `if bind.dialect.name == "postgresql":`; creates fail-closed policies using `NULLIF(current_setting('app.current_organization_id', true), '')::uuid` (or regex-guarded expression) and enables `ENABLE` + `FORCE ROW LEVEL SECURITY` on the **12** tables (`REVOKE UPDATE, DELETE` on `security_audit_logs` from `aegis_app`). `downgrade()` drops policies/functions and disables RLS cleanly.
 - **Required PostgreSQL 16 Tests:**
   1. Unfiltered `SELECT * FROM agent_definitions` as `aegis_app` returns `0` rows when `app.current_organization_id` is unset, and only Org A rows when set.
   2. Multi-commit `run_service` / `evaluation_service` execution succeeds across `db.commit()` and `db.rollback()` boundaries.
@@ -259,7 +259,7 @@ To address both queue-side spoofing and `exec_db` `set_config` bypass under a co
   ```
   - **Unset / `''` / Malformed:** Evaluates to `NULL` -> `organization_id = NULL` is `UNKNOWN` (returns `0` rows on `SELECT`, fails `WITH CHECK` on `INSERT`/`UPDATE`, no type-cast crash).
   - **Wrong Org UUID:** Evaluates to Org B -> `0` rows / `WITH CHECK` violation for Org A rows.
-- **8 Top-Level Tables (`agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`):** Both `USING (organization_id = <ctx>)` and `WITH CHECK (organization_id = <ctx>)`.
+- **9 Top-Level Tables (`agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`, `security_audit_logs`):** Both `USING (organization_id = <ctx>)` and `WITH CHECK (organization_id = <ctx>)` (plus `REVOKE UPDATE, DELETE` on `security_audit_logs` for `aegis_app`).
 - **3 Child Tables (Inherited Ownership, Both `USING` and `WITH CHECK`):**
   - `execution_spans`: `EXISTS (SELECT 1 FROM execution_traces t WHERE t.id = execution_spans.trace_id AND t.organization_id = <ctx>)`
   - `evaluation_cases`: `EXISTS (SELECT 1 FROM evaluation_datasets d WHERE d.id = evaluation_cases.dataset_id AND d.organization_id = <ctx>)`

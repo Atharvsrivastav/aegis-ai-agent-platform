@@ -22,7 +22,7 @@
 | `jobs:read` | Yes | Yes | Yes | Yes | `GET /api/v1/jobs*` |
 | `jobs:manage` | No | Yes | Yes | Yes | `POST /api/v1/jobs`, `POST /api/v1/jobs/{id}/{cancel,retry}` |
 | `members:manage` | No | No | Yes | Yes | `POST/PATCH/DELETE /api/v1/organizations/current/members*` |
-| `org:admin` | No | No | No | Yes | `PATCH /api/v1/organizations/current`, assign/modify/remove `owner` |
+| `org:admin` | No | No | No | Yes | `PATCH /api/v1/organizations/current`, assign/modify/remove `owner` *(proposed M8.1: `GET /api/v1/organizations/current/audit-logs`)* |
 
 ---
 

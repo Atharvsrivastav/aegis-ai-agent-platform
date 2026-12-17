@@ -6,7 +6,7 @@
 
 ## 1. Domain & Identity Resource Isolation Matrix
 
-AEGIS separates **8 top-level tenant-owned tables** (direct `organization_id` column), **3 child tables** (inherited ownership via parent FK), and **8 exempt identity/catalog/infrastructure tables**. All **11** top-level and child domain tables require RLS policies in M8.2.
+AEGIS separates **9 top-level tenant-owned tables** (8 M7.5 + M8.1 `security_audit_logs`), **3 child tables** (inherited ownership via parent FK), and **8 M7.5 exempt identity/catalog/infrastructure tables** (plus M8.1 `api_rate_limits` and M8.2 worker/tenant registry tables). All **12** top-level and child domain/audit tables require RLS policies in M8.2 (`0016_postgres_rls_and_queue_functions`).
 
 | Resource / Table | Ownership Type | Unique Constraints | Service / Query Scoping | Worker Verification | RLS in M8.2 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -21,6 +21,7 @@ AEGIS separates **8 top-level tenant-owned tables** (direct `organization_id` co
 | `evaluation_runs` | Direct (`organization_id`) | PK `id` | Scoped by `organization_id`; dataset + agent org verified | Verified on resumption in `handle_evaluation_execution` | Yes (`aegis_app`) |
 | `evaluation_results` | **Inherited** (`evaluation_run_id` -> `evaluation_runs`) | `(evaluation_run_id, case_id)` | Loaded via scoped `EvaluationRun` | Persisted under verified `EvaluationRun` | Yes (`EXISTS` join) |
 | `execution_jobs` | Direct (`organization_id`) | `(organization_id, idempotency_key)` | Scoped by `organization_id` in `queue.py` & `cancellation.py` | Claimed via `aegis_queue` `SECURITY DEFINER` functions (`Organization` `FOR UPDATE`); `job.organization_id` authoritative | Yes (`aegis_app` `USING` + `WITH CHECK`) |
+| `security_audit_logs` *(M8.1 `0014`)* | Direct (`organization_id`, immutable) | PK `id` | Scoped by `org_ctx.organization_id`; append-only (`SELECT`/`INSERT` only) | N/A (API/service-written) | Yes (`aegis_app` `USING` + `WITH CHECK`; `REVOKE UPDATE, DELETE`) |
 | `organizations` | Root tenant (`is_legacy`) | `slug` | `require_active_organization` rejects `is_legacy=True` & `status != 'active'` | `_verify_active_organization` fails closed | Exempt (identity) |
 | `organization_memberships` | Tenant-scoped (`organization_id`) | `(organization_id, user_id)` | Scoped by `org_ctx.organization_id` in `organization_service.py` | N/A | Exempt (identity) |
 | `users` | Global identity | `email` | Authenticated via `ConsoleSession`; no arbitrary user search | N/A | Exempt (identity) |

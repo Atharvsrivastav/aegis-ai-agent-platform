@@ -12,7 +12,7 @@
 
 AEGIS M7.5 enforces multi-tenant isolation at the application layer (`OrganizationContext` + `WHERE organization_id = :org_id` filters), using a single `DATABASE_URL` (`config.py:30-33`, `session.py:17-31`) connected as the PostgreSQL table owner without Row-Level Security (RLS). M8 establishes a two-stage hardening plan:
 1. **M8.1 (Application & Operational Hardening):** Rate limiting (`AEGIS-SEC-02`), registration toggle (`SEC-04`), persistent `SecurityAuditLog` (`SEC-03`), HTTP security headers (`SEC-06`), legacy `console_auth` removal (`SEC-05`), `API_KEY_PREVIOUS` rotation (`SEC-07`), `Retry-After` forwarding (`SEC-08`), payload redaction (`SEC-09`), and CI scanning (`SEC-10`).
-2. **M8.2 (Database-Level Isolation & Worker Identity):** Non-owner DB roles with `FORCE ROW LEVEL SECURITY` on 11 domain tables, fail-closed API/worker transaction context initialization, canonical `workers` registry with non-interchangeable `aegis_worker_<id>` / `aegis_worker_exec_<id>` identities, `aegis_reaper` recovery separation, opaque lease tokens, and isolated connection pools.
+2. **M8.2 (Database-Level Isolation & Worker Identity):** Non-owner DB roles with `FORCE ROW LEVEL SECURITY` on 12 domain/audit tables, fail-closed API/worker transaction context initialization, canonical `workers` registry with non-interchangeable `aegis_worker_<id>` / `aegis_worker_exec_<id>` identities, `aegis_reaper` recovery separation, opaque lease tokens, and isolated connection pools.
 
 ---
 
@@ -39,14 +39,14 @@ AEGIS M7.5 enforces multi-tenant isolation at the application layer (`Organizati
 
 ## 4. RLS Architecture
 
-### ADR-M8-01 — 11-Table `FORCE ROW LEVEL SECURITY` with Fail-Closed Context
+### ADR-M8-01 — 12-Table `FORCE ROW LEVEL SECURITY` with Fail-Closed Context
 - **Decision ID:** `ADR-M8-01` | **Status:** `PROPOSED`
-- **Decision:** Enable `ENABLE` + `FORCE ROW LEVEL SECURITY` on **8** top-level tables (`agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`) and **3** child tables (`execution_spans`, `evaluation_cases`, `evaluation_results`) using both `USING` and `WITH CHECK` policies with a UUID regex guard returning `NULL` when `app.current_organization_id` is unset, empty, or malformed. Exempt **8** identity/catalog/infra tables (`organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits`, `model_pricings`, `worker_heartbeats`, `alembic_version`).
-- **Alternatives Considered:** Application-only filtering (status quo); RLS on top-level tables only (leaves child tables unprotected).
-- **Reason for Selection:** Prevents cross-tenant reads/writes from accidental query-filter omissions across all domain tables and inherited-ownership children.
+- **Decision:** Enable `ENABLE` + `FORCE ROW LEVEL SECURITY` on **9** top-level tables (`agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`, and M8.1's `security_audit_logs`) and **3** child tables (`execution_spans`, `evaluation_cases`, `evaluation_results`) — **12** RLS-protected tables total — using both `USING` and `WITH CHECK` policies with a UUID regex guard returning `NULL` when `app.current_organization_id` is unset, empty, or malformed. On `security_audit_logs`, runtime `aegis_app` receives `SELECT` and `INSERT` only (`REVOKE UPDATE, DELETE` for append-only integrity). Exempt **8** M7.5 identity/catalog/infra tables (`organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits`, `model_pricings`, `worker_heartbeats`, `alembic_version`) plus M8.1/M8.2 infra/registry tables (`api_rate_limits`, `workers`, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals`).
+- **Alternatives Considered:** Application-only filtering (status quo); RLS on top-level tables only (leaves child tables unprotected); excluding `security_audit_logs` from RLS (rejected: creates an unprotected tenant-owned audit table).
+- **Reason for Selection:** Prevents cross-tenant reads/writes from accidental query-filter omissions across all domain tables, inherited-ownership children, and tenant-scoped security audit logs.
 - **Security Implications:** Fails closed (`0` rows / `42501` `WITH CHECK` error) when context is missing/malformed. Does **not** protect against superusers, table owners, `BYPASSRLS`, or a compromised process holding shared `aegis_app` credentials.
-- **Operational Implications:** Requires migration `0013` (PostgreSQL-guarded) and non-owner runtime roles.
-- **Verification Method:** PostgreSQL 16 integration tests querying all 11 tables with unset, malformed, Org A, and Org B contexts.
+- **Operational Implications:** Requires migration `0016_postgres_rls_and_queue_functions` (after M8.1's `0013`–`0014` and M8.2's `0015`) and non-owner runtime roles.
+- **Verification Method:** PostgreSQL 16 integration tests querying all 12 tables with unset, malformed, Org A, and Org B contexts, plus `UPDATE`/`DELETE` denial on `security_audit_logs`.
 - **Remaining Limitations:** SQLite unit tests do not enforce RLS; PG16 CI is mandatory.
 
 ---
@@ -184,9 +184,12 @@ AEGIS M7.5 enforces multi-tenant isolation at the application layer (`Organizati
 
 ---
 
-## 14. Residual Risks
+## 14. Residual Risks & API Compromise Boundary
 
-1. **Compromised API process (`aegis_app`):** Can call `set_config` for any org UUID unless per-tenant API credentials are used (not planned for M8.2).
+1. **Compromised API process (`aegis_app`):** Under the shared `aegis_app` role with a mutable `app.current_organization_id` GUC, RLS protects against accidental query-filter omissions, **not** a compromised API process (RCE/SQLi), which can call `set_config` for any org UUID. Stronger API isolation models:
+   - *Per-tenant API DB identities:* Eliminates cross-tenant SQL access on compromise, but breaks shared API pooling (1 pool per tenant).
+   - *Trusted DB-side session-to-org mapping (`SECURITY DEFINER`):* Resolves `active_organization_id` inside PostgreSQL from `console_sessions`, preventing arbitrary UUID switching without an active session row, though still vulnerable if the compromised API process can read/forge session hashes.
+   - *Dedicated single-tenant API credentials/deployments:* Strongest isolation for enterprise/dedicated deployments at dedicated-infra cost.
 2. **Multi-org Model 2 worker compromise:** Can still access payloads/data for organizations in its own `worker_organization_scopes` allowlist.
 3. **In-flight external LLM/tool calls on deactivation:** Continue until OS process termination, provider cancellation, or timeout; external API costs may still accrue.
 4. **Already-written `exec_db` transaction `COMMIT`:** Succeeds unless Option C (`pg_terminate_backend`) is enabled.
@@ -196,8 +199,8 @@ AEGIS M7.5 enforces multi-tenant isolation at the application layer (`Organizati
 
 ## 15. Implementation Dependencies
 
-- **M8.1** depends only on M7.5 (`1cf800a`) and can proceed independently of M8.2.
-- **M8.2** depends on resolving the open operational decisions (Model 2 vs Model 3 default, Option C backend termination toggle, `pgcrypto` availability, and `update_job_result_reference` session placement) and updating `Settings` / `create_db_engine` for multi-role DSNs.
+- **M8.1** depends only on M7.5 (`1cf800a`, Alembic head `0012_tenant_resource_isolation`) and can proceed independently of M8.2, creating `0013_api_rate_limits` and `0014_security_audit_logs` (`organization_id NOT NULL`).
+- **M8.2** depends on M8.1's `0014` (or reconciling linear revision IDs `0015`–`0016`), resolving the open operational decisions (Model 2 vs Model 3 default, Option C backend termination toggle, `pgcrypto` availability, and `update_job_result_reference` session placement) and updating `Settings` / `create_db_engine` for multi-role DSNs.
 
 ---
 
@@ -216,6 +219,12 @@ AEGIS M7.5 enforces multi-tenant isolation at the application layer (`Organizati
 
 ## 17. Deployment and Migration Implications
 
+- **Linear Alembic Migration Sequence (from M7.5 Head `0012_tenant_resource_isolation`):**
+  1. `0013_api_rate_limits` (M8.1): Creates `api_rate_limits` for `AEGIS-SEC-02`.
+  2. `0014_security_audit_logs` (M8.1): Creates append-only `security_audit_logs` (`organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE RESTRICT`).
+  3. `0015_worker_identity_and_lease_tokens` (M8.2): Creates `workers`, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals`, and `execution_jobs.lease_token_hash BYTEA`.
+  4. `0016_postgres_rls_and_queue_functions` (M8.2): PostgreSQL-only (`bind.dialect.name == "postgresql"`): provisions `SECURITY DEFINER` queue/reaper functions, `REVOKE UPDATE, DELETE ON security_audit_logs FROM aegis_app`, and enables `FORCE ROW LEVEL SECURITY` on all **12** tables (`9` top-level + `3` child).
+  - *Upgrade / Downgrade:* Clean and existing M7.5 deployments upgrade `0012 -> 0016` without data loss. Downgrading `0016` removes RLS/functions without data loss; downgrading `0015`–`0013` drops the newly introduced tables/columns and their rows.
 - **Database Roles & `pgcrypto`:** Production/CI PostgreSQL 16 bootstrap must provision `aegis_migrator`, `aegis_app`, `aegis_reaper`, and per-worker/per-tenant roles, plus `CREATE EXTENSION IF NOT EXISTS pgcrypto;` (or use PG 16 built-in `gen_random_uuid()`).
 - **Environment Configuration:** `Settings` will require separate connection strings (e.g., `DATABASE_URL` for `aegis_app`, `MIGRATION_DATABASE_URL` for Alembic, `WORKER_QUEUE_DATABASE_URL`, `WORKER_EXEC_DATABASE_URL`, `REAPER_DATABASE_URL`).
 - **Process Topology:** `aegis_reaper` should run as a lightweight dedicated control-plane loop/service separate from LLM-executing `DurableWorker` processes.

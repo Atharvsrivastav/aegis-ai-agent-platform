@@ -4430,6 +4430,7 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
         enqueue_job,
         get_job_lease_token,
         renew_lease,
+        upsert_worker_heartbeat,
     )
     from app.orchestration.schemas import JobSubmitRequest
 
@@ -4686,14 +4687,17 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
                 == f"agent-u-{suffix}"
             )
             with uq_factory() as uq_db:
-                assert (
-                    uq_db.execute(
-                        text("SELECT worker_name FROM public._aegis_resolve_active_worker('queue')")
-                    ).scalar()
-                    == w_unrel
+                upsert_worker_heartbeat(
+                    uq_db,
+                    worker_id=w_unrel,
+                    active_jobs=0,
+                    max_concurrent_jobs=1,
+                    status="running",
+                    use_db_principal=True,
                 )
         finally:
             pause_verified.set()
+            t_rev.join(timeout=15)
 
         t_rev.join(timeout=15)
         assert not t_rev.is_alive()

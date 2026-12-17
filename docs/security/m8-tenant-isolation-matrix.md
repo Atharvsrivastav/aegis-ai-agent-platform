@@ -6,7 +6,7 @@
 
 ## 1. Domain & Identity Resource Isolation Matrix
 
-AEGIS separates **9 top-level tenant-owned tables** (8 M7.5 + M8.1 `security_audit_logs`), **3 child tables** (inherited ownership via parent FK), and **8 M7.5 exempt identity/catalog/infrastructure tables** (plus M8.1 `api_rate_limits` and M8.2 worker/tenant registry tables). All **12** top-level and child domain/audit tables require RLS policies in M8.2 (`0016_postgres_rls_and_queue_functions`).
+AEGIS separates **9 top-level tenant-owned tables** (8 M7.5 + M8.1 `security_audit_logs`), **3 child tables** (inherited ownership via parent FK), and **13 exempt identity/catalog/infrastructure/registry tables** (`8` M7.5 + `1` M8.1 `api_rate_limits` + `4` M8.2 worker/tenant registry tables). All **12** top-level and child domain/audit tables require RLS policies in M8.2 (`0016_postgres_rls_and_queue_functions`). Note: pre-authentication events (e.g., failed logins) are logged to structured stdout JSON logs (`app/core/logging.py`), never to `security_audit_logs`.
 
 | Resource / Table | Ownership Type | Unique Constraints | Service / Query Scoping | Worker Verification | RLS in M8.2 |
 | :--- | :--- | :--- | :--- | :--- | :--- |

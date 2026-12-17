@@ -87,8 +87,8 @@ This audit identifies **0 Critical**, **1 High**, **9 Medium**, **4 Low**, and *
 - **Attacker Prerequisites:** N/A (forensic/compliance gap during incident response).
 - **Realistic Impact:** Ephemeral container logs may rotate or lack tenant-queryable history during enterprise incident investigations.
 - **Existing Mitigations:** Structured UTC JSON stdout logging (`app/core/logging.py`) with `request_id` and `ToolAuditLog`.
-- **Recommended Remediation:** Add append-only `security_audit_logs` table + `GET /api/v1/organizations/current/audit-logs` (`ORG_ADMIN`).
-- **Regression Test Required:** Verify login, failed login, org switch, member add/role-change/remove, and tool policy updates write tenant-scoped `SecurityAuditLog` rows.
+- **Recommended Remediation:** Add append-only `security_audit_logs` table (`0014_security_audit_logs`, `organization_id NOT NULL`) + `GET /api/v1/organizations/current/audit-logs` (`org:admin`) for tenant-scoped events; keep pre-authentication failed logins in structured stdout logs (`app/core/logging.py`).
+- **Regression Test Required:** Verify registration, post-auth login, org switch, password change, logout, member add/role-change/remove, tool policy updates, and job cancellation write tenant-scoped `SecurityAuditLog` rows, while failed logins stay out of tenant APIs.
 
 ### AEGIS-SEC-04 (Medium — Confirmed Security-Control Gap): Unconditional Public Self-Registration
 - **Affected Files & Lines:** `backend/app/api/routes/auth.py:81-115`, `frontend/src/app/api/auth/register/route.ts:17-64`.

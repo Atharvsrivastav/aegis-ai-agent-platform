@@ -6,24 +6,24 @@
 
 ## Recommended Implementation Sequence
 
-### M8.1 — Critical & High-Priority Security Controls
-- **AEGIS-SEC-02:** Add PostgreSQL-backed per-organization rate limiting for `/api/v1/agents/runs`, `/api/v1/evaluations/runs`, `/api/v1/jobs`, and `/api/v1/auth/change-password` (`429` + `Retry-After`).
-- **AEGIS-SEC-04:** Add `ALLOW_PUBLIC_REGISTRATION` setting (default `false` in `production`, `true` in `development`/`test`) enforced in `/api/v1/auth/register` and `/login` UI.
-- **AEGIS-SEC-05:** Remove legacy `/api/v1/console-auth/*` router from `backend/app/main.py` after migrating any remaining test coverage.
-- **AEGIS-SEC-08:** Forward backend `Retry-After` header in `frontend/src/app/api/auth/login/route.ts`.
+### M8.1 — High-Priority Rate Limiting & Registration / Auth Surface Hardening
+- **AEGIS-SEC-02 (High):** Add PostgreSQL-backed per-organization rate limiting for `/api/v1/agents/runs`, `/api/v1/evaluations/runs`, `/api/v1/jobs`, and `/api/v1/auth/change-password` (`429` + `Retry-After`).
+- **AEGIS-SEC-04 (Medium):** Add `ALLOW_PUBLIC_REGISTRATION` setting (default `false` in `production`, `true` in `development`/`test`) enforced in `/api/v1/auth/register` and `/login` UI.
+- **AEGIS-SEC-05 (Medium):** Remove legacy `/api/v1/console-auth/*` router from `backend/app/main.py:56` after migrating remaining test coverage.
+- **AEGIS-SEC-08 (Medium):** Forward backend `Retry-After` header in `frontend/src/app/api/auth/login/route.ts:96-100`.
 
 ### M8.2 — Database-Level Tenant Isolation (PostgreSQL RLS)
-- **AEGIS-SEC-01:** Implement scoped PostgreSQL RLS (`SET LOCAL app.current_organization_id`) with `FORCE ROW LEVEL SECURITY` on the 8 domain tables using a dedicated non-owner `aegis_app` DB role for API traffic and a documented `aegis_worker` / `BYPASSRLS` role for cross-tenant `SKIP LOCKED` claiming (per `docs/security/m8-rls-architecture-assessment.md`).
+- **AEGIS-SEC-01 (Medium):** Implement transaction-local `SET LOCAL app.current_organization_id` (`after_begin` hook on `Session.info["organization_id"]`) with `FORCE ROW LEVEL SECURITY` on all **11** domain tables (`8` top-level + `3` child), using a dedicated non-owner `aegis_app` role for API & worker execution sessions and a strictly table-restricted `aegis_queue` role (or `SECURITY DEFINER` functions) for `SKIP LOCKED` queue claiming/recovery (per `docs/security/m8-rls-architecture-assessment.md`).
 
-### M8.3 — Authentication, Secrets & Web Hardening
-- **AEGIS-SEC-06:** Add `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` in `frontend/next.config.ts` and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on FastAPI `/api/v1/*`.
-- **AEGIS-SEC-07:** Support `API_KEY_PREVIOUS` in `require_api_key` for zero-downtime key rotation.
-- **AEGIS-SEC-11 / SEC-12:** Remove `"aegis-fallback-salt"` in `frontend/src/lib/auth/session.ts` and add periodic cleanup of expired `console_sessions` and `login_rate_limits`.
+### M8.3 — Web Security Headers, Secret Rotation & Hygiene
+- **AEGIS-SEC-06 (Medium):** Add `Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` in `frontend/next.config.ts` and `X-Content-Type-Options: nosniff` + `Cache-Control: no-store` on FastAPI `/api/v1/*`.
+- **AEGIS-SEC-07 (Medium):** Support `API_KEY_PREVIOUS` in `require_api_key` for zero-downtime key rotation.
+- **AEGIS-SEC-11 / SEC-12 (Low):** Remove `"aegis-fallback-salt"` in `frontend/src/lib/auth/session.ts:62-65` and add periodic cleanup of expired `console_sessions` and `login_rate_limits`.
 
-### M8.4 — Audit Logging & Data Protection
-- **AEGIS-SEC-03:** Add append-only `security_audit_logs` table + `GET /api/v1/organizations/current/audit-logs` (`ORG_ADMIN`) recording auth, session, org-switch, membership, tool-policy, and job-cancel events with `request_id`.
-- **AEGIS-SEC-09 / SEC-13 / SEC-14:** Add configurable secret/PII scrubbing for persisted `AgentRun.input`/`output`, retention TTL purge policy, and extra-dict redaction in `JsonLogFormatter`.
+### M8.4 — Persistent Security Audit Logging & Data Protection
+- **AEGIS-SEC-03 (Medium):** Add append-only `security_audit_logs` table + `GET /api/v1/organizations/current/audit-logs` (`ORG_ADMIN`) recording auth, session, org-switch, membership, tool-policy, and job-cancel events with `request_id`.
+- **AEGIS-SEC-09 (Medium) / SEC-13 / SEC-14 (Low):** Add configurable secret/PII scrubbing for persisted `AgentRun.input`/`output`, retention TTL purge policy, and extra-dict redaction in `JsonLogFormatter`.
 
 ### M8.5 — CI/CD Supply Chain & Adversarial Verification
-- **AEGIS-SEC-10:** Add explicit minimal `permissions: { contents: read }` to GitHub Actions workflows and automated dependency/image scanning (`pip-audit`, `npm audit --audit-level=high`, Trivy).
+- **AEGIS-SEC-10 (Medium):** Add explicit minimal `permissions: { contents: read }` to GitHub Actions workflows and automated dependency/image vulnerability scanning (`pip-audit`, `npm audit --audit-level=high`, Trivy).
 - Run full adversarial regression suite covering all M8.1–M8.4 controls on PostgreSQL 16 and Playwright.

@@ -1,8 +1,8 @@
 # AEGIS M8 — RBAC Permission Matrix
 
 **Audited Baseline:** `1cf800a342ba6d64d38903dd4adcf8897db8f91d` (`main`)  
-**Authoritative Backend Source:** `backend/app/auth/permissions.py` (`Permission`, `ROLE_PERMISSIONS`)  
-**Frontend UX Mirror:** `frontend/src/lib/auth/permissions.ts` (`AEGIS_PERMISSIONS`, `hasPermission`)
+**Authoritative Backend Source:** `backend/app/auth/permissions.py:6-70` (`Permission`, `ROLE_PERMISSIONS`)  
+**Frontend UX Mirror:** `frontend/src/lib/auth/permissions.ts:1-34` (`AEGIS_PERMISSIONS`, `hasPermission`)
 
 ---
 

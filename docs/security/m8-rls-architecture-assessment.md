@@ -6,50 +6,74 @@
 
 ## 1. Current State & Problem Statement
 
-AEGIS currently enforces tenant isolation at the application layer (`OrganizationContext` + mandatory `organization_id` filters in every service). If a future code change omits `.where(Model.organization_id == org_id)`, PostgreSQL will return rows across tenants because the application connects as the table-owning PostgreSQL role without RLS policies.
+AEGIS currently enforces tenant isolation at the application layer (`OrganizationContext` + mandatory `organization_id` filters in every service). If a future code change omits `.where(Model.organization_id == org_id)`, PostgreSQL will return rows across tenants because the application connects as the table-owning role without RLS policies.
 
 ---
 
-## 2. Technical Constraints Evaluated
+## 2. Why `BYPASSRLS` on `DurableWorker` Is Rejected
 
-1. **SQLAlchemy Connection Pooling (`QueuePool`):**
-   - Connections are reused across requests from different organizations.
-   - **Rule:** Never use session-level `SET app.current_organization_id = ...` (which leaks across pooled connections if a request fails before reset). Must use transaction-local `SET LOCAL app.current_organization_id = '<uuid>'` inside an explicit transaction, cleared automatically on `COMMIT`/`ROLLBACK`.
-2. **Table Ownership & `FORCE ROW LEVEL SECURITY`:**
-   - In PostgreSQL, table owners bypass RLS by default unless `FORCE ROW LEVEL SECURITY` is enabled, AND `POSTGRES_USER` (`aegis`) is typically a superuser/owner in local Compose.
-   - **Rule:** Introduce a dedicated non-superuser, non-owner `aegis_app` role for the FastAPI API service, and keep migrations running as the table owner (`aegis`).
-3. **`DurableWorker` & `FOR UPDATE SKIP LOCKED`:**
-   - `DurableWorker` must discover claimable jobs across **all** organizations (`ExecutionJob`), lock `Organization` rows, and run `recover_expired_leases` globally.
-   - Enabling `FORCE ROW LEVEL SECURITY` on `execution_jobs` for the worker without `BYPASSRLS` would break cross-tenant `SKIP LOCKED` claiming.
-   - **Rule:** Either use a dedicated `aegis_worker` role with `BYPASSRLS` (or exempt `execution_jobs` from API-only RLS / scope worker execution transactions with `SET LOCAL` after claiming).
-4. **SQLite Unit Tests:**
-   - SQLite does not support `SET LOCAL` or PostgreSQL RLS policies. RLS verification **must** run against PostgreSQL 16 in `tests/test_postgres_integration.py` (with `if db.bind.dialect.name == "postgresql":` guard on `SET LOCAL`).
+Granting `BYPASSRLS` to the entire `DurableWorker` process is **unsafe under a worker-compromise threat model**:
+- `DurableWorker` executes untrusted agent inputs, LLM responses, and evaluation payloads.
+- If a vulnerability in the worker process (or a transitive dependency) grants an attacker access to the worker's database connection, a role with `BYPASSRLS` would allow unrestricted `SELECT`, `UPDATE`, and `DELETE` across **every tenant's domain tables** (`agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `evaluation_datasets`, `evaluation_results`, etc.).
+- Therefore, **no** execution path inside `DurableWorker` may hold `BYPASSRLS` over tenant domain tables.
 
 ---
 
-## 3. Table Classification
+## 3. Evaluation of Worker RLS Alternatives
 
-### Apply RLS (API Role `aegis_app`, `ENABLE` + `FORCE ROW LEVEL SECURITY`)
-- `agent_definitions`, `agent_runs`
-- `execution_traces`, `execution_spans` (via `EXISTS` join on `execution_traces.organization_id`)
-- `tool_policies`, `tool_audit_logs`
-- `evaluation_datasets`, `evaluation_cases` (via `EXISTS` join on `evaluation_datasets.organization_id`)
-- `evaluation_runs`, `evaluation_results` (via `EXISTS` join on `evaluation_runs.organization_id`)
-- `execution_jobs` (for `aegis_app` API reads/writes; `aegis_worker` uses `BYPASSRLS` for queue claiming/recovery)
+| Criterion | Alt A: `SECURITY DEFINER` Queue Functions | Alt B: Split Roles (`aegis_queue` + `aegis_app`) | Alt C: Separate Claim & Execution Sessions w/ `SET LOCAL` |
+| :--- | :--- | :--- | :--- |
+| **`SKIP LOCKED` & `Organization` Lock** | Preserved inside `SECURITY DEFINER` function | Preserved on `execution_jobs` & `organizations(id)` | Preserved on claim session; execution session scoped by `SET LOCAL` |
+| **Lease Recovery / Retry / Cancel** | Narrowly scoped `SECURITY DEFINER` functions for `recover_expired_leases` & `renew_lease` | `aegis_queue` has privileges **only** on `execution_jobs`, `organizations(id)`, `worker_heartbeats` | Execution handlers run in separate session with `SET LOCAL` |
+| **Worker Compromise Blast Radius** | **Smallest:** worker cannot query arbitrary `execution_jobs` or any domain table directly | **Small:** `aegis_queue` has zero grants on domain tables; `aegis_app` is bound by `FORCE RLS` | **Medium if claimer has `BYPASSRLS`; Small if combined with A or B** |
+| **Pool Reuse Safety** | `SET LOCAL` resets at `COMMIT`/`ROLLBACK` | Separate pools/engines for `aegis_queue` vs `aegis_app` | Separate claim vs execution sessions; `SET LOCAL` per transaction |
 
-### Exempt from Tenant RLS
-- `organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits` (queried during pre-auth login, registration, and session resolution before an active organization is selected).
-- `model_pricings`, `worker_heartbeats`, `alembic_version` (global catalog/infrastructure tables).
+### Recommended Least-Privilege Design (Hybrid B + C, optionally hardened with A)
+1. **API Service (`aegis_app` role):** Non-superuser, non-owner role with `ENABLE` + `FORCE ROW LEVEL SECURITY` on all 11 domain tables (`NO BYPASSRLS`). Every transaction sets `SET LOCAL app.current_organization_id = '<org_uuid>'`.
+2. **Worker Execution Sessions (`exec_db`, `err_db`, `finish_db`):** Connect as **`aegis_app`** (subject to `FORCE ROW LEVEL SECURITY`, **no `BYPASSRLS`**). Before running `handle_agent_execution` or `handle_evaluation_execution`, bind `job.organization_id` to `exec_db.info["organization_id"]` so `SET LOCAL app.current_organization_id` is enforced on every transaction.
+3. **Worker Queue-Claiming & Recovery Sessions (`claim_db`, `rec_db`, `hb_db`):** Connect as a separate **`aegis_queue`** role (or invoke `SECURITY DEFINER` functions) granted privileges **only** on `execution_jobs`, `organizations (id)` (for `FOR UPDATE` concurrency serialization), and `worker_heartbeats`, with **zero** `SELECT`/`INSERT`/`UPDATE`/`DELETE` grants on `agent_definitions`, `agent_runs`, `execution_traces`, `execution_spans`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_cases`, `evaluation_runs`, `evaluation_results`, `users`, or `console_sessions`.
 
 ---
 
-## 4. Migration & Rollback Strategy (for M8.2)
+## 4. Transaction-Local `SET LOCAL` Lifecycle Design
 
-1. **Migration (`0013_postgresql_rls_policies`):**
-   - Guard with `if bind.dialect.name == "postgresql":` so SQLite tests remain unaffected.
-   - Create RLS policies using `NULLIF(current_setting('app.current_organization_id', true), '')::uuid` (fail-closed: returns `NULL` -> zero rows if unset!).
-   - Enable `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` on the 11 domain tables.
-2. **Rollback (`downgrade()`):**
-   - `DROP POLICY` and `ALTER TABLE ... DISABLE ROW LEVEL SECURITY` cleanly restores M7.5 behavior without data loss.
+Inspected `backend/app/db/session.py:50-60`, `backend/app/services/run_service.py:54,59,95,186`, `backend/app/services/evaluation_service.py:486,510,519,580,739,746,754,771`, and `backend/app/orchestration/worker.py`:
+- **Why setting `SET LOCAL` once per HTTP request or once per job FAILS:**
+  - `run_service.py` commits **4 times** per run (`54, 59, 95, 186`) and rolls back on errors (`87, 98`).
+  - `evaluation_service.py` commits **per case** (`486..771`).
+  - In PostgreSQL, `SET LOCAL` is scoped to the **current transaction only** and is cleared immediately upon `COMMIT` or `ROLLBACK`. Any subsequent query on the same pooled connection starts a new implicit transaction with `app.current_organization_id` **unset** (failing closed / returning 0 rows).
+- **Required SQLAlchemy Mechanism (`after_begin` event hook):**
+  1. In `OrganizationContext` resolution (API) or `_execute_claimed_job` (worker), store `db.info["organization_id"] = str(org_id)`.
+  2. Register `@event.listens_for(Session, "after_begin")`: whenever SQLAlchemy begins a transaction (`BEGIN`) — including initial queries, post-`commit()` transactions, post-`rollback()` transactions, and `begin_nested()` savepoints — if `session.info.get("organization_id")` is set and `connection.dialect.name == "postgresql"`, execute:
+     ```sql
+     SELECT set_config('app.current_organization_id', :org_id, true);
+     ```
+     (the third argument `true` makes `set_config` transaction-local, equivalent to `SET LOCAL`).
+  3. In `get_db()` (`finally: session.close()`), clear `session.info.pop("organization_id", None)` so pooled connections never carry tenant state to a subsequent request.
 
-**Recommendation:** Proceed with this scoped RLS design in **M8.2** after M8.1 critical fixes; do not enable global un-scoped RLS without separate `aegis_app` / `aegis_worker` DB roles.
+### Concrete Transaction Lifecycle Example (`evaluation_service.py`)
+1. `require_active_organization` verifies session -> sets `db.info["organization_id"] = org_a`.
+2. `db.scalar(select(EvaluationDataset)...)` triggers `BEGIN` -> `after_begin` runs `set_config(..., org_a, true)` -> RLS allows Org A dataset.
+3. Case 1 result committed (`db.commit()` at line `580`) -> PostgreSQL clears `app.current_organization_id`.
+4. Case 2 starts (`db.scalar(select(AgentDefinition)...)`) -> triggers new `BEGIN` -> `after_begin` automatically re-establishes `set_config(..., org_a, true)`.
+5. Request ends -> `get_db` clears `db.info` and closes session; connection returns to `QueuePool` with zero residual tenant context.
+
+---
+
+## 5. Table Classification (Consistent Across All Audit Docs)
+
+- **Top-level tenant-owned tables (`8`):** `agent_definitions`, `agent_runs`, `execution_traces`, `tool_policies`, `tool_audit_logs`, `evaluation_datasets`, `evaluation_runs`, `execution_jobs`.
+- **Child tables with inherited ownership (`3`):** `execution_spans` (via `execution_traces`), `evaluation_cases` (via `evaluation_datasets`), `evaluation_results` (via `evaluation_runs`).
+- **Total domain tables requiring RLS policies (`11`):** All `8` top-level + `3` child tables under `aegis_app` (`ENABLE` + `FORCE ROW LEVEL SECURITY`).
+- **Exempt tables (`8`):** `organizations`, `users`, `organization_memberships`, `console_sessions`, `login_rate_limits` (pre-auth / identity resolution), `model_pricings`, `worker_heartbeats`, `alembic_version` (global catalog/infra).
+
+---
+
+## 6. Migration, Rollback & Required PostgreSQL 16 Tests
+
+- **Migration (`0013`):** Guarded with `if bind.dialect.name == "postgresql":`; creates fail-closed policies using `NULLIF(current_setting('app.current_organization_id', true), '')::uuid` and enables `ENABLE` + `FORCE ROW LEVEL SECURITY` on the 11 domain tables. `downgrade()` drops policies and disables RLS cleanly.
+- **Required PostgreSQL 16 Tests:**
+  1. Unfiltered `SELECT * FROM agent_definitions` as `aegis_app` returns `0` rows when `app.current_organization_id` is unset, and only Org A rows when set.
+  2. Multi-commit `run_service` / `evaluation_service` execution succeeds across `db.commit()` and `db.rollback()` boundaries.
+  3. Pooled connection reuse (`pool_size=1, max_overflow=0`) switching from Org A request to Org B request (and to unauthenticated request) never leaks Org A rows.
+  4. `aegis_queue` role cannot `SELECT` from `agent_runs` or `evaluation_datasets` (`InsufficientPrivilege`).

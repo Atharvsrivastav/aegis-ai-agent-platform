@@ -3,6 +3,7 @@
 import argparse
 import logging
 import re
+import time
 import uuid
 from datetime import UTC, datetime
 
@@ -207,14 +208,8 @@ def _quote_pg_ident(ident: str) -> str:
     return f'"{validated}"'
 
 
-def _disable_pg_role_and_terminate(
-    db: Session,
-    *,
-    db_role: str,
-    role_kind: str,
-) -> None:
-    """Disable login, revoke all memberships/grants, and terminate active PG sessions."""
-    _ = role_kind
+def _block_pg_role_login(db: Session, *, db_role: str) -> None:
+    """Disable login for a PostgreSQL role within the caller's transaction."""
     ident = _validate_pg_identifier(db_role)
     q_ident = _quote_pg_ident(ident)
     exists = db.scalar(
@@ -223,11 +218,73 @@ def _disable_pg_role_and_terminate(
     )
     if exists is None:
         raise RoleRevocationError(f"Cannot revoke missing PostgreSQL role '{ident}'.")
-
-    # 1. Disable login immediately (transactional).
     db.execute(text(f"ALTER ROLE {q_ident} NOLOGIN"))
 
-    # 2. Discover and revoke ALL direct role memberships held by this principal.
+
+def _verify_pg_role_login_blocked(db: Session, *, db_role: str) -> None:
+    """Verify via pg_roles that rolcanlogin is durably false."""
+    ident = _validate_pg_identifier(db_role)
+    can_login = db.scalar(
+        text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rname"),
+        {"rname": ident},
+    )
+    if can_login is None:
+        raise RoleRevocationError(f"Cannot verify missing PostgreSQL role '{ident}'.")
+    if bool(can_login):
+        raise RoleRevocationError(
+            f"PostgreSQL role '{ident}' still has rolcanlogin=true after login-block commit."
+        )
+
+
+def _terminate_pg_role_sessions(
+    db: Session,
+    *,
+    db_role: str,
+    verify_timeout_seconds: float = 2.0,
+) -> None:
+    """Terminate all active PostgreSQL sessions for db_role and verify zero remain."""
+    ident = _validate_pg_identifier(db_role)
+    deadline = time.monotonic() + verify_timeout_seconds
+    while True:
+        term_rows = db.execute(
+            text(
+                "SELECT pid, pg_terminate_backend(pid) AS terminated "
+                "FROM pg_stat_activity "
+                "WHERE usename = :rname AND pid <> pg_backend_pid()"
+            ),
+            {"rname": ident},
+        ).all()
+        for pid, terminated in term_rows:
+            if not bool(terminated):
+                raise RoleRevocationError(
+                    f"Failed to terminate active PostgreSQL backend pid={pid} for role '{ident}'."
+                )
+        remaining = int(
+            db.scalar(
+                text(
+                    "SELECT COUNT(*) FROM pg_stat_activity "
+                    "WHERE usename = :rname AND pid <> pg_backend_pid()"
+                ),
+                {"rname": ident},
+            )
+            or 0
+        )
+        if remaining == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise RoleRevocationError(
+                f"Active PostgreSQL sessions ({remaining}) remained for role '{ident}' "
+                "after termination."
+            )
+        time.sleep(0.02)
+
+
+def _revoke_pg_role_privileges(db: Session, *, db_role: str) -> None:
+    """Revoke all memberships, object/schema/database grants, and default ACLs for db_role."""
+    ident = _validate_pg_identifier(db_role)
+    q_ident = _quote_pg_ident(ident)
+
+    # 1. Discover and revoke ALL direct role memberships held by this principal.
     memberships = [
         str(row[0])
         for row in db.execute(
@@ -246,7 +303,7 @@ def _disable_pg_role_and_terminate(
         q_parent = _quote_pg_ident(parent_role)
         db.execute(text(f"REVOKE {q_parent} FROM {q_ident}"))
 
-    # 3. Revoke direct privileges on all non-system schemas (tables, sequences, routines, schema).
+    # 2. Revoke direct privileges on all non-system schemas (tables, sequences, routines, schema).
     schemas = [
         str(row[0])
         for row in db.execute(
@@ -268,13 +325,13 @@ def _disable_pg_role_and_terminate(
         )
         db.execute(text(f"REVOKE ALL PRIVILEGES ON SCHEMA {q_schema} FROM {q_ident}"))
 
-    # 4. Revoke direct database-level privileges for this role.
+    # 3. Revoke direct database-level privileges for this role.
     db_name = db.scalar(text("SELECT current_database()"))
     if db_name is not None:
         q_db = _quote_pg_ident(str(db_name))
         db.execute(text(f"REVOKE ALL PRIVILEGES ON DATABASE {q_db} FROM {q_ident}"))
 
-    # 5. Revoke any default privileges targeting this role so future objects stay inaccessible.
+    # 4. Revoke any default privileges targeting this role so future objects stay inaccessible.
     obj_type_map = {
         "r": "TABLES",
         "S": "SEQUENCES",
@@ -315,20 +372,51 @@ def _disable_pg_role_and_terminate(
                 )
             )
 
-    # 6. Terminate any active backend sessions authenticated as this role.
-    term_rows = db.execute(
-        text(
-            "SELECT pid, pg_terminate_backend(pid) AS terminated "
-            "FROM pg_stat_activity "
-            "WHERE usename = :rname AND pid <> pg_backend_pid()"
-        ),
-        {"rname": ident},
-    ).all()
-    for pid, terminated in term_rows:
-        if not bool(terminated):
-            raise RoleRevocationError(
-                f"Failed to terminate active PostgreSQL backend pid={pid} for role '{ident}'."
-            )
+    # 5. Verify catalog state has zero remaining memberships or default-ACL grants.
+    rem_memberships = int(
+        db.scalar(
+            text(
+                "SELECT COUNT(*) FROM pg_auth_members m "
+                "JOIN pg_roles u ON u.oid = m.member "
+                "WHERE u.rolname = :rname"
+            ),
+            {"rname": ident},
+        )
+        or 0
+    )
+    if rem_memberships > 0:
+        raise RoleRevocationError(
+            f"PostgreSQL role '{ident}' still retains {rem_memberships} role membership(s)."
+        )
+    rem_default_acls = int(
+        db.scalar(
+            text(
+                "SELECT COUNT(*) FROM pg_default_acl d "
+                "CROSS JOIN LATERAL aclexplode(d.defaclacl) acl "
+                "JOIN pg_roles grantee ON grantee.oid = acl.grantee "
+                "WHERE grantee.rolname = :rname"
+            ),
+            {"rname": ident},
+        )
+        or 0
+    )
+    if rem_default_acls > 0:
+        raise RoleRevocationError(
+            f"PostgreSQL role '{ident}' still retains {rem_default_acls} default ACL entry(ies)."
+        )
+
+
+def _disable_pg_role_and_terminate(
+    db: Session,
+    *,
+    db_role: str,
+    role_kind: str,
+) -> None:
+    """Disable login, revoke all memberships/grants, and terminate active PG sessions."""
+    _ = role_kind
+    _block_pg_role_login(db, db_role=db_role)
+    _revoke_pg_role_privileges(db, db_role=db_role)
+    _terminate_pg_role_sessions(db, db_role=db_role)
 
 
 def provision_worker_identity(
@@ -444,13 +532,17 @@ def rotate_worker_principal(
     new_password: str | None = None,
     create_pg_role: bool = False,
 ) -> WorkerPrincipal:
-    """Atomically rotate a worker principal, disabling and terminating the old principal."""
+    """Safely rotate a worker principal using staged login-block, termination, and cleanup."""
     _validate_pg_identifier(new_db_role)
     if role_kind not in {"queue", "execution"}:
         raise ValueError("role_kind must be 'queue' or 'execution'.")
 
     now = datetime.now(UTC)
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    old_role_name: str | None = None
+
+    # Stage A (Tx 1): Provision new PG role, block old PG role login, revoke old principal,
+    # and activate new principal atomically.
     try:
         stmt = select(Worker).where(Worker.name == worker_name)
         if is_pg:
@@ -472,43 +564,106 @@ def rotate_worker_principal(
         if old_role_name == new_db_role:
             raise ValueError("Replacement principal db_role must differ from current active role.")
 
+        existing_new = db.scalar(
+            select(WorkerPrincipal).where(WorkerPrincipal.db_role == new_db_role)
+        )
+        if existing_new is not None and (
+            existing_new.worker_id != worker.id or existing_new.role_kind != role_kind
+        ):
+            raise ValueError(
+                f"Principal '{new_db_role}' is already bound to another worker or role_kind."
+            )
+
         if create_pg_role and is_pg:
             if not new_password:
                 raise ValueError("new_password is required when create_pg_role=True.")
             _ensure_pg_role(db, db_role=new_db_role, password=new_password, role_kind=role_kind)
+            if old_role_name is not None:
+                _block_pg_role_login(db, db_role=old_role_name)
 
         if old_principal is not None:
             old_principal.status = "revoked"
             old_principal.revoked_at = now
             old_principal.updated_at = now
             db.flush()
-            if create_pg_role and is_pg:
-                _disable_pg_role_and_terminate(
-                    db, db_role=old_principal.db_role, role_kind=role_kind
-                )
 
-        new_principal = WorkerPrincipal(
-            db_role=new_db_role,
-            worker_id=worker.id,
-            role_kind=role_kind,
-            status="active",
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(new_principal)
+        if existing_new is None:
+            new_principal = WorkerPrincipal(
+                db_role=new_db_role,
+                worker_id=worker.id,
+                role_kind=role_kind,
+                status="active",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(new_principal)
+        else:
+            existing_new.status = "active"
+            existing_new.revoked_at = None
+            existing_new.updated_at = now
+            new_principal = existing_new
+
         db.commit()
         db.refresh(new_principal)
-        logger.info(
-            "worker.principal_rotated worker=%s role_kind=%s old_role=%s new_role=%s",
-            worker_name,
-            role_kind,
-            old_role_name,
-            new_db_role,
-        )
-        return new_principal
     except Exception:
         db.rollback()
         raise
+
+    # Stages B & C: Verify durable login block, terminate old sessions, and revoke old grants.
+    if create_pg_role and is_pg and old_role_name is not None:
+        try:
+            _verify_pg_role_login_blocked(db, db_role=old_role_name)
+            db.commit()
+            _terminate_pg_role_sessions(db, db_role=old_role_name)
+            db.commit()
+            _revoke_pg_role_privileges(db, db_role=old_role_name)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            if isinstance(exc, RoleRevocationError):
+                raise
+            raise RoleRevocationError(
+                f"Rotated principal to '{new_db_role}' but failed cleanup for old role "
+                f"'{old_role_name}' ({type(exc).__name__})."
+            ) from exc
+
+    logger.info(
+        "worker.principal_rotated worker=%s role_kind=%s old_role=%s new_role=%s",
+        worker_name,
+        role_kind,
+        old_role_name,
+        new_db_role,
+    )
+    return new_principal
+
+
+def cleanup_revoked_pg_role(db: Session, *, db_role: str) -> None:
+    """Idempotently complete PG login block, termination, and grant cleanup for revoked role."""
+    ident = _validate_pg_identifier(db_role)
+    principal = db.scalar(select(WorkerPrincipal).where(WorkerPrincipal.db_role == ident))
+    if principal is None:
+        raise ValueError(f"Principal '{ident}' not found.")
+    if principal.status != "revoked":
+        raise ValueError(f"Refusing cleanup for active principal '{ident}'.")
+    if db.bind is None or db.bind.dialect.name != "postgresql":
+        return
+
+    try:
+        _block_pg_role_login(db, db_role=ident)
+        db.commit()
+        _verify_pg_role_login_blocked(db, db_role=ident)
+        db.commit()
+        _terminate_pg_role_sessions(db, db_role=ident)
+        db.commit()
+        _revoke_pg_role_privileges(db, db_role=ident)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        if isinstance(exc, RoleRevocationError):
+            raise
+        raise RoleRevocationError(
+            f"Failed cleanup for revoked role '{ident}' ({type(exc).__name__})."
+        ) from exc
 
 
 def revoke_worker_identity(
@@ -517,9 +672,12 @@ def revoke_worker_identity(
     worker_name: str,
     manage_pg_roles: bool = True,
 ) -> Worker:
-    """Transactionally revoke worker, disable/terminate all DB roles, and clear active leases."""
+    """Multi-stage fail-closed revocation: durable login block -> session kill -> grant cleanup."""
     now = datetime.now(UTC)
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    principal_roles: list[str] = []
+
+    # Stage A (Tx 1): Revoke application identity, clear active leases, and durably block PG login.
     try:
         stmt = select(Worker).where(Worker.name == worker_name)
         if is_pg:
@@ -545,11 +703,16 @@ def revoke_worker_identity(
                 select(WorkerPrincipal).where(WorkerPrincipal.worker_id == worker.id)
             ).all()
         )
+        principal_roles = [p.db_role for p in principals]
+
+        if manage_pg_roles and is_pg:
+            for role_name in principal_roles:
+                _block_pg_role_login(db, db_role=role_name)
 
         worker.status = "revoked"
         worker.updated_at = now
         for principal in principals:
-            if principal.status == "active":
+            if principal.status != "revoked":
                 principal.status = "revoked"
                 principal.revoked_at = now
                 principal.updated_at = now
@@ -563,20 +726,7 @@ def revoke_worker_identity(
             .values(lease_token_hash=None, lease_expires_at=now, updated_at=now)
         )
 
-        if manage_pg_roles and is_pg:
-            for principal in principals:
-                _disable_pg_role_and_terminate(
-                    db, db_role=principal.db_role, role_kind=principal.role_kind
-                )
-
         db.commit()
-        db.refresh(worker)
-        logger.warning(
-            "worker.identity_revoked worker=%s principals=%d",
-            worker_name,
-            len(principals),
-        )
-        return worker
     except Exception as exc:
         db.rollback()
         if isinstance(exc, (ValueError, RoleRevocationError)):
@@ -584,6 +734,37 @@ def revoke_worker_identity(
         raise RoleRevocationError(
             f"Failed to revoke worker '{worker_name}' ({type(exc).__name__})."
         ) from exc
+
+    # Stage B & Stage C (only after Stage A NOLOGIN + app revocation are durably committed).
+    if manage_pg_roles and is_pg and principal_roles:
+        try:
+            for role_name in principal_roles:
+                _verify_pg_role_login_blocked(db, db_role=role_name)
+            db.commit()
+
+            for role_name in principal_roles:
+                _terminate_pg_role_sessions(db, db_role=role_name)
+            db.commit()
+
+            for role_name in principal_roles:
+                _revoke_pg_role_privileges(db, db_role=role_name)
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            if isinstance(exc, RoleRevocationError):
+                raise
+            raise RoleRevocationError(
+                f"Worker '{worker_name}' login disabled and status revoked, but post-block "
+                f"cleanup failed ({type(exc).__name__})."
+            ) from exc
+
+    db.refresh(worker)
+    logger.warning(
+        "worker.identity_revoked worker=%s principals=%d",
+        worker_name,
+        len(principal_roles),
+    )
+    return worker
 
 
 def revoke_worker_org_scope(

@@ -16,6 +16,7 @@ from app.orchestration.cancellation import finalize_cancelled_job
 from app.orchestration.identity_models import WorkerOrganizationScope, WorkerPrincipal
 from app.orchestration.models import ExecutionJob
 from app.orchestration.provision import (
+    cleanup_revoked_pg_role,
     provision_worker_identity,
     revoke_worker_identity,
     revoke_worker_org_scope,
@@ -195,3 +196,27 @@ def test_lease_token_hash_and_forged_or_expired_rejection(tmp_path: Path) -> Non
         assert complete_job(
             db, job_id=job.id, worker_id="w-tok", lease_token=token, now=now,
         ) is False
+
+
+def test_cleanup_revoked_pg_role_refuses_active_principal(tmp_path: Path) -> None:
+    """cleanup_revoked_pg_role must refuse to clean up an active or missing principal."""
+    sf = _make_sqlite_session_factory(tmp_path)
+    with sf() as db:
+        org = Organization(name="Org Clean", slug="org-clean", status="active")
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+
+        provision_worker_identity(
+            db,
+            worker_name="w-clean",
+            queue_db_role="aegis_w_clean_q",
+            exec_db_role="aegis_w_clean_e",
+            organization_ids=[org.id],
+        )
+
+        with pytest.raises(ValueError, match="Refusing cleanup for active principal"):
+            cleanup_revoked_pg_role(db, db_role="aegis_w_clean_q")
+
+        with pytest.raises(ValueError, match="not found"):
+            cleanup_revoked_pg_role(db, db_role="aegis_w_missing")

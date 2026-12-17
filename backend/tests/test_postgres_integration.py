@@ -3507,11 +3507,11 @@ def test_postgres_m8_2a_comprehensive_revocation_matrix() -> None:
                 )
             ) is True
 
-            # Verify Test G: failure during revocation rolls back; worker stays active
+            # Verify Test G: Stage A failure during login-block rolls back; worker stays active
             with (
                 patch(
-                    "app.orchestration.provision._disable_pg_role_and_terminate",
-                    side_effect=RoleRevocationError("simulated revocation failure"),
+                    "app.orchestration.provision._block_pg_role_login",
+                    side_effect=RoleRevocationError("simulated Stage A login-block failure"),
                 ),
                 pytest.raises(RoleRevocationError),
             ):
@@ -3558,6 +3558,848 @@ def test_postgres_m8_2a_comprehensive_revocation_matrix() -> None:
                             text(
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
                             )
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_concurrent_auth_during_revocation() -> None:
+    """Adversarial PG16 test: durable NOLOGIN blocks concurrent auth before session termination."""
+    import threading
+    from unittest.mock import patch
+
+    from sqlalchemy import Engine, create_engine, select
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration import provision as provision_mod
+    from app.orchestration.identity_models import Worker, WorkerPrincipal
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.provision import provision_worker_identity, revoke_worker_identity
+    from app.orchestration.queue import (
+        claim_next_jobs,
+        complete_job,
+        enqueue_job,
+        get_job_lease_token,
+        renew_lease,
+    )
+    from app.orchestration.schemas import JobSubmitRequest
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-conc-auth-{suffix}"
+    r_q = f"aegis_ca_q_{suffix}"
+    r_e = f"aegis_ca_e_{suffix}"
+    pw = "ConcAuthPass!123"
+    org_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Conc Auth Org", slug=f"conc-auth-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q,
+                exec_db_role=r_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            job, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "concurrent-auth"},
+                ),
+                organization_id=org_id,
+                validate_resources=False,
+            )
+
+        q_url = make_url(POSTGRES_URL).set(username=r_q, password=pw).render_as_string(
+            hide_password=False
+        )
+        e_url = make_url(POSTGRES_URL).set(username=r_e, password=pw).render_as_string(
+            hide_password=False
+        )
+        q_eng = create_engine(q_url, pool_size=1)
+        e_eng = create_engine(e_url, pool_size=1)
+        engines.extend([q_eng, e_eng])
+
+        q_conn = q_eng.connect()
+        e_conn = e_eng.connect()
+        assert q_conn.execute(text("SELECT session_user")).scalar() == r_q
+        assert e_conn.execute(text("SELECT session_user")).scalar() == r_e
+
+        q_factory = create_session_factory(q_eng)
+        with q_factory() as q_db:
+            claimed = claim_next_jobs(
+                q_db, worker_id=w_name, limit=1, lease_duration_seconds=30, use_db_principal=True
+            )
+            assert len(claimed) == 1
+            lease_tok = get_job_lease_token(claimed[0])
+            assert lease_tok is not None
+
+        stage_a_committed = threading.Event()
+        concurrent_auth_checked = threading.Event()
+        concurrent_results: dict[str, str] = {}
+
+        def _concurrent_login_attacker() -> None:
+            assert stage_a_committed.wait(timeout=10)
+            for label, target_url in (("queue", q_url), ("execution", e_url)):
+                att_eng = create_engine(target_url, pool_size=1)
+                try:
+                    with att_eng.connect() as conn:
+                        conn.execute(text("SELECT 1"))
+                    concurrent_results[label] = "unexpected_success"
+                except (OperationalError, InterfaceError, ProgrammingError) as exc:
+                    concurrent_results[label] = f"rejected:{type(exc).__name__}"
+                finally:
+                    att_eng.dispose()
+            concurrent_auth_checked.set()
+
+        orig_terminate = provision_mod._terminate_pg_role_sessions
+
+        def _coordinated_terminate(db_sess: object, *, db_role: str, **kwargs: object) -> None:
+            if not stage_a_committed.is_set():
+                stage_a_committed.set()
+                assert concurrent_auth_checked.wait(timeout=10)
+            orig_terminate(db_sess, db_role=db_role, **kwargs)  # type: ignore[arg-type]
+
+        attacker_thread = threading.Thread(target=_concurrent_login_attacker, daemon=True)
+        attacker_thread.start()
+
+        with (
+            patch.object(
+                provision_mod, "_terminate_pg_role_sessions", side_effect=_coordinated_terminate
+            ),
+            admin_factory() as db,
+        ):
+            revoke_worker_identity(db, worker_name=w_name)
+
+        attacker_thread.join(timeout=10)
+        assert not attacker_thread.is_alive()
+        assert concurrent_results.get("queue", "").startswith("rejected:")
+        assert concurrent_results.get("execution", "").startswith("rejected:")
+
+        # Pre-existing authenticated sessions must have been terminated
+        for existing_conn in (q_conn, e_conn):
+            with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+                existing_conn.execute(text("SELECT 1"))
+            existing_conn.close()
+
+        # Zero authenticated sessions remain and DB/app records report revoked
+        with admin_factory() as db:
+            active_sessions = int(
+                db.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM pg_stat_activity "
+                        "WHERE usename IN (:rq, :re)"
+                    ),
+                    {"rq": r_q, "re": r_e},
+                )
+                or 0
+            )
+            assert active_sessions == 0
+
+            w_row = db.scalar(select(Worker).where(Worker.name == w_name))
+            assert w_row is not None and w_row.status == "revoked"
+            p_rows = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(WorkerPrincipal.worker_id == w_row.id)
+                ).all()
+            )
+            assert len(p_rows) == 2 and all(p.status == "revoked" for p in p_rows)
+
+            job_row = db.get(ExecutionJob, job.id)
+            assert job_row is not None and job_row.lease_token_hash is None
+
+        # Even if a lease operation were attempted, it fails (DB login blocked + lease cleared)
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            with q_factory() as q_db:
+                renew_lease(
+                    q_db,
+                    job_id=job.id,
+                    worker_id=w_name,
+                    lease_duration_seconds=30,
+                    lease_token=lease_tok,
+                    use_db_principal=True,
+                )
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            with q_factory() as q_db:
+                complete_job(
+                    q_db,
+                    job_id=job.id,
+                    worker_id=w_name,
+                    lease_token=lease_tok,
+                    use_db_principal=True,
+                )
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_organization_scopes WHERE organization_id = :oid"
+                        ),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                conn.execute(
+                    text(
+                        "DELETE FROM worker_principals WHERE worker_id IN "
+                        "(SELECT id FROM workers WHERE name = :wn)"
+                    ),
+                    {"wn": w_name},
+                )
+                conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
+                for rn in (r_q, r_e):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_default_privileges_revocation() -> None:
+    """Verify pg_default_acl cleanup for schema-specific and global default privileges."""
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration.provision import provision_worker_identity, revoke_worker_identity
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-dacl-{suffix}"
+    r_q = f"aegis_dacl_q_{suffix}"
+    r_e = f"aegis_dacl_e_{suffix}"
+    r_unrel = f"aegis_dacl_unrel_{suffix}"
+    sch_name = f"sch_dacl_{suffix}"
+    pw = "DefaultAclPass!123"
+    org_id: uuid.UUID | None = None
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Default ACL Org", slug=f"dacl-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_unrel} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"CREATE SCHEMA {sch_name}"))
+            db.commit()
+
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q,
+                exec_db_role=r_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+
+            # Grant schema-specific default privileges (tables, sequences, functions) + global
+            db.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES IN SCHEMA {sch_name} "
+                    f"GRANT SELECT ON TABLES TO {r_e}, {r_unrel}"
+                )
+            )
+            db.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES IN SCHEMA {sch_name} "
+                    f"GRANT USAGE ON SEQUENCES TO {r_e}, {r_unrel}"
+                )
+            )
+            db.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES IN SCHEMA {sch_name} "
+                    f"GRANT EXECUTE ON FUNCTIONS TO {r_e}, {r_unrel}"
+                )
+            )
+            db.execute(
+                text(f"ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO {r_q}, {r_unrel}")
+            )
+            db.commit()
+
+            def _count_default_acls(role_name: str) -> int:
+                return int(
+                    db.scalar(
+                        text(
+                            "SELECT COUNT(*) FROM pg_default_acl d "
+                            "CROSS JOIN LATERAL aclexplode(d.defaclacl) acl "
+                            "JOIN pg_roles g ON g.oid = acl.grantee "
+                            "WHERE g.rolname = :rn"
+                        ),
+                        {"rn": role_name},
+                    )
+                    or 0
+                )
+
+            assert _count_default_acls(r_e) >= 3
+            assert _count_default_acls(r_q) >= 1
+            unrel_before = _count_default_acls(r_unrel)
+            assert unrel_before >= 4
+
+            revoke_worker_identity(db, worker_name=w_name)
+
+            # Target worker roles must no longer appear in pg_default_acl
+            assert _count_default_acls(r_e) == 0
+            assert _count_default_acls(r_q) == 0
+            # Unrelated role's default privileges must be preserved
+            assert _count_default_acls(r_unrel) == unrel_before
+
+            # Newly created objects after revocation must not grant access to r_e, but do to r_unrel
+            db.execute(text(f"CREATE TABLE {sch_name}.post_tbl (id INT)"))
+            db.execute(text(f"CREATE SEQUENCE {sch_name}.post_seq"))
+            db.execute(
+                text(
+                    f"CREATE FUNCTION {sch_name}.post_fn() RETURNS INT "
+                    "LANGUAGE SQL AS $$ SELECT 1 $$"
+                )
+            )
+            db.execute(text(f"REVOKE ALL ON FUNCTION {sch_name}.post_fn() FROM PUBLIC"))
+            db.commit()
+
+            assert bool(
+                db.scalar(
+                    text("SELECT has_table_privilege(:rn, :obj, 'SELECT')"),
+                    {"rn": r_e, "obj": f"{sch_name}.post_tbl"},
+                )
+            ) is False
+            assert bool(
+                db.scalar(
+                    text("SELECT has_sequence_privilege(:rn, :obj, 'USAGE')"),
+                    {"rn": r_e, "obj": f"{sch_name}.post_seq"},
+                )
+            ) is False
+            assert bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:rn, :obj, 'EXECUTE')"),
+                    {"rn": r_e, "obj": f"{sch_name}.post_fn()"},
+                )
+            ) is False
+            assert bool(
+                db.scalar(
+                    text("SELECT has_table_privilege(:rn, :obj, 'SELECT')"),
+                    {"rn": r_unrel, "obj": f"{sch_name}.post_tbl"},
+                )
+            ) is True
+    finally:
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM worker_organization_scopes WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                conn.execute(
+                    text(
+                        "DELETE FROM worker_principals WHERE worker_id IN "
+                        "(SELECT id FROM workers WHERE name = :wn)"
+                    ),
+                    {"wn": w_name},
+                )
+                conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {sch_name} CASCADE"))
+                for rn in (r_q, r_e, r_unrel):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM {rn}")
+                        )
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_staged_partial_failure_and_retry() -> None:
+    """Real PG16 partial failure after Stage A/B + real REVOKE keeps fail-closed state & retries."""
+    from unittest.mock import patch
+
+    from sqlalchemy import Engine, create_engine, select
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration import provision as provision_mod
+    from app.orchestration.identity_models import Worker, WorkerPrincipal
+    from app.orchestration.provision import (
+        RoleRevocationError,
+        provision_worker_identity,
+        revoke_worker_identity,
+    )
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-pfail-{suffix}"
+    r_q = f"aegis_pf_q_{suffix}"
+    r_e = f"aegis_pf_e_{suffix}"
+    r_extra = f"aegis_pf_extra_{suffix}"
+    pw = "PartialFailPass!123"
+    org_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Partial Fail Org", slug=f"pfail-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            db.execute(text(f"CREATE ROLE {r_extra} NOLOGIN"))
+            db.commit()
+
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q,
+                exec_db_role=r_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            db.execute(text(f"GRANT {r_extra} TO {r_q}"))
+            db.commit()
+
+        q_url = make_url(POSTGRES_URL).set(username=r_q, password=pw).render_as_string(
+            hide_password=False
+        )
+        q_eng = create_engine(q_url, pool_size=1)
+        engines.append(q_eng)
+        q_conn = q_eng.connect()
+        assert q_conn.execute(text("SELECT session_user")).scalar() == r_q
+
+        # Allow Stage A, Stage B, and first role's real _revoke_pg_role_privileges to execute,
+        # then inject failure on the second role inside Stage C!
+        orig_revoke_privs = provision_mod._revoke_pg_role_privileges
+        calls = {"count": 0}
+
+        def _fail_on_second_role(db_sess: object, *, db_role: str) -> None:
+            calls["count"] += 1
+            orig_revoke_privs(db_sess, db_role=db_role)  # type: ignore[arg-type]
+            if calls["count"] == 2:
+                raise RoleRevocationError("injected Stage C failure after real REVOKE")
+
+        with (
+            patch.object(
+                provision_mod, "_revoke_pg_role_privileges", side_effect=_fail_on_second_role
+            ),
+            admin_factory() as db,
+            pytest.raises(RoleRevocationError, match="injected Stage C failure"),
+        ):
+            revoke_worker_identity(db, worker_name=w_name)
+
+        # Verify partial-failure state:
+        # 1. Stage C Tx 2 rolled back (r_extra membership on r_q was rolled back with Tx 2)
+        # 2. Stage A NOLOGIN + app status='revoked' remained durably committed
+        # 3. Stage B terminated existing q_conn session
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            q_conn.execute(text("SELECT 1"))
+        q_conn.close()
+
+        with admin_factory() as db:
+            for rn in (r_q, r_e):
+                assert bool(
+                    db.scalar(
+                        text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    )
+                ) is False
+            w_row = db.scalar(select(Worker).where(Worker.name == w_name))
+            assert w_row is not None and w_row.status == "revoked"
+            p_rows = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(WorkerPrincipal.worker_id == w_row.id)
+                ).all()
+            )
+            assert all(p.status == "revoked" for p in p_rows)
+
+            # Retry completes Stage C cleanly
+            revoke_worker_identity(db, worker_name=w_name)
+            rem_mems = int(
+                db.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM pg_auth_members m "
+                        "JOIN pg_roles u ON u.oid = m.member "
+                        "WHERE u.rolname IN (:rq, :re)"
+                    ),
+                    {"rq": r_q, "re": r_e},
+                )
+                or 0
+            )
+            assert rem_mems == 0
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM worker_organization_scopes WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                conn.execute(
+                    text(
+                        "DELETE FROM worker_principals WHERE worker_id IN "
+                        "(SELECT id FROM workers WHERE name = :wn)"
+                    ),
+                    {"wn": w_name},
+                )
+                conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
+                for rn in (r_q, r_e, r_extra):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
+    """Adversarial PG16 tests for rotation failures across all stages & recovery cleanup."""
+    from unittest.mock import patch
+
+    from sqlalchemy import Engine, create_engine, select
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration import provision as provision_mod
+    from app.orchestration.identity_models import WorkerPrincipal
+    from app.orchestration.provision import (
+        RoleRevocationError,
+        UnsafePostgresRoleError,
+        cleanup_revoked_pg_role,
+        provision_worker_identity,
+        rotate_worker_principal,
+    )
+    from app.orchestration.queue import claim_next_jobs, enqueue_job
+    from app.orchestration.schemas import JobSubmitRequest
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-rot-{suffix}"
+    r_q1 = f"aegis_rot_q1_{suffix}"
+    r_e1 = f"aegis_rot_e1_{suffix}"
+    r_unsafe = f"aegis_rot_unsafe_{suffix}"
+    r_q2 = f"aegis_rot_q2_{suffix}"
+    r_q3 = f"aegis_rot_q3_{suffix}"
+    pw = "RotateHardPass!123"
+    org_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Rotate Org", slug=f"rot-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_unsafe} LOGIN PASSWORD '{pw}' SUPERUSER"
+                )
+            )
+            db.commit()
+
+            worker = provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q1,
+                exec_db_role=r_e1,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "rot-check"},
+                ),
+                organization_id=org_id,
+                validate_resources=False,
+            )
+
+            # 1. Failure during replacement role provisioning (unsafe role) -> rolls back cleanly
+            with pytest.raises(UnsafePostgresRoleError):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="queue",
+                    new_db_role=r_unsafe,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
+            assert bool(
+                db.scalar(
+                    text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                    {"rn": r_q1},
+                )
+            ) is True
+            active_q = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(
+                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.role_kind == "queue",
+                        WorkerPrincipal.status == "active",
+                    )
+                ).all()
+            )
+            assert [p.db_role for p in active_q] == [r_q1]
+
+            # 2. Failure during old-role login blocking -> Tx 1 rolls back cleanly
+            with (
+                patch.object(
+                    provision_mod,
+                    "_block_pg_role_login",
+                    side_effect=RoleRevocationError("block fail"),
+                ),
+                pytest.raises(RoleRevocationError),
+            ):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="queue",
+                    new_db_role=r_q2,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
+            assert (
+                db.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :rn"), {"rn": r_q2}) is None
+            )
+            active_q = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(
+                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.role_kind == "queue",
+                        WorkerPrincipal.status == "active",
+                    )
+                ).all()
+            )
+            assert [p.db_role for p in active_q] == [r_q1]
+
+            # 3. Failure during new-principal activation (commit failure) -> Tx 1 rolls back cleanly
+            with (
+                patch.object(db, "commit", side_effect=RuntimeError("commit fail")),
+                pytest.raises(RuntimeError, match="commit fail"),
+            ):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="queue",
+                    new_db_role=r_q2,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
+            assert (
+                db.scalar(text("SELECT 1 FROM pg_roles WHERE rolname = :rn"), {"rn": r_q2}) is None
+            )
+            assert bool(
+                db.scalar(
+                    text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                    {"rn": r_q1},
+                )
+            ) is True
+
+        # 4. Failure during old-session termination (after Tx 1 commits)
+        q1_url = make_url(POSTGRES_URL).set(username=r_q1, password=pw).render_as_string(
+            hide_password=False
+        )
+        q1_eng = create_engine(q1_url, pool_size=1)
+        engines.append(q1_eng)
+        q1_factory = create_session_factory(q1_eng)
+
+        with (
+            patch.object(
+                provision_mod,
+                "_terminate_pg_role_sessions",
+                side_effect=RoleRevocationError("term fail"),
+            ),
+            admin_factory() as db,
+            pytest.raises(RoleRevocationError, match="term fail"),
+        ):
+            rotate_worker_principal(
+                db,
+                worker_name=w_name,
+                role_kind="queue",
+                new_db_role=r_q2,
+                new_password=pw,
+                create_pg_role=True,
+            )
+
+        # Old role is NOLOGIN & revoked in worker_principals; stale q1 session cannot claim jobs!
+        with q1_factory() as stale_db:
+            with pytest.raises(ProgrammingError):
+                claim_next_jobs(
+                    stale_db, worker_id=w_name, limit=1, use_db_principal=True
+                )
+        q1_eng.dispose()
+
+        with admin_factory() as db:
+            assert bool(
+                db.scalar(
+                    text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                    {"rn": r_q1},
+                )
+            ) is False
+            active_q = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(
+                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.role_kind == "queue",
+                        WorkerPrincipal.status == "active",
+                    )
+                ).all()
+            )
+            assert [p.db_role for p in active_q] == [r_q2]
+            # Recover old role cleanup
+            cleanup_revoked_pg_role(db, db_role=r_q1)
+
+        # 5. Failure during old-role privilege cleanup -> recover via cleanup_revoked_pg_role
+        with (
+            patch.object(
+                provision_mod,
+                "_revoke_pg_role_privileges",
+                side_effect=RoleRevocationError("priv cleanup fail"),
+            ),
+            admin_factory() as db,
+            pytest.raises(RoleRevocationError, match="priv cleanup fail"),
+        ):
+            rotate_worker_principal(
+                db,
+                worker_name=w_name,
+                role_kind="queue",
+                new_db_role=r_q3,
+                new_password=pw,
+                create_pg_role=True,
+            )
+
+        with admin_factory() as db:
+            cleanup_revoked_pg_role(db, db_role=r_q2)
+            rem_mems = int(
+                db.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM pg_auth_members m "
+                        "JOIN pg_roles u ON u.oid = m.member WHERE u.rolname = :rn"
+                    ),
+                    {"rn": r_q2},
+                )
+                or 0
+            )
+            assert rem_mems == 0
+
+        # Newest active principal r_q3 works end-to-end
+        q3_url = make_url(POSTGRES_URL).set(username=r_q3, password=pw).render_as_string(
+            hide_password=False
+        )
+        q3_eng = create_engine(q3_url, pool_size=1)
+        engines.append(q3_eng)
+        q3_factory = create_session_factory(q3_eng)
+        with q3_factory() as q3_db:
+            claimed = claim_next_jobs(q3_db, worker_id=w_name, limit=1, use_db_principal=True)
+            assert len(claimed) == 1
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_organization_scopes WHERE organization_id = :oid"
+                        ),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                conn.execute(
+                    text(
+                        "DELETE FROM worker_principals WHERE worker_id IN "
+                        "(SELECT id FROM workers WHERE name = :wn)"
+                    ),
+                    {"wn": w_name},
+                )
+                conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
+                for rn in (r_q1, r_e1, r_unsafe, r_q2, r_q3):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
                         )
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:

@@ -19,19 +19,30 @@ Granting `BYPASSRLS` to the entire `DurableWorker` process is **unsafe under a w
 
 ---
 
-## 3. Evaluation of Worker RLS Alternatives
+## 3. Evaluation of Worker Isolation Models (Proposed M8.2 Architecture)
 
-| Criterion | Alt A: `SECURITY DEFINER` Queue Functions | Alt B: Split Roles (`aegis_queue` + `aegis_app`) | Alt C: Separate Claim & Execution Sessions w/ `SET LOCAL` |
+> **Status Note:** All models below are **proposed M8.2 architecture** and are not implemented or tested in M7.5 (`1cf800a`).
+
+### 3.1 Four Distinct Security Properties
+To avoid conflating SQL table protection with worker-compromise containment, the architecture separates four independent properties:
+1. **Preventing direct SQL access to queue tables:** Achieved by revoking all direct `SELECT`/`INSERT`/`UPDATE`/`DELETE` grants on `execution_jobs`, `organizations`, and domain tables from queue roles, routing all queue operations through hardened `SECURITY DEFINER` functions (`SET search_path = pg_catalog, public`, `REVOKE ALL FROM PUBLIC`).
+2. **Restricting which jobs a worker can claim:** **Not** achieved by `SECURITY DEFINER` alone if every worker shares an unrestricted `aegis_queue` role; requires per-worker DB credentials (`session_user`) mapped to an explicit organization allowlist (`worker_organization_scopes`).
+3. **Restricting cumulative cross-tenant payload access:** `worker_max_concurrent_jobs_per_org` bounds simultaneous slots, **not** sequential claiming over time. Preventing cumulative cross-tenant payload access requires restricting the worker's authorized organization scope (single-tenant or dedicated pool).
+4. **Restricting actions against another worker's lease:** Requires DB-verified worker identity (`session_user`, ignoring caller-supplied `p_worker_id`) **and** server-generated opaque `lease_token` verification on every lease renewal, completion, failure, or cancellation call.
+
+### 3.2 Comparison of Worker Architecture Alternatives
+
+| Criterion | Model 1: Shared `aegis_queue` + `SECURITY DEFINER` (No Per-Worker Identity/Tokens) | Model 2: Per-Worker DB Credentials (`session_user`) + `worker_organization_scopes` + Lease Tokens | Model 3: Dedicated Per-Tenant Worker Pools (1 Org per Worker Credential) |
 | :--- | :--- | :--- | :--- |
-| **`SKIP LOCKED` & `Organization` Lock** | Preserved inside `SECURITY DEFINER` function | Preserved on `execution_jobs` & `organizations(id)` | Preserved on claim session; execution session scoped by `SET LOCAL` |
-| **Lease Recovery / Retry / Cancel** | Narrowly scoped `SECURITY DEFINER` functions for `recover_expired_leases` & `renew_lease` | `aegis_queue` has privileges **only** on `execution_jobs`, `organizations(id)`, `worker_heartbeats` | Execution handlers run in separate session with `SET LOCAL` |
-| **Worker Compromise Blast Radius** | **Smallest:** worker cannot query arbitrary `execution_jobs` or any domain table directly | **Small:** `aegis_queue` has zero grants on domain tables; `aegis_app` is bound by `FORCE RLS` | **Medium if claimer has `BYPASSRLS`; Small if combined with A or B** |
-| **Pool Reuse Safety** | `SET LOCAL` resets at `COMMIT`/`ROLLBACK` | Separate pools/engines for `aegis_queue` vs `aegis_app` | Separate claim vs execution sessions; `SET LOCAL` per transaction |
+| **Direct Table Access (`execution_jobs` / Domain)** | Blocked (`aegis_queue` has zero direct table grants; `exec_db` uses `aegis_app` + `FORCE RLS`) | Blocked (same) | Blocked (same) |
+| **Worker Identity & Lease Fencing** | **Weak:** shared DB login cannot distinguish workers; `p_worker_id` can be spoofed | **Strong:** `session_user` verified in DB + opaque `lease_token_hash` required | **Strong:** `session_user` + `lease_token_hash` |
+| **Cumulative Cross-Tenant Payload Access** | **Unbounded across all orgs** (worker can loop `claim -> read -> fail/complete`) | **Bounded to worker's allowlisted orgs** (cannot claim ungranted orgs) | **Eliminated across tenants** (worker can only ever claim its single tenant) |
+| **Operational Trade-offs** | Simplest ops (single `aegis_queue` credential, shared pool) | Moderate ops (per-worker DB logins + scope table management) | **Highest ops cost:** per-tenant worker processes, DB roles, idle overhead, connection scaling |
 
-### Recommended Least-Privilege Design (Proposed M8.2 Architecture — Options A + B + C)
-1. **API Service (`aegis_app` role):** Non-superuser, non-owner role with `ENABLE` + `FORCE ROW LEVEL SECURITY` on all 11 domain tables (`NO BYPASSRLS`). Every transaction sets `set_config('app.current_organization_id', '<org_uuid>', true)`.
-2. **Worker Execution Session (`exec_db` only):** Connects as **`aegis_app`** (subject to `FORCE ROW LEVEL SECURITY`, **no `BYPASSRLS`**) via a dedicated `execution_session_factory`. Inside `_execute_claimed_job_inner` (`worker.py:214`), immediately upon opening `exec_db` and **before** `asyncio.create_task(handler(exec_db, ...))`, bind `exec_db.info["organization_id"] = str(job.organization_id)` and initialize `set_config` if `exec_db.in_transaction()`.
-3. **Worker Queue-Maintenance Sessions (`rec_db`, `hb_db`, `claim_db`, `err_db`, `cancel_db`, `finish_db`):** Connect as **`aegis_queue`** via a separate `queue_session_factory` with **zero direct table grants** on `execution_jobs` or domain tables, invoking narrowly scoped **`SECURITY DEFINER` PostgreSQL functions** (see Section 7.2 and Section 7.3).
+### 3.3 Recommended Design Path (Proposed M8.2 Baseline + High-Isolation Option)
+- **Strongest Isolation:** **Model 3 (Dedicated Per-Tenant Worker Pools)** provides the strongest isolation by eliminating cross-tenant payload access and lease interference even under full worker process compromise, at the cost of per-tenant worker provisioning and connection scaling.
+- **Pragmatic Default Baseline (Model 1 -> Model 2):** Start M8.2 with split roles (**`aegis_app`** with `FORCE RLS` for API and worker `exec_db`, **`aegis_queue`** with zero direct table grants and hardened `SECURITY DEFINER` functions for `rec_db`, `hb_db`, `claim_db`, `err_db`, `cancel_db`, `finish_db`), **explicitly acknowledging** Model 1's residual shared-pool risk (Section 7.3), and adopt **Model 2** (per-worker `session_user` credentials, `worker_organization_scopes`, and opaque lease tokens — see Section 7.4) or **Model 3** for multi-tenant deployments requiring worker-compromise containment.
+- **Worker Session Split:** Inside `_execute_claimed_job_inner` (`worker.py:214`), `exec_db` uses `aegis_app` (initialized with `exec_db.info["organization_id"] = str(job.organization_id)` + `set_config` before `asyncio.create_task(handler(exec_db, ...))`), while `rec_db`, `hb_db`, `claim_db`, `err_db`, `cancel_db`, and `finish_db` use the queue role.
 
 ---
 
@@ -145,7 +156,22 @@ Inspected `backend/app/orchestration/worker.py`:
 | **D. Claim repeatedly while respecting `max_concurrent_jobs_per_org`** | **Yes** | Concurrency cap only bounds simultaneous slots, not sequential claim-and-complete loops | Per-tenant worker isolation & claim-rate anomaly detection | Inherent to shared pull-queue workers |
 | **E. Exploit `SECURITY DEFINER` args/grants to read unclaimed jobs** | **Prevented if hardened** | `REVOKE` table grants from `aegis_queue`, fixed `search_path`, no dynamic SQL, `RETURNING` only claimed rows | Strict SQL review & PG16 privilege tests | Any SQL bug in `SECURITY DEFINER` body |
 
-### 7.4 11-Table RLS Policy Verification (`USING` + `WITH CHECK`)
+### 7.4 Proposed Worker Identity Authorization & Lease Token Design (Model 2 / Model 3)
+To eliminate `p_worker_id` spoofing, cross-worker lease interference, and unrestricted cross-tenant claiming:
+1. **Database-Verifiable Worker Identity (`session_user`):** Each worker instance (or dedicated tenant pool) connects with its own PostgreSQL login role (e.g., `aegis_worker_<id>`) granted `EXECUTE` only on the queue `SECURITY DEFINER` functions. A shared database login **cannot** distinguish individual worker processes.
+2. **Database-Controlled Mapping & Organization Scope (Non-Writable by Workers):**
+   - `worker_principals(db_role TEXT PRIMARY KEY, worker_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL)`
+   - `worker_organization_scopes(worker_id TEXT REFERENCES worker_principals(worker_id), organization_id UUID REFERENCES organizations(id), PRIMARY KEY (worker_id, organization_id))`
+3. **Claim Authorization (`aegis_claim_next_jobs`):**
+   - Derives `v_worker_id` from `session_user` via `worker_principals` (`status = 'active'`), **ignoring** any caller-supplied `p_worker_id`.
+   - Restricts `FOR UPDATE SKIP LOCKED` selection to `EXISTS (SELECT 1 FROM worker_organization_scopes s WHERE s.worker_id = v_worker_id AND s.organization_id = execution_jobs.organization_id)`.
+   - Generates a server-side opaque `v_lease_token` (`encode(gen_random_bytes(32), 'hex')`), stores `sha256(v_lease_token)` in `execution_jobs.lease_token_hash`, and returns `v_lease_token` once to the claiming worker.
+4. **Lease Fencing Verification (`renew_lease`, `complete_job`, `fail_or_retry_job`, `finalize_cancelled_job`, `update_job_result_ref`):**
+   - Derive `v_worker_id` from `session_user` and verify `WHERE id = p_job_id AND worker_id = v_worker_id AND status = 'running' AND lease_token_hash = sha256(p_lease_token)` (and clear `lease_token_hash` upon completion/failure/cancellation/expiry).
+   - A worker **cannot** renew, complete, fail, cancel, or recover another worker's active lease, nor claim jobs outside `worker_organization_scopes`.
+5. **Allowlisted Multi-Org Workers vs Per-Tenant Workers:** A worker mapped in `worker_organization_scopes` to a limited subset of organizations is isolated from all ungranted organizations, but can still sequentially claim across its own allowlist. **Dedicated per-tenant worker credentials (`worker_organization_scopes` = 1 organization)** provide the strongest isolation (zero cross-tenant payload access), at the operational cost of per-tenant worker processes, DB roles, and connection pools.
+
+### 7.5 11-Table RLS Policy Verification (`USING` + `WITH CHECK`)
 - **Context Expression (Fail-Closed):**
   ```sql
   CASE

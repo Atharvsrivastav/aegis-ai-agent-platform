@@ -698,15 +698,13 @@ def revoke_worker_identity(
 
     # Stage A (Tx 1): Revoke application identity, clear active leases, and durably block PG login.
     try:
-        stmt = select(Worker).where(Worker.name == worker_name)
-        if is_pg:
-            stmt = stmt.with_for_update()
-        worker = db.scalar(stmt)
+        worker = db.scalar(select(Worker).where(Worker.name == worker_name))
         if worker is None:
             raise ValueError(f"Worker '{worker_name}' not found.")
 
         if is_pg:
-            # Lock running jobs for this worker in deterministic ID order before clearing leases.
+            # Lock running jobs BEFORE workers FOR UPDATE to match aegis_renew_lease lock order
+            # (execution_jobs -> workers) and prevent AB-BA deadlocks during concurrent renewal.
             db.scalars(
                 select(ExecutionJob.id)
                 .where(
@@ -716,6 +714,11 @@ def revoke_worker_identity(
                 .order_by(ExecutionJob.id.asc())
                 .with_for_update()
             ).all()
+            worker = db.scalar(
+                select(Worker).where(Worker.name == worker_name).with_for_update()
+            )
+            if worker is None:
+                raise ValueError(f"Worker '{worker_name}' not found.")
 
         principals = list(
             db.scalars(

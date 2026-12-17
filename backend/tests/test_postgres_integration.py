@@ -4412,7 +4412,7 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
 
     from sqlalchemy import Engine, create_engine, select
     from sqlalchemy.engine import make_url
-    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+    from sqlalchemy.exc import InterfaceError, InternalError, OperationalError, ProgrammingError
 
     from app.db.session import create_session_factory
     from app.models.agent import AgentDefinition
@@ -4796,13 +4796,20 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
                     )
                     conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wn})
                 for rn in (r_tq, r_te, r_uq, r_ue):
-                    exists = conn.execute(
-                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
-                        {"rn": rn},
-                    ).scalar()
-                    if exists:
-                        conn.execute(text(f"DROP OWNED BY {rn}"))
-                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+                    for attempt in range(3):
+                        try:
+                            with admin_engine.begin() as role_conn:
+                                exists = role_conn.execute(
+                                    text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                                    {"rn": rn},
+                                ).scalar()
+                                if exists:
+                                    role_conn.execute(text(f"DROP OWNED BY {rn}"))
+                                    role_conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+                            break
+                        except InternalError:
+                            if attempt == 2:
+                                raise
         finally:
             admin_engine.dispose()
             get_settings.cache_clear()

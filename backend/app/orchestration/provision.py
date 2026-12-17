@@ -43,8 +43,20 @@ class UnsafePostgresRoleError(ValueError):
     """Raised when an existing PostgreSQL role violates least-privilege requirements."""
 
 
+class UnsafeRoleOwnershipError(UnsafePostgresRoleError):
+    """Raised when a worker role (directly or via inheritance) owns PG objects or schemas."""
+
+
+class RevokedIdentityReuseError(ValueError):
+    """Raised when provisioning or rotation attempts to silently reuse a revoked identity."""
+
+
 class RoleRevocationError(RuntimeError):
     """Raised when database-level worker principal revocation fails (fail-closed)."""
+
+
+class EffectivePrivilegeError(RoleRevocationError):
+    """Raised when effective PostgreSQL privileges remain after revocation (e.g. PUBLIC)."""
 
 
 def _validate_pg_identifier(name: str) -> str:
@@ -53,12 +65,83 @@ def _validate_pg_identifier(name: str) -> str:
     return name
 
 
+def _find_pg_role_ownership(db: Session, *, db_role: str) -> list[tuple[str, str, str]]:
+    """Return (object_kind, qualified_name, owner_role) owned directly or via inheritance."""
+    ident = _validate_pg_identifier(db_role)
+    rows = db.execute(
+        text(
+            "WITH RECURSIVE role_tree AS ("
+            "  SELECT r.oid, r.rolname FROM pg_roles r WHERE r.rolname = :rname "
+            "  UNION "
+            "  SELECT r.oid, r.rolname FROM pg_auth_members m "
+            "  JOIN role_tree rt ON rt.oid = m.member "
+            "  JOIN pg_roles r ON r.oid = m.roleid"
+            ") "
+            "SELECT 'schema' AS kind, ns.nspname AS qname, rt.rolname AS owner "
+            "FROM pg_namespace ns "
+            "JOIN role_tree rt ON rt.oid = ns.nspowner "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "UNION ALL "
+            "SELECT CASE c.relkind "
+            "  WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' "
+            "  WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized_view' "
+            "  WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign_table' "
+            "  ELSE 'relation' END AS kind, "
+            "  ns.nspname || '.' || c.relname AS qname, rt.rolname AS owner "
+            "FROM pg_class c "
+            "JOIN pg_namespace ns ON ns.oid = c.relnamespace "
+            "JOIN role_tree rt ON rt.oid = c.relowner "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+            "UNION ALL "
+            "SELECT CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END AS kind, "
+            "  ns.nspname || '.' || p.proname AS qname, rt.rolname AS owner "
+            "FROM pg_proc p "
+            "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+            "JOIN role_tree rt ON rt.oid = p.proowner "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "UNION ALL "
+            "SELECT 'type' AS kind, ns.nspname || '.' || t.typname AS qname, rt.rolname AS owner "
+            "FROM pg_type t "
+            "JOIN pg_namespace ns ON ns.oid = t.typnamespace "
+            "JOIN role_tree rt ON rt.oid = t.typowner "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "  AND t.typtype IN ('e', 'd', 'r', 'm') "
+            "ORDER BY kind, qname"
+        ),
+        {"rname": ident},
+    ).all()
+    return [(str(kind), str(qname), str(owner)) for kind, qname, owner in rows]
+
+
+def _assert_no_pg_ownership(
+    db: Session,
+    *,
+    db_role: str,
+    for_revocation: bool = False,
+) -> None:
+    """Fail closed if db_role (or any inherited role) owns non-system PG objects or schemas."""
+    owned = _find_pg_role_ownership(db, db_role=db_role)
+    if not owned:
+        return
+    sample = ", ".join(f"{k} {qn} (owner={own})" for k, qn, own in owned[:5])
+    msg = (
+        f"PostgreSQL role '{db_role}' owns or inherits ownership of protected objects "
+        f"({len(owned)} total: {sample}). Manual ownership transfer to a trusted non-login "
+        "owner role is required."
+    )
+    if for_revocation:
+        raise RoleRevocationError(msg)
+    raise UnsafeRoleOwnershipError(msg)
+
+
 def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> None:
-    """Reject existing PostgreSQL roles with unsafe attributes, memberships, or grants."""
+    """Reject existing PostgreSQL roles with unsafe attributes, ownership, or grants."""
     ident = _validate_pg_identifier(db_role)
     attrs = db.execute(
         text(
-            "SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls "
+            "SELECT rolsuper, rolcreaterole, rolcreatedb, "
+            "rolreplication, rolbypassrls, rolcanlogin "
             "FROM pg_roles WHERE rolname = :rname"
         ),
         {"rname": ident},
@@ -66,12 +149,42 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
     if attrs is None:
         raise UnsafePostgresRoleError(f"Role '{ident}' does not exist.")
 
+    rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls, rolcanlogin = attrs
+    if not bool(rolcanlogin):
+        raise UnsafePostgresRoleError(
+            f"Existing role '{ident}' has NOLOGIN; refusing to reactivate disabled role."
+        )
+
     flag_names = ("SUPERUSER", "CREATEROLE", "CREATEDB", "REPLICATION", "BYPASSRLS")
-    bad_flags = [label for label, val in zip(flag_names, attrs, strict=True) if bool(val)]
+    flag_vals = (rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls)
+    bad_flags = [label for label, val in zip(flag_names, flag_vals, strict=True) if bool(val)]
     if bad_flags:
         raise UnsafePostgresRoleError(
             f"Existing role '{ident}' has forbidden attributes: {', '.join(bad_flags)}."
         )
+
+    _assert_no_pg_ownership(db, db_role=ident, for_revocation=False)
+
+    non_sys_schemas = [
+        str(row[0])
+        for row in db.execute(
+            text(
+                "SELECT nspname FROM pg_namespace "
+                "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' "
+                "ORDER BY nspname"
+            )
+        ).all()
+    ]
+    for sch in non_sys_schemas:
+        if bool(
+            db.scalar(
+                text("SELECT has_schema_privilege(:rname, :sch, 'CREATE')"),
+                {"rname": ident, "sch": sch},
+            )
+        ):
+            raise UnsafePostgresRoleError(
+                f"Existing role '{ident}' has CREATE privilege on schema '{sch}'."
+            )
 
     memberships = {
         str(row[0])
@@ -397,7 +510,7 @@ def _revoke_pg_role_privileges(db: Session, *, db_role: str) -> None:
         or 0
     )
     if rem_memberships > 0:
-        raise RoleRevocationError(
+        raise EffectivePrivilegeError(
             f"PostgreSQL role '{ident}' still retains {rem_memberships} role membership(s)."
         )
     rem_default_acls = int(
@@ -413,9 +526,116 @@ def _revoke_pg_role_privileges(db: Session, *, db_role: str) -> None:
         or 0
     )
     if rem_default_acls > 0:
-        raise RoleRevocationError(
+        raise EffectivePrivilegeError(
             f"PostgreSQL role '{ident}' still retains {rem_default_acls} default ACL entry(ies)."
         )
+
+    # 6. Verify effective privileges (including PUBLIC / indirect inheritance) on non-system
+    # schemas, tables, sequences, and functions.
+    for schema_name in schemas:
+        if bool(
+            db.scalar(
+                text("SELECT has_schema_privilege(:rname, :sch, 'CREATE')"),
+                {"rname": ident, "sch": schema_name},
+            )
+        ):
+            via_public = bool(
+                db.scalar(
+                    text("SELECT has_schema_privilege('public', :sch, 'CREATE')"),
+                    {"sch": schema_name},
+                )
+            )
+            src = "PUBLIC grant" if via_public else "direct/inherited grant"
+            raise EffectivePrivilegeError(
+                f"Revoked role '{ident}' retains effective CREATE on schema '{schema_name}' "
+                f"via {src}."
+            )
+
+    rel_rows = db.execute(
+        text(
+            "SELECT ns.nspname || '.' || c.relname, c.relkind::text "
+            "FROM pg_class c "
+            "JOIN pg_namespace ns ON ns.oid = c.relnamespace "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+            "ORDER BY ns.nspname, c.relname"
+        )
+    ).all()
+    for qname, relkind in rel_rows:
+        if relkind == "S":
+            if bool(
+                db.scalar(
+                    text("SELECT has_sequence_privilege(:rname, :obj, 'USAGE, SELECT, UPDATE')"),
+                    {"rname": ident, "obj": str(qname)},
+                )
+            ):
+                via_public = bool(
+                    db.scalar(
+                        text(
+                            "SELECT has_sequence_privilege('public', :obj, 'USAGE, SELECT, UPDATE')"
+                        ),
+                        {"obj": str(qname)},
+                    )
+                )
+                src = "PUBLIC grant" if via_public else "direct/inherited/owner grant"
+                raise EffectivePrivilegeError(
+                    f"Revoked role '{ident}' retains effective sequence privilege on '{qname}' "
+                    f"via {src}."
+                )
+        else:
+            if bool(
+                db.scalar(
+                    text(
+                        "SELECT has_table_privilege("
+                        ":rname, :obj, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')"
+                    ),
+                    {"rname": ident, "obj": str(qname)},
+                )
+            ):
+                via_public = bool(
+                    db.scalar(
+                        text(
+                            "SELECT has_table_privilege("
+                            "'public', :obj, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')"
+                        ),
+                        {"obj": str(qname)},
+                    )
+                )
+                src = "PUBLIC grant" if via_public else "direct/inherited/owner grant"
+                raise EffectivePrivilegeError(
+                    f"Revoked role '{ident}' retains effective table privilege on '{qname}' "
+                    f"via {src}."
+                )
+
+    fn_rows = db.execute(
+        text(
+            "SELECT p.oid::regprocedure::text "
+            "FROM pg_proc p "
+            "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+            "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
+            "  AND p.prokind IN ('f', 'p') "
+            "  AND p.oid NOT IN (SELECT objid FROM pg_depend WHERE deptype = 'e') "
+            "ORDER BY 1"
+        )
+    ).all()
+    for (fn_sig,) in fn_rows:
+        if bool(
+            db.scalar(
+                text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
+                {"rname": ident, "fn": str(fn_sig)},
+            )
+        ):
+            via_public = bool(
+                db.scalar(
+                    text("SELECT has_function_privilege('public', :fn, 'EXECUTE')"),
+                    {"fn": str(fn_sig)},
+                )
+            )
+            src = "PUBLIC grant" if via_public else "direct/inherited/owner grant"
+            raise EffectivePrivilegeError(
+                f"Revoked role '{ident}' retains effective EXECUTE privilege on '{fn_sig}' "
+                f"via {src}."
+            )
 
 
 def _finalize_pg_role_cleanup(db: Session, *, db_role: str) -> None:
@@ -446,6 +666,7 @@ def provision_worker_identity(
     queue_password: str | None = None,
     exec_password: str | None = None,
     create_pg_roles: bool = False,
+    allow_reactivate_worker: bool = False,
 ) -> Worker:
     """Provision or update a Worker, its queue/execution principals, and org scopes."""
     _validate_pg_identifier(queue_db_role)
@@ -456,6 +677,35 @@ def provision_worker_identity(
     now = datetime.now(UTC)
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
     try:
+        worker = db.scalar(select(Worker).where(Worker.name == worker_name))
+        if worker is None:
+            worker = Worker(name=worker_name, status="active", created_at=now, updated_at=now)
+            db.add(worker)
+            db.flush()
+        else:
+            if worker.status == "revoked" and not allow_reactivate_worker:
+                raise RevokedIdentityReuseError(
+                    f"Refusing to silently reactivate revoked worker '{worker_name}'; "
+                    "pass allow_reactivate_worker=True for explicit administrative reactivation."
+                )
+            worker.status = "active"
+            worker.updated_at = now
+
+        for role_kind, db_role in (("queue", queue_db_role), ("execution", exec_db_role)):
+            existing_role = db.scalar(
+                select(WorkerPrincipal).where(WorkerPrincipal.db_role == db_role)
+            )
+            if existing_role is not None:
+                if existing_role.worker_id != worker.id or existing_role.role_kind != role_kind:
+                    raise ValueError(
+                        f"Principal '{db_role}' is already bound to another worker or role_kind."
+                    )
+                if existing_role.status == "revoked":
+                    raise RevokedIdentityReuseError(
+                        f"Refusing to reuse previously revoked principal '{db_role}'. "
+                        "Provision a new role name."
+                    )
+
         if create_pg_roles and is_pg:
             if not queue_password or not exec_password:
                 raise ValueError(
@@ -463,15 +713,6 @@ def provision_worker_identity(
                 )
             _ensure_pg_role(db, db_role=queue_db_role, password=queue_password, role_kind="queue")
             _ensure_pg_role(db, db_role=exec_db_role, password=exec_password, role_kind="execution")
-
-        worker = db.scalar(select(Worker).where(Worker.name == worker_name))
-        if worker is None:
-            worker = Worker(name=worker_name, status="active", created_at=now, updated_at=now)
-            db.add(worker)
-            db.flush()
-        else:
-            worker.status = "active"
-            worker.updated_at = now
 
         for role_kind, db_role in (("queue", queue_db_role), ("execution", exec_db_role)):
             active_existing = db.scalar(
@@ -482,10 +723,10 @@ def provision_worker_identity(
                 )
             )
             if active_existing is not None and active_existing.db_role != db_role:
-                active_existing.status = "revoked"
-                active_existing.revoked_at = now
-                active_existing.updated_at = now
-                db.flush()
+                raise ValueError(
+                    f"Worker '{worker_name}' already has an active {role_kind} principal "
+                    f"('{active_existing.db_role}'); use rotate_worker_principal() to replace it."
+                )
 
             existing_role = db.scalar(
                 select(WorkerPrincipal).where(WorkerPrincipal.db_role == db_role)
@@ -502,10 +743,6 @@ def provision_worker_identity(
                     )
                 )
             else:
-                if existing_role.worker_id != worker.id or existing_role.role_kind != role_kind:
-                    raise ValueError(
-                        f"Principal '{db_role}' is already bound to another worker or role_kind."
-                    )
                 existing_role.status = "active"
                 existing_role.revoked_at = None
                 existing_role.updated_at = now
@@ -584,18 +821,22 @@ def rotate_worker_principal(
         existing_new = db.scalar(
             select(WorkerPrincipal).where(WorkerPrincipal.db_role == new_db_role)
         )
-        if existing_new is not None and (
-            existing_new.worker_id != worker.id or existing_new.role_kind != role_kind
-        ):
-            raise ValueError(
-                f"Principal '{new_db_role}' is already bound to another worker or role_kind."
-            )
+        if existing_new is not None:
+            if existing_new.worker_id != worker.id or existing_new.role_kind != role_kind:
+                raise ValueError(
+                    f"Principal '{new_db_role}' is already bound to another worker or role_kind."
+                )
+            if existing_new.status == "revoked":
+                raise RevokedIdentityReuseError(
+                    f"Refusing to reuse previously revoked principal '{new_db_role}'."
+                )
 
         if create_pg_role and is_pg:
             if not new_password:
                 raise ValueError("new_password is required when create_pg_role=True.")
             _ensure_pg_role(db, db_role=new_db_role, password=new_password, role_kind=role_kind)
             if old_role_name is not None:
+                _assert_no_pg_ownership(db, db_role=old_role_name, for_revocation=True)
                 _block_pg_role_login(db, db_role=old_role_name)
                 _revoke_pg_role_privileges(db, db_role=old_role_name)
 
@@ -667,6 +908,7 @@ def cleanup_revoked_pg_role(db: Session, *, db_role: str) -> None:
         return
 
     try:
+        _assert_no_pg_ownership(db, db_role=ident, for_revocation=True)
         _block_pg_role_login(db, db_role=ident)
         _revoke_pg_role_privileges(db, db_role=ident)
         db.commit()
@@ -729,6 +971,7 @@ def revoke_worker_identity(
 
         if manage_pg_roles and is_pg:
             for role_name in principal_roles:
+                _assert_no_pg_ownership(db, db_role=role_name, for_revocation=True)
                 _block_pg_role_login(db, db_role=role_name)
                 _revoke_pg_role_privileges(db, db_role=role_name)
 

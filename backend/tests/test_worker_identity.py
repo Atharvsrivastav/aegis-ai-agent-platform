@@ -16,6 +16,7 @@ from app.orchestration.cancellation import finalize_cancelled_job
 from app.orchestration.identity_models import WorkerOrganizationScope, WorkerPrincipal
 from app.orchestration.models import ExecutionJob
 from app.orchestration.provision import (
+    RevokedIdentityReuseError,
     cleanup_revoked_pg_role,
     provision_worker_identity,
     revoke_worker_identity,
@@ -220,3 +221,65 @@ def test_cleanup_revoked_pg_role_refuses_active_principal(tmp_path: Path) -> Non
 
         with pytest.raises(ValueError, match="not found"):
             cleanup_revoked_pg_role(db, db_role="aegis_w_missing")
+
+
+def test_provision_rejects_silent_reactivation_and_revoked_principal_reuse(
+    tmp_path: Path,
+) -> None:
+    """Revoked workers cannot be silently reactivated and revoked principals cannot be reused."""
+    sf = _make_sqlite_session_factory(tmp_path)
+    with sf() as db:
+        org = Organization(name="Org Re", slug="org-re", status="active")
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+
+        provision_worker_identity(
+            db,
+            worker_name="w-react",
+            queue_db_role="aegis_w_re_q1",
+            exec_db_role="aegis_w_re_e1",
+            organization_ids=[org.id],
+        )
+        revoke_worker_identity(db, worker_name="w-react")
+
+        # Silent reactivation rejected
+        with pytest.raises(RevokedIdentityReuseError, match="silently reactivate"):
+            provision_worker_identity(
+                db,
+                worker_name="w-react",
+                queue_db_role="aegis_w_re_q2",
+                exec_db_role="aegis_w_re_e2",
+                organization_ids=[org.id],
+            )
+
+        # Even with explicit allow_reactivate_worker=True, reusing a revoked principal is rejected
+        with pytest.raises(RevokedIdentityReuseError, match="previously revoked principal"):
+            provision_worker_identity(
+                db,
+                worker_name="w-react",
+                queue_db_role="aegis_w_re_q1",
+                exec_db_role="aegis_w_re_e2",
+                organization_ids=[org.id],
+                allow_reactivate_worker=True,
+            )
+
+        # Explicit reactivation with fresh principals succeeds
+        reactivated = provision_worker_identity(
+            db,
+            worker_name="w-react",
+            queue_db_role="aegis_w_re_q2",
+            exec_db_role="aegis_w_re_e2",
+            organization_ids=[org.id],
+            allow_reactivate_worker=True,
+        )
+        assert reactivated.status == "active"
+
+        # Rotating back to a previously revoked principal is also rejected
+        with pytest.raises(RevokedIdentityReuseError, match="previously revoked principal"):
+            rotate_worker_principal(
+                db,
+                worker_name="w-react",
+                role_kind="queue",
+                new_db_role="aegis_w_re_q1",
+            )

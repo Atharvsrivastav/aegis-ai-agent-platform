@@ -5009,3 +5009,317 @@ def test_postgres_m8_2a_exec_rotation_existing_session_blocked() -> None:
         finally:
             admin_engine.dispose()
             get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
+    """Adversarial PG16 audit: object ownership, PUBLIC/nested inheritance, and reactivation."""
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration.provision import (
+        EffectivePrivilegeError,
+        RevokedIdentityReuseError,
+        RoleRevocationError,
+        UnsafePostgresRoleError,
+        UnsafeRoleOwnershipError,
+        _find_pg_role_ownership,
+        provision_worker_identity,
+        revoke_worker_identity,
+        rotate_worker_principal,
+    )
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-aud-{suffix}"
+    r_q = f"aegis_aud_q_{suffix}"
+    r_e = f"aegis_aud_e_{suffix}"
+    r_e_rot = f"aegis_aud_erot_{suffix}"
+    r_own_tbl = f"aegis_aud_otbl_{suffix}"
+    r_own_seq = f"aegis_aud_oseq_{suffix}"
+    r_own_sch = f"aegis_aud_osch_{suffix}"
+    r_own_fn = f"aegis_aud_ofn_{suffix}"
+    r_own_q = f"aegis_aud_oq_{suffix}"
+    r_trusted_owner = f"aegis_aud_trusted_{suffix}"
+    r_unrel = f"aegis_aud_unrel_{suffix}"
+    r_nest_a = f"aegis_aud_na_{suffix}"
+    r_nest_b = f"aegis_aud_nb_{suffix}"
+    sch_owned = f"sch_aud_own_{suffix}"
+    sch_pub = f"sch_aud_pub_{suffix}"
+    tbl_owned = f"tbl_aud_own_{suffix}"
+    tbl_pub = f"tbl_aud_pub_{suffix}"
+    tbl_nest = f"tbl_aud_nest_{suffix}"
+    seq_owned = f"seq_aud_own_{suffix}"
+    fn_owned = f"fn_aud_own_{suffix}"
+    fn_pub = f"fn_aud_pub_{suffix}"
+    pw = "AuditPass!123"
+    org_id: uuid.UUID | None = None
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Audit Org", slug=f"aud-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            # Trusted non-login owner, unrelated user, nested roles, and candidate owner roles
+            db.execute(text(f"CREATE ROLE {r_trusted_owner} NOLOGIN"))
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_unrel} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"CREATE ROLE {r_nest_a} NOLOGIN"))
+            db.execute(text(f"CREATE ROLE {r_nest_b} NOLOGIN"))
+            db.execute(text(f"GRANT {r_nest_a} TO {r_nest_b}"))
+
+            for rn in (r_own_tbl, r_own_seq, r_own_sch, r_own_fn, r_own_q):
+                db.execute(
+                    text(
+                        f"CREATE ROLE {rn} LOGIN PASSWORD '{pw}' "
+                        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                    )
+                )
+
+            db.execute(text(f"CREATE TABLE public.{tbl_owned} (id INT)"))
+            db.execute(text(f"ALTER TABLE public.{tbl_owned} OWNER TO {r_own_tbl}"))
+
+            db.execute(text(f"CREATE SEQUENCE public.{seq_owned}"))
+            db.execute(text(f"ALTER SEQUENCE public.{seq_owned} OWNER TO {r_own_seq}"))
+
+            db.execute(text(f"CREATE SCHEMA {sch_owned} AUTHORIZATION {r_own_sch}"))
+
+            db.execute(
+                text(
+                    f"CREATE FUNCTION public.{fn_owned}() RETURNS INT "
+                    "LANGUAGE SQL AS $$ SELECT 1 $$"
+                )
+            )
+            db.execute(text(f"ALTER FUNCTION public.{fn_owned}() OWNER TO {r_own_fn}"))
+
+            # Queue role inheriting ownership via r_nest_a -> r_own_q
+            db.execute(text(f"CREATE TABLE public.{tbl_nest} (id INT)"))
+            db.execute(text(f"ALTER TABLE public.{tbl_nest} OWNER TO {r_nest_a}"))
+            db.execute(text(f"GRANT {r_nest_a} TO {r_own_q}"))
+
+            # Unrelated protected table & function for PUBLIC and nested-membership tests
+            db.execute(text(f"CREATE SCHEMA {sch_pub}"))
+            db.execute(text(f"CREATE TABLE {sch_pub}.{tbl_pub} (id INT)"))
+            db.execute(text(f"GRANT SELECT ON {sch_pub}.{tbl_pub} TO {r_unrel}"))
+            db.execute(
+                text(
+                    f"CREATE FUNCTION {sch_pub}.{fn_pub}() RETURNS INT "
+                    "LANGUAGE SQL AS $$ SELECT 7 $$"
+                )
+            )
+            db.execute(text(f"REVOKE ALL ON FUNCTION {sch_pub}.{fn_pub}() FROM PUBLIC"))
+            db.execute(text(f"GRANT EXECUTE ON FUNCTION {sch_pub}.{fn_pub}() TO {r_unrel}"))
+            db.commit()
+
+            # Provision valid worker first
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q,
+                exec_db_role=r_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+
+            # Part A: Existing roles owning table / schema / function / inherited-owned rejected
+            for bad_exec in (r_own_tbl, r_own_sch, r_own_fn):
+                with pytest.raises(UnsafeRoleOwnershipError):
+                    provision_worker_identity(
+                        db,
+                        worker_name=f"{w_name}-bad",
+                        queue_db_role=f"aegis_aud_tmpq_{suffix}",
+                        exec_db_role=bad_exec,
+                        organization_ids=[org_id],
+                        queue_password=pw,
+                        exec_password=pw,
+                        create_pg_roles=True,
+                    )
+
+            with pytest.raises(UnsafeRoleOwnershipError):
+                provision_worker_identity(
+                    db,
+                    worker_name=f"{w_name}-badq",
+                    queue_db_role=r_own_q,
+                    exec_db_role=f"aegis_aud_tmpe_{suffix}",
+                    organization_ids=[org_id],
+                    queue_password=pw,
+                    exec_password=pw,
+                    create_pg_roles=True,
+                )
+
+            with pytest.raises(UnsafeRoleOwnershipError):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="execution",
+                    new_db_role=r_own_seq,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
+
+            # Rotate execution role cleanly to r_e_rot; r_e is now revoked
+            rotate_worker_principal(
+                db,
+                worker_name=w_name,
+                role_kind="execution",
+                new_db_role=r_e_rot,
+                new_password=pw,
+                create_pg_role=True,
+            )
+
+            # Part B1: Grant nested membership + PUBLIC SELECT/EXECUTE -> revocation detects PUBLIC
+            db.execute(text(f"GRANT SELECT ON {sch_pub}.{tbl_pub} TO {r_nest_a}"))
+            db.execute(text(f"GRANT {r_nest_b} TO {r_e_rot}"))
+            db.execute(text(f"GRANT SELECT ON {sch_pub}.{tbl_pub} TO PUBLIC"))
+            db.commit()
+
+            with pytest.raises(EffectivePrivilegeError, match="PUBLIC grant"):
+                revoke_worker_identity(db, worker_name=w_name)
+
+            # Narrow remediation: remove only the unsafe PUBLIC table grant; r_unrel keeps access
+            db.execute(text(f"REVOKE SELECT ON {sch_pub}.{tbl_pub} FROM PUBLIC"))
+            db.commit()
+            assert bool(
+                db.scalar(
+                    text("SELECT has_table_privilege(:rn, :obj, 'SELECT')"),
+                    {"rn": r_unrel, "obj": f"{sch_pub}.{tbl_pub}"},
+                )
+            ) is True
+
+            # Part B2: PUBLIC EXECUTE on protected function -> detected, then narrowed & cleared
+            db.execute(text(f"GRANT EXECUTE ON FUNCTION {sch_pub}.{fn_pub}() TO PUBLIC"))
+            db.commit()
+            with pytest.raises(EffectivePrivilegeError, match="PUBLIC grant"):
+                revoke_worker_identity(db, worker_name=w_name)
+
+            db.execute(text(f"REVOKE EXECUTE ON FUNCTION {sch_pub}.{fn_pub}() FROM PUBLIC"))
+            db.commit()
+            assert bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:rn, :fn, 'EXECUTE')"),
+                    {"rn": r_unrel, "fn": f"{sch_pub}.{fn_pub}()"},
+                )
+            ) is True
+
+            # Part A2: If active worker acquires ownership, revocation fails closed until fixed
+            db.execute(text(f"ALTER TABLE public.{tbl_owned} OWNER TO {r_e_rot}"))
+            db.commit()
+            with pytest.raises(RoleRevocationError, match="owns or inherits ownership"):
+                revoke_worker_identity(db, worker_name=w_name)
+
+            # Transfer ownership to designated trusted non-login owner role -> revocation succeeds
+            db.execute(text(f"ALTER TABLE public.{tbl_owned} OWNER TO {r_trusted_owner}"))
+            db.commit()
+            revoke_worker_identity(db, worker_name=w_name)
+
+            # Part C & D: Post-revocation invariants & reactivation policy
+            for rn in (r_q, r_e, r_e_rot):
+                assert _find_pg_role_ownership(db, db_role=rn) == []
+                assert bool(
+                    db.scalar(
+                        text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    )
+                ) is False
+                assert bool(
+                    db.scalar(
+                        text("SELECT has_table_privilege(:rn, :obj, 'SELECT')"),
+                        {"rn": rn, "obj": f"{sch_pub}.{tbl_pub}"},
+                    )
+                ) is False
+                assert bool(
+                    db.scalar(
+                        text("SELECT has_function_privilege(:rn, :fn, 'EXECUTE')"),
+                        {"rn": rn, "fn": f"{sch_pub}.{fn_pub}()"},
+                    )
+                ) is False
+                assert bool(
+                    db.scalar(
+                        text("SELECT has_schema_privilege(:rn, 'public', 'CREATE')"),
+                        {"rn": rn},
+                    )
+                ) is False
+
+            # Silent reactivation rejected; explicit reactivation with NOLOGIN role rejected
+            with pytest.raises(RevokedIdentityReuseError):
+                provision_worker_identity(
+                    db,
+                    worker_name=w_name,
+                    queue_db_role=f"aegis_aud_newq_{suffix}",
+                    exec_db_role=f"aegis_aud_newe_{suffix}",
+                    organization_ids=[org_id],
+                    queue_password=pw,
+                    exec_password=pw,
+                    create_pg_roles=True,
+                )
+            with pytest.raises(UnsafePostgresRoleError, match="NOLOGIN"):
+                provision_worker_identity(
+                    db,
+                    worker_name=w_name,
+                    queue_db_role=f"aegis_aud_newq2_{suffix}",
+                    exec_db_role=r_trusted_owner,
+                    organization_ids=[org_id],
+                    queue_password=pw,
+                    exec_password=pw,
+                    create_pg_roles=True,
+                    allow_reactivate_worker=True,
+                )
+    finally:
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM worker_organization_scopes WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                for wn in (w_name, f"{w_name}-bad", f"{w_name}-badq"):
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_principals WHERE worker_id IN "
+                            "(SELECT id FROM workers WHERE name = :wn)"
+                        ),
+                        {"wn": wn},
+                    )
+                    conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wn})
+                conn.execute(text(f"DROP FUNCTION IF EXISTS public.{fn_owned}()"))
+                conn.execute(text(f"DROP TABLE IF EXISTS public.{tbl_owned}"))
+                conn.execute(text(f"DROP TABLE IF EXISTS public.{tbl_nest}"))
+                conn.execute(text(f"DROP SEQUENCE IF EXISTS public.{seq_owned}"))
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {sch_owned} CASCADE"))
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {sch_pub} CASCADE"))
+                for rn in (
+                    r_q,
+                    r_e,
+                    r_e_rot,
+                    r_own_tbl,
+                    r_own_seq,
+                    r_own_sch,
+                    r_own_fn,
+                    r_own_q,
+                    r_trusted_owner,
+                    r_unrel,
+                    r_nest_a,
+                    r_nest_b,
+                ):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()

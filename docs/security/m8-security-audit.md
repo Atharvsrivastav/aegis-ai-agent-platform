@@ -43,7 +43,7 @@ This audit identifies **0 Critical**, **1 High**, **9 Medium**, **4 Low**, and *
 | ID | Severity | Classification | Title | Primary Evidence (`1cf800a`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **AEGIS-SEC-02** | **High** | Confirmed security-control gap | No rate limiting on AI execution, evaluations, job submission, or password change | `backend/app/api/routes/agents.py:103-133`, `evaluations.py:298-327`, `jobs.py:43-71`, `auth.py:210-233` |
-| **AEGIS-SEC-01** | **Medium** | Architectural risk | Absence of PostgreSQL Row-Level Security (RLS) defense-in-depth on domain tables (11 M7.5 + `security_audit_logs` in M8.1) | `backend/app/models/{agent,observability,tool,evaluation}.py`, `orchestration/models.py` |
+| **AEGIS-SEC-01** | **Medium** | Architectural risk | Absence of PostgreSQL Row-Level Security (RLS) defense-in-depth on 12 tenant-owned tables (8 M7.5 top-level + 1 M8.1 `security_audit_logs` + 3 child) | `backend/app/models/{agent,observability,tool,evaluation}.py`, `orchestration/models.py` |
 | **AEGIS-SEC-03** | **Medium** | Operational weakness | No persistent, queryable `SecurityAuditLog` table for auth/membership/policy events | `backend/app/services/auth_service.py`, `organization_service.py`, `tool_service.py` |
 | **AEGIS-SEC-04** | **Medium** | Confirmed security-control gap | Public self-registration enabled unconditionally without production toggle | `backend/app/api/routes/auth.py:81-115`, `frontend/src/app/api/auth/register/route.ts:17-64` |
 | **AEGIS-SEC-05** | **Medium** | Confirmed security-control gap | Legacy M6.1 `console_auth` router still mounted and creates userless `ConsoleSession` rows | `backend/app/main.py:56`, `backend/app/api/routes/console_auth.py:150-197` |

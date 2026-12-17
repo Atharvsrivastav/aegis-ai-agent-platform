@@ -20,7 +20,7 @@
 - **AEGIS-SEC-07 (Medium):** Support `API_KEY_PREVIOUS` in `require_api_key` for zero-downtime key rotation.
 - **AEGIS-SEC-11 / SEC-12 (Low):** Remove `"aegis-fallback-salt"` in `frontend/src/lib/auth/session.ts:62-65` and add periodic cleanup of expired `console_sessions` and `login_rate_limits`.
 
-### M8.1 (`AEGIS-SEC-03` — Landed in `0014_security_audit_logs`) — Persistent Security Audit Logging & M8.3/M8.4 Data Protection
+### M8.1 (`AEGIS-SEC-03` — Planned for `0014_security_audit_logs`) — Persistent Security Audit Logging & M8.3/M8.4 Data Protection
 - **AEGIS-SEC-03 (Medium):** Add append-only `security_audit_logs` table (`0014_security_audit_logs`, `organization_id UUID NOT NULL`) + `GET /api/v1/organizations/current/audit-logs` (`org:admin`) recording tenant-scoped events (post-auth login, registration, org-switch, password change/logout when active org is set, membership, tool-policy, and job-cancel) with `request_id` and scrubbed `safe_metadata`. Pre-authentication events (failed logins) remain in structured stdout logs (`app/core/logging.py`) and are never queryable via tenant APIs. Between `0014` and M8.2 `0016`, `security_audit_logs` is protected by application-level tenant filtering; `FORCE RLS` and `REVOKE UPDATE, DELETE` take effect in M8.2 `0016`.
 - **AEGIS-SEC-09 (Medium) / SEC-13 / SEC-14 (Low):** Add configurable secret/PII scrubbing for persisted `AgentRun.input`/`output`, retention TTL purge policy, and extra-dict redaction in `JsonLogFormatter`.
 

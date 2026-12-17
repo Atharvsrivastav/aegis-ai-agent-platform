@@ -4179,6 +4179,7 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
                 exec_password=pw,
                 create_pg_roles=True,
             )
+            worker_id = worker.id
             enqueue_job(
                 db,
                 JobSubmitRequest(
@@ -4208,7 +4209,7 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
             active_q = list(
                 db.scalars(
                     select(WorkerPrincipal).where(
-                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.worker_id == worker_id,
                         WorkerPrincipal.role_kind == "queue",
                         WorkerPrincipal.status == "active",
                     )
@@ -4239,7 +4240,7 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
             active_q = list(
                 db.scalars(
                     select(WorkerPrincipal).where(
-                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.worker_id == worker_id,
                         WorkerPrincipal.role_kind == "queue",
                         WorkerPrincipal.status == "active",
                     )
@@ -4315,7 +4316,7 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
             active_q = list(
                 db.scalars(
                     select(WorkerPrincipal).where(
-                        WorkerPrincipal.worker_id == worker.id,
+                        WorkerPrincipal.worker_id == worker_id,
                         WorkerPrincipal.role_kind == "queue",
                         WorkerPrincipal.status == "active",
                     )

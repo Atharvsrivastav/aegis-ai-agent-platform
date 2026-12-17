@@ -254,6 +254,7 @@ def _terminate_pg_role_sessions(
     ).all()
     for pid, terminated in term_rows:
         if not bool(terminated):
+            db.execute(text("SELECT pg_stat_clear_snapshot()"))
             still_present = bool(
                 db.scalar(
                     text("SELECT 1 FROM pg_stat_activity WHERE pid = :pid AND usename = :rname"),
@@ -267,6 +268,7 @@ def _terminate_pg_role_sessions(
 
     deadline = time.monotonic() + verify_timeout_seconds
     while True:
+        db.execute(text("SELECT pg_stat_clear_snapshot()"))
         remaining = int(
             db.scalar(
                 text(
@@ -278,8 +280,10 @@ def _terminate_pg_role_sessions(
             or 0
         )
         if remaining == 0:
+            db.commit()
             return
         if time.monotonic() >= deadline:
+            db.commit()
             raise RoleRevocationError(
                 f"Active PostgreSQL sessions ({remaining}) remained for role '{ident}' "
                 "after termination."

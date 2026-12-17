@@ -6,6 +6,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { CreateDatasetForm } from "@/features/evaluations/create-dataset-form";
 import { listDatasets, listEvaluationRuns } from "@/lib/api/evaluations.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 import { formatDateTime, formatTokens, truncateId } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -13,7 +14,8 @@ export const metadata: Metadata = {
 };
 
 export default async function EvaluationsPage() {
-  const [datasetsRes, runsRes] = await Promise.all([
+  const [session, datasetsRes, runsRes] = await Promise.all([
+    requireOperatorSession(),
     listDatasets(50, 0).catch((e: Error) => e),
     listEvaluationRuns(25, 0).catch((e: Error) => e),
   ]);
@@ -23,7 +25,7 @@ export default async function EvaluationsPage() {
       <PageHeader
         title="Evaluation Studio"
         description="Versioned evaluation datasets, isolated test cases, durable suite runs, and failure taxonomy."
-        actions={<CreateDatasetForm />}
+        actions={<CreateDatasetForm permissions={session.permissions} />}
       />
 
       {datasetsRes instanceof Error ? (

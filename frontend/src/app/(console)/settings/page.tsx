@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { getBackendBaseUrl } from "@/lib/api/client";
@@ -31,9 +32,17 @@ export default async function SettingsPage() {
       />
 
       <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
-        <h2 className="text-sm font-medium text-zinc-200">
-          Identity &amp; Active Organization (M7.1)
-        </h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-medium text-zinc-200">
+            Identity &amp; Active Organization
+          </h2>
+          <Link
+            href="/organization"
+            className="text-xs font-medium text-indigo-400 hover:text-indigo-300"
+          >
+            Manage Organization &amp; Members →
+          </Link>
+        </div>
         <dl className="mt-3 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
           <div>
             <dt className="text-zinc-400">Signed-in User</dt>
@@ -54,10 +63,6 @@ export default async function SettingsPage() {
             </dd>
           </div>
         </dl>
-        <p className="mt-3 text-[11px] text-zinc-400">
-          M7.1 establishes user authentication and organization membership. Full
-          tenant-scoped resource isolation completes in M7.2 and M7.3.
-        </p>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

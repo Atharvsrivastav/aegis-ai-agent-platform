@@ -11,6 +11,7 @@ import {
 } from "@/lib/api/agents.api";
 import { AegisApiError } from "@/lib/api/client";
 import { listAgentToolPolicies } from "@/lib/api/tools.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 import {
   formatDateTime,
   formatDurationMs,
@@ -28,6 +29,7 @@ export default async function AgentDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
+  const session = await requireOperatorSession();
 
   let agent;
   try {
@@ -86,7 +88,7 @@ export default async function AgentDetailPage({
         />
       </div>
 
-      <AgentActionsClient agent={agent} />
+      <AgentActionsClient agent={agent} permissions={session.permissions} />
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">

@@ -4,9 +4,25 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Play, Save, Workflow } from "lucide-react";
 import { useToast } from "@/components/feedback/toast-provider";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import type { AgentDefinition } from "@/types/aegis";
 
-export function AgentActionsClient({ agent }: { agent: AgentDefinition }) {
+export function AgentActionsClient({
+  agent,
+  permissions,
+}: {
+  agent: AgentDefinition;
+  permissions?: readonly string[];
+}) {
+  const canExecute = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.AGENTS_EXECUTE)
+    : true;
+  const canQueueJob = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.JOBS_MANAGE)
+    : true;
+  const canEdit = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.AGENTS_WRITE)
+    : true;
   const router = useRouter();
   const { pushToast } = useToast();
 
@@ -137,23 +153,33 @@ export function AgentActionsClient({ agent }: { agent: AgentDefinition }) {
         />
         {actionError ? <p className="text-xs text-rose-400">{actionError}</p> : null}
         <div className="flex flex-wrap gap-2">
-          <button
-            type="submit"
-            disabled={runningSync || queueingJob}
-            className="inline-flex items-center gap-1.5 rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {runningSync ? "Executing..." : "Run Synchronously"}
-          </button>
-          <button
-            type="button"
-            onClick={handleQueueJob}
-            disabled={runningSync || queueingJob || !prompt.trim()}
-            className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
-          >
-            <Workflow className="h-3.5 w-3.5" />
-            {queueingJob ? "Queueing..." : "Queue Durable Job"}
-          </button>
+          {canExecute ? (
+            <button
+              type="submit"
+              disabled={runningSync || queueingJob}
+              className="inline-flex items-center gap-1.5 rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {runningSync ? "Executing..." : "Run Synchronously"}
+            </button>
+          ) : null}
+          {canQueueJob ? (
+            <button
+              type="button"
+              onClick={handleQueueJob}
+              disabled={runningSync || queueingJob || !prompt.trim()}
+              className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              {queueingJob ? "Queueing..." : "Queue Durable Job"}
+            </button>
+          ) : null}
+          {!canExecute && !canQueueJob ? (
+            <p className="text-xs text-zinc-400">
+              Read-only role: <span className="font-mono">agents:execute</span> or{" "}
+              <span className="font-mono">jobs:manage</span> required.
+            </p>
+          ) : null}
         </div>
       </form>
 
@@ -227,14 +253,20 @@ export function AgentActionsClient({ agent }: { agent: AgentDefinition }) {
             className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] p-2 font-mono text-xs text-zinc-100"
           />
         </div>
-        <button
-          type="submit"
-          disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
-        >
-          <Save className="h-3.5 w-3.5" />
-          {saving ? "Saving..." : "Save Changes"}
-        </button>
+        {canEdit ? (
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {saving ? "Saving..." : "Save Changes"}
+          </button>
+        ) : (
+          <p className="text-xs text-zinc-400">
+            Read-only role: <span className="font-mono">agents:write</span> required to edit.
+          </p>
+        )}
       </form>
     </div>
   );

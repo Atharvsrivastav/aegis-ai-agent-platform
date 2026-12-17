@@ -5,21 +5,28 @@ import { useRouter } from "next/navigation";
 import { RotateCcw, Ban } from "lucide-react";
 import { ConfirmDialog } from "@/components/feedback/confirm-dialog";
 import { useToast } from "@/components/feedback/toast-provider";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 
 export function JobActionsClient({
   jobId,
   status,
+  permissions,
 }: {
   jobId: string;
   status: string;
+  permissions?: readonly string[];
 }) {
   const router = useRouter();
   const { pushToast } = useToast();
   const [confirmAction, setConfirmAction] = useState<"cancel" | "retry" | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const canCancel = ["queued", "scheduled", "retrying", "running"].includes(status);
-  const canRetry = ["failed", "dead_letter"].includes(status);
+  const hasJobsManage = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.JOBS_MANAGE)
+    : true;
+  const canCancel =
+    hasJobsManage && ["queued", "scheduled", "retrying", "running"].includes(status);
+  const canRetry = hasJobsManage && ["failed", "dead_letter"].includes(status);
 
   async function executeAction() {
     if (!confirmAction) return;

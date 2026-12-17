@@ -344,3 +344,37 @@ export interface WorkerFleet {
   stale_after_seconds: number;
   workers: WorkerHeartbeat[];
 }
+
+export type OrganizationRole = "owner" | "admin" | "developer" | "viewer";
+export type MembershipStatus = "active" | "suspended" | "revoked";
+
+export interface OrganizationDetail {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  is_legacy: boolean;
+  member_count: number;
+  current_user_role: OrganizationRole;
+  current_membership_status: MembershipStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationMember {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  email: string;
+  full_name: string;
+  user_status: string;
+  role: OrganizationRole;
+  status: MembershipStatus;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationMemberList {
+  items: OrganizationMember[];
+  total: number;
+}

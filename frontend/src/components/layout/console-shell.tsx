@@ -6,6 +6,7 @@ import { useState } from "react";
 import {
   Activity,
   Bot,
+  Building2,
   Coins,
   FlaskConical,
   GitBranch,
@@ -21,17 +22,58 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import type { UserAuthSession } from "@/lib/auth/session";
 
 const PRIMARY_NAV = [
-  { href: "/overview", label: "Overview", icon: LayoutDashboard },
-  { href: "/agents", label: "Agents", icon: Bot },
-  { href: "/executions", label: "Executions", icon: Activity },
-  { href: "/traces", label: "Traces", icon: GitBranch },
-  { href: "/evaluations", label: "Evaluations", icon: FlaskConical },
-  { href: "/tools", label: "Tool Security", icon: Shield },
-  { href: "/jobs", label: "Jobs & Workers", icon: Workflow },
-  { href: "/costs", label: "Cost Intelligence", icon: Coins },
+  {
+    href: "/overview",
+    label: "Overview",
+    icon: LayoutDashboard,
+    permission: AEGIS_PERMISSIONS.OBSERVABILITY_READ,
+  },
+  {
+    href: "/agents",
+    label: "Agents",
+    icon: Bot,
+    permission: AEGIS_PERMISSIONS.AGENTS_READ,
+  },
+  {
+    href: "/executions",
+    label: "Executions",
+    icon: Activity,
+    permission: AEGIS_PERMISSIONS.OBSERVABILITY_READ,
+  },
+  {
+    href: "/traces",
+    label: "Traces",
+    icon: GitBranch,
+    permission: AEGIS_PERMISSIONS.OBSERVABILITY_READ,
+  },
+  {
+    href: "/evaluations",
+    label: "Evaluations",
+    icon: FlaskConical,
+    permission: AEGIS_PERMISSIONS.EVALUATIONS_READ,
+  },
+  {
+    href: "/tools",
+    label: "Tool Security",
+    icon: Shield,
+    permission: AEGIS_PERMISSIONS.TOOLS_READ,
+  },
+  {
+    href: "/jobs",
+    label: "Jobs & Workers",
+    icon: Workflow,
+    permission: AEGIS_PERMISSIONS.JOBS_READ,
+  },
+  {
+    href: "/costs",
+    label: "Cost Intelligence",
+    icon: Coins,
+    permission: AEGIS_PERMISSIONS.COSTS_READ,
+  },
 ] as const;
 
 export function ConsoleShell({
@@ -50,21 +92,35 @@ export function ConsoleShell({
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [switchingOrg, setSwitchingOrg] = useState(false);
+  const [switchError, setSwitchError] = useState<string | null>(null);
 
   const segments = pathname.split("/").filter(Boolean);
+  const visibleNav = PRIMARY_NAV.filter((item) =>
+    hasPermission(session.permissions, item.permission),
+  );
 
   async function handleOrganizationChange(organizationId: string) {
     if (!organizationId || organizationId === session.active_organization_id) return;
     setSwitchingOrg(true);
+    setSwitchError(null);
     try {
       const res = await fetch("/api/auth/switch-organization", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ organization_id: organizationId }),
       });
-      if (res.ok) {
+      if (res.status === 401) {
+        router.push("/login");
         router.refresh();
+        return;
       }
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { detail?: string };
+        setSwitchError(errBody.detail ?? "Unable to switch organization.");
+        return;
+      }
+      // Full navigation reload guarantees zero stale client state from the previous org
+      window.location.assign(pathname);
     } finally {
       setSwitchingOrg(false);
     }
@@ -116,7 +172,7 @@ export function ConsoleShell({
         </div>
 
         <nav aria-label="Primary navigation" className="space-y-0.5 p-2">
-          {PRIMARY_NAV.map((item) => {
+          {visibleNav.map((item) => {
             const active =
               pathname === item.href || pathname.startsWith(`${item.href}/`);
             const Icon = item.icon;
@@ -141,6 +197,20 @@ export function ConsoleShell({
       </div>
 
       <div className="space-y-2 border-t border-zinc-800/80 p-2">
+        <Link
+          href="/organization"
+          onClick={() => setMobileOpen(false)}
+          className={cn(
+            "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-xs font-medium transition-colors",
+            pathname === "/organization" || pathname.startsWith("/organization/")
+              ? "bg-zinc-800/90 text-zinc-100"
+              : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200",
+          )}
+        >
+          <Building2 className="h-4 w-4 shrink-0" />
+          {!collapsed ? <span>Organization</span> : null}
+        </Link>
+
         <Link
           href="/settings"
           onClick={() => setMobileOpen(false)}
@@ -182,6 +252,11 @@ export function ConsoleShell({
                   </option>
                 ))}
               </select>
+              {switchError ? (
+                <p role="alert" className="mt-1 text-[10px] text-red-400">
+                  {switchError}
+                </p>
+              ) : null}
             </div>
             <div className="flex items-center justify-between">
               <span className="text-zinc-400">Backend API</span>
@@ -273,7 +348,10 @@ export function ConsoleShell({
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6">
+        <main
+          key={session.active_organization_id ?? "no-org"}
+          className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6"
+        >
           {children}
         </main>
       </div>

@@ -1,10 +1,12 @@
 """FastAPI application factory and entrypoint."""
 
 import logging
-from collections.abc import AsyncIterator
+import time
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 
 from app.api.routes.agents import router as agents_router
 from app.api.routes.auth import router as auth_router
@@ -16,17 +18,16 @@ from app.api.routes.observability import router as observability_router
 from app.api.routes.organizations import router as organizations_router
 from app.api.routes.tools import router as tools_router
 from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging, request_id_var
 from app.db.session import create_db_engine, create_session_factory
+
+_http_logger = logging.getLogger("aegis.http")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the AEGIS FastAPI application."""
     resolved_settings = settings or get_settings()
-
-    logging.basicConfig(
-        level=getattr(logging, resolved_settings.log_level, logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-    )
+    configure_logging(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
@@ -51,6 +52,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.dependency_overrides[get_settings] = lambda: resolved_settings
+
+    @application.middleware("http")
+    async def request_logging_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        token = request_id_var.set(req_id)
+        start = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            _http_logger.exception(
+                "HTTP request failed",
+                extra={
+                    "method": request.method,
+                    "route": request.url.path,
+                    "status_code": 500,
+                    "duration_ms": duration_ms,
+                },
+            )
+            request_id_var.reset(token)
+            raise
+        duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        response.headers["X-Request-ID"] = req_id
+        _http_logger.info(
+            "HTTP request completed",
+            extra={
+                "method": request.method,
+                "route": request.url.path,
+                "status_code": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        request_id_var.reset(token)
+        return response
+
     application.include_router(health_router)
     application.include_router(agents_router)
     application.include_router(auth_router)

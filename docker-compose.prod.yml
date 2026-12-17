@@ -1,0 +1,145 @@
+# Production-oriented Docker Compose for AEGIS (reverse proxy / TLS termination sits in front of frontend & api)
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-aegis}
+    volumes:
+      - aegis_postgres_data:/var/lib/postgresql/data
+    networks:
+      - aegis_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aegis} -d ${POSTGRES_DB:-aegis}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  # Controlled one-shot migration service:
+  #   docker compose -f docker-compose.prod.yml --profile migrate run --rm migrate
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles:
+      - migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      API_KEY: ${API_KEY:?API_KEY must be set}
+    networks:
+      - aegis_internal
+    restart: "no"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-20}
+      API_KEY: ${API_KEY:?API_KEY must be set}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    networks:
+      - aegis_internal
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "app.orchestration.worker"]
+    environment:
+      ENVIRONMENT: production
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      API_KEY: ${API_KEY:?API_KEY must be set}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      WORKER_MAX_CONCURRENT_JOBS: ${WORKER_MAX_CONCURRENT_JOBS:-4}
+      WORKER_MAX_CONCURRENT_JOBS_PER_ORG: ${WORKER_MAX_CONCURRENT_JOBS_PER_ORG:-2}
+      WORKER_LEASE_DURATION_SECONDS: ${WORKER_LEASE_DURATION_SECONDS:-60}
+      WORKER_HEARTBEAT_INTERVAL_SECONDS: ${WORKER_HEARTBEAT_INTERVAL_SECONDS:-15}
+      WORKER_SHUTDOWN_GRACE_SECONDS: ${WORKER_SHUTDOWN_GRACE_SECONDS:-30}
+    networks:
+      - aegis_internal
+    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; from app.core.config import get_settings; from app.db.session import create_db_engine, check_database_connection; e=create_db_engine(get_settings()); ok=check_database_connection(e); e.dispose(); sys.exit(0 if ok else 1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      AEGIS_BACKEND_URL: http://api:8000
+      AEGIS_API_KEY: ${API_KEY:?API_KEY must be set}
+      AEGIS_CONSOLE_ACCESS_SECRET: ${AEGIS_CONSOLE_ACCESS_SECRET:?AEGIS_CONSOLE_ACCESS_SECRET must be set}
+      AEGIS_ENVIRONMENT: production
+      AEGIS_TRUSTED_PROXY: ${AEGIS_TRUSTED_PROXY:-true}
+      AEGIS_COOKIE_SECURE: ${AEGIS_COOKIE_SECURE:-true}
+      AEGIS_APP_ORIGIN: ${AEGIS_APP_ORIGIN:-}
+      AEGIS_ALLOWED_HOSTS: ${AEGIS_ALLOWED_HOSTS:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - aegis_internal
+    stop_grace_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+networks:
+  aegis_internal:
+    driver: bridge
+
+volumes:
+  aegis_postgres_data:

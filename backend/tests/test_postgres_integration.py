@@ -1772,3 +1772,216 @@ def test_postgres_atomic_tenant_concurrency_and_release(
                 conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid})
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_postgres_concurrent_last_owner_protection_and_membership_races(
+    pg_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify M7.5 concurrent last-Owner protection under Barrier-synchronized PG 16 races."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import func, select
+
+    from app.auth.passwords import hash_password
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization, OrganizationMembership, User
+    from app.services.auth_service import AuthConflictError, update_membership_role_or_status
+
+    monkeypatch.setenv("DATABASE_URL", pg_settings.database_url)
+    monkeypatch.setenv("API_KEY", "pg-m75-owner-key")
+    get_settings.cache_clear()
+
+    engine = create_db_engine(pg_settings)
+    session_factory = create_session_factory(engine)
+    suffix = uuid.uuid4().hex[:8]
+    created_org_ids: list[uuid.UUID] = []
+    created_user_ids: list[uuid.UUID] = []
+
+    def _active_owners(oid: uuid.UUID) -> int:
+        with session_factory() as db:
+            return int(
+                db.scalar(
+                    select(func.count(OrganizationMembership.id)).where(
+                        OrganizationMembership.organization_id == oid,
+                        OrganizationMembership.role == "owner",
+                        OrganizationMembership.status == "active",
+                    )
+                )
+                or 0
+            )
+
+    try:
+        with session_factory() as db:
+            org1 = Organization(
+                name=f"M75 Org1 {suffix}", slug=f"m75-1-{suffix}", status="active"
+            )
+            org2 = Organization(
+                name=f"M75 Org2 {suffix}", slug=f"m75-2-{suffix}", status="active"
+            )
+            db.add_all([org1, org2])
+            db.flush()
+            created_org_ids.extend([org1.id, org2.id])
+
+            pw = hash_password("PgStrongPassword!123")
+            users = [
+                User(
+                    email=f"m75-u{i}-{suffix}@example.com",
+                    password_hash=pw,
+                    full_name=f"U{i}",
+                )
+                for i in range(5)
+            ]
+            db.add_all(users)
+            db.flush()
+            created_user_ids.extend(u.id for u in users)
+
+            db.add_all([
+                OrganizationMembership(
+                    organization_id=org1.id, user_id=users[0].id, role="owner", status="active"
+                ),
+                OrganizationMembership(
+                    organization_id=org1.id, user_id=users[1].id, role="owner", status="active"
+                ),
+                OrganizationMembership(
+                    organization_id=org1.id,
+                    user_id=users[2].id,
+                    role="developer",
+                    status="active",
+                ),
+                OrganizationMembership(
+                    organization_id=org2.id, user_id=users[3].id, role="owner", status="active"
+                ),
+                OrganizationMembership(
+                    organization_id=org2.id, user_id=users[4].id, role="owner", status="active"
+                ),
+            ])
+            db.commit()
+            org1_id, org2_id = org1.id, org2.id
+            uids = [u.id for u in users]
+
+        # 1. Two Owners concurrently attempting to demote each other (Barrier(2))
+        b_demote = Barrier(2)
+
+        def _demote(oid: uuid.UUID, uid: uuid.UUID) -> str:
+            b_demote.wait(timeout=10)
+            with session_factory() as wdb:
+                try:
+                    update_membership_role_or_status(
+                        wdb, organization_id=oid, user_id=uid, new_role="admin"
+                    )
+                    return "ok"
+                except AuthConflictError:
+                    wdb.rollback()
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res1 = list(pool.map(lambda uid: _demote(org1_id, uid), [uids[0], uids[1]]))
+        assert res1.count("ok") == 1
+        assert res1.count("conflict") == 1
+        assert _active_owners(org1_id) == 1
+
+        with session_factory() as db:
+            for uid in (uids[0], uids[1]):
+                update_membership_role_or_status(
+                    db, organization_id=org1_id, user_id=uid, new_role="owner", new_status="active"
+                )
+
+        # 2. Two Owners concurrently attempting to revoke each other (Barrier(2))
+        b_revoke = Barrier(2)
+
+        def _revoke(oid: uuid.UUID, uid: uuid.UUID) -> str:
+            b_revoke.wait(timeout=10)
+            with session_factory() as wdb:
+                try:
+                    update_membership_role_or_status(
+                        wdb, organization_id=oid, user_id=uid, new_status="revoked"
+                    )
+                    return "ok"
+                except AuthConflictError:
+                    wdb.rollback()
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res2 = list(pool.map(lambda uid: _revoke(org1_id, uid), [uids[0], uids[1]]))
+        assert res2.count("ok") == 1
+        assert res2.count("conflict") == 1
+        assert _active_owners(org1_id) == 1
+
+        with session_factory() as db:
+            for uid in (uids[0], uids[1]):
+                update_membership_role_or_status(
+                    db, organization_id=org1_id, user_id=uid, new_role="owner", new_status="active"
+                )
+
+        # 3. Two Owners concurrently attempting to suspend each other (Barrier(2))
+        b_suspend = Barrier(2)
+
+        def _suspend(oid: uuid.UUID, uid: uuid.UUID) -> str:
+            b_suspend.wait(timeout=10)
+            with session_factory() as wdb:
+                try:
+                    update_membership_role_or_status(
+                        wdb, organization_id=oid, user_id=uid, new_status="suspended"
+                    )
+                    return "ok"
+                except AuthConflictError:
+                    wdb.rollback()
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res3 = list(pool.map(lambda uid: _suspend(org2_id, uid), [uids[3], uids[4]]))
+        assert res3.count("ok") == 1
+        assert res3.count("conflict") == 1
+        assert _active_owners(org2_id) == 1
+
+        # 4. Concurrent owner assignment + owner demotion + cross-org operations (Barrier(4))
+        b_mixed = Barrier(4)
+
+        def _mixed_op(idx: int) -> str:
+            b_mixed.wait(timeout=10)
+            with session_factory() as wdb:
+                try:
+                    if idx == 0:
+                        update_membership_role_or_status(
+                            wdb, organization_id=org1_id, user_id=uids[2], new_role="owner"
+                        )
+                    elif idx == 1:
+                        update_membership_role_or_status(
+                            wdb, organization_id=org1_id, user_id=uids[0], new_role="viewer"
+                        )
+                    elif idx == 2:
+                        update_membership_role_or_status(
+                            wdb, organization_id=org1_id, user_id=uids[1], new_role="viewer"
+                        )
+                    else:
+                        update_membership_role_or_status(
+                            wdb,
+                            organization_id=org2_id,
+                            user_id=uids[4],
+                            new_role="owner",
+                            new_status="active",
+                        )
+                    return "ok"
+                except AuthConflictError:
+                    wdb.rollback()
+                    return "conflict"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_mixed_op, range(4)))
+        assert _active_owners(org1_id) >= 1
+        assert _active_owners(org2_id) >= 1
+    finally:
+        with engine.begin() as conn:
+            for uid in created_user_ids:
+                conn.execute(
+                    text("DELETE FROM organization_memberships WHERE user_id = :uid"),
+                    {"uid": uid},
+                )
+            for oid in created_org_ids:
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid})
+            for uid in created_user_ids:
+                conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
+        engine.dispose()
+        get_settings.cache_clear()

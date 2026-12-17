@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0012_tenant_resource_isolation"
+            assert version == "0014_security_audit_logs"
         finally:
             engine.dispose()
 
@@ -1141,6 +1141,10 @@ def test_postgres_identity_session_and_membership_concurrency(pg_settings: Setti
                 )
             for oid in created_org_ids:
                 conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": oid},
+                )
+                conn.execute(
                     text("DELETE FROM organization_memberships WHERE organization_id = :oid"),
                     {"oid": oid},
                 )
@@ -1345,6 +1349,10 @@ def test_postgres_two_organization_isolation_and_migration_0012(
                     {"uid": uid},
                 )
             for oid in created_org_ids:
+                conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": oid},
+                )
                 conn.execute(
                     text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid}
                 )

@@ -6,17 +6,23 @@ import { Trash2, ShieldCheck } from "lucide-react";
 import { ConfirmDialog } from "@/components/feedback/confirm-dialog";
 import { useToast } from "@/components/feedback/toast-provider";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import type { ToolPolicy, ToolSpec } from "@/types/aegis";
 
 export function ToolPolicyManagerClient({
   agentId,
   tools,
   policies,
+  permissions,
 }: {
   agentId: string;
   tools: ToolSpec[];
   policies: ToolPolicy[];
+  permissions?: readonly string[];
 }) {
+  const canManageTools = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.TOOLS_MANAGE)
+    : true;
   const router = useRouter();
   const { pushToast } = useToast();
   const [selectedTool, setSelectedTool] = useState(tools[0]?.name ?? "echo");
@@ -84,7 +90,8 @@ export function ToolPolicyManagerClient({
 
   return (
     <div className="space-y-6">
-      <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
+      {canManageTools ? (
+        <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">
         <h2 className="text-sm font-medium text-zinc-100">Upsert Tool Policy</h2>
         <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-4">
           <div>
@@ -145,6 +152,11 @@ export function ToolPolicyManagerClient({
           Apply Policy
         </button>
       </div>
+      ) : (
+        <div className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4 text-xs text-zinc-400">
+          Read-only view: <span className="font-mono">tools:manage</span> permission (Admin or Owner) is required to modify tool policies.
+        </div>
+      )}
 
       <div className="overflow-x-auto rounded-lg border border-zinc-800/90 bg-[#111114]">
         <table className="w-full text-left text-xs">
@@ -171,14 +183,18 @@ export function ToolPolicyManagerClient({
                   {p.argument_constraints.blocked_substrings.join(", ") || "—"}
                 </td>
                 <td className="px-4 py-2.5 text-right">
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(p.tool_name)}
-                    className="inline-flex items-center gap-1 rounded border border-zinc-700 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-950/40"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    Delete
-                  </button>
+                  {canManageTools ? (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(p.tool_name)}
+                      className="inline-flex items-center gap-1 rounded border border-zinc-700 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-950/40"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Delete
+                    </button>
+                  ) : (
+                    <span className="text-[11px] text-zinc-500">Read-only</span>
+                  )}
                 </td>
               </tr>
             ))}

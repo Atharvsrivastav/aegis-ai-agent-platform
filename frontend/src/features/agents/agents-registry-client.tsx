@@ -7,14 +7,20 @@ import { Bot, Plus, Search } from "lucide-react";
 import { EmptyState } from "@/components/feedback/states";
 import { useToast } from "@/components/feedback/toast-provider";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import { formatDateTime, truncateId } from "@/lib/utils";
 import type { AgentDefinition } from "@/types/aegis";
 
 export function AgentsRegistryClient({
   initialAgents,
+  permissions,
 }: {
   initialAgents: AgentDefinition[];
+  permissions?: readonly string[];
 }) {
+  const canCreateAgent = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.AGENTS_WRITE)
+    : true;
   const router = useRouter();
   const { pushToast } = useToast();
   const [search, setSearch] = useState("");
@@ -110,17 +116,19 @@ export function AgentsRegistryClient({
             <option value="anthropic">anthropic</option>
           </select>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowCreate((v) => !v)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Register Agent
-        </button>
+        {canCreateAgent ? (
+          <button
+            type="button"
+            onClick={() => setShowCreate((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Register Agent
+          </button>
+        ) : null}
       </div>
 
-      {showCreate ? (
+      {showCreate && canCreateAgent ? (
         <form
           onSubmit={handleCreate}
           className="space-y-4 rounded-lg border border-zinc-800 bg-[#111114] p-4"

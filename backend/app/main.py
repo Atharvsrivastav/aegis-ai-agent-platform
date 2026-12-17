@@ -13,6 +13,7 @@ from app.api.routes.evaluations import router as evaluations_router
 from app.api.routes.health import router as health_router
 from app.api.routes.jobs import router as jobs_router
 from app.api.routes.observability import router as observability_router
+from app.api.routes.organizations import router as organizations_router
 from app.api.routes.tools import router as tools_router
 from app.core.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
@@ -57,6 +58,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(evaluations_router)
     application.include_router(jobs_router)
     application.include_router(observability_router)
+    application.include_router(organizations_router)
     application.include_router(tools_router)
 
     return application

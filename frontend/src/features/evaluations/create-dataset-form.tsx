@@ -4,8 +4,16 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Plus } from "lucide-react";
 import { useToast } from "@/components/feedback/toast-provider";
+import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 
-export function CreateDatasetForm() {
+export function CreateDatasetForm({
+  permissions,
+}: {
+  permissions?: readonly string[];
+}) {
+  const canWrite = permissions
+    ? hasPermission(permissions, AEGIS_PERMISSIONS.EVALUATIONS_WRITE)
+    : true;
   const router = useRouter();
   const { pushToast } = useToast();
   const [open, setOpen] = useState(false);
@@ -37,6 +45,10 @@ export function CreateDatasetForm() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  if (!canWrite) {
+    return null;
   }
 
   if (!open) {

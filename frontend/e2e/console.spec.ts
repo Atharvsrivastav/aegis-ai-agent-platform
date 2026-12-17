@@ -255,7 +255,148 @@ test.describe("AEGIS M7.1 Browser E2E, Identity, Security, Responsive & Accessib
     }
   });
 
-  test("Workflow 8: Login brute-force rate limit returns 429 and Retry-After", async ({
+  test("Workflow 8: Multi-org isolation, org switcher, member management, RBAC & axe on /organization", async ({
+    browser,
+  }) => {
+    const suffix = Date.now().toString(36);
+    const userAEmail = `m74-a-${suffix}@aegis.local`;
+    const userBEmail = `m74-b-${suffix}@aegis.local`;
+    const password = "M74StrongPassword!99";
+    const originHeaders = { Origin: "http://127.0.0.1:13000" };
+
+    const ctxA = await browser.newContext();
+    const ctxB = await browser.newContext();
+    const pageA = await ctxA.newPage();
+    const pageB = await ctxB.newPage();
+
+    // 1. User A registers Alpha Org and creates alpha-only-agent
+    await pageA.goto("/login");
+    await pageA.getByRole("button", { name: "Create Account" }).click();
+    await pageA.getByLabel("Full Name").fill("M74 User A");
+    await pageA.getByLabel("Organization Name (optional)").fill(`Alpha Org ${suffix}`);
+    await pageA.getByLabel("Email Address").fill(userAEmail);
+    await pageA.getByLabel("Password").fill(password);
+    await pageA.getByRole("button", { name: "Create Account & Sign In" }).click();
+    await expect(pageA).toHaveURL(/\/overview/);
+
+    await pageA.goto("/agents");
+    await pageA.getByRole("button", { name: "Register Agent" }).click();
+    await pageA.getByPlaceholder("support-triage-agent").fill(`alpha-agent-${suffix}`);
+    await pageA.getByRole("button", { name: "Create Agent" }).click();
+    await expect(pageA.getByText(`alpha-agent-${suffix}`)).toBeVisible();
+
+    // 2. User B registers Beta Org and creates beta-only-agent
+    await pageB.goto("/login");
+    await pageB.getByRole("button", { name: "Create Account" }).click();
+    await pageB.getByLabel("Full Name").fill("M74 User B");
+    await pageB.getByLabel("Organization Name (optional)").fill(`Beta Org ${suffix}`);
+    await pageB.getByLabel("Email Address").fill(userBEmail);
+    await pageB.getByLabel("Password").fill(password);
+    await pageB.getByRole("button", { name: "Create Account & Sign In" }).click();
+    await expect(pageB).toHaveURL(/\/overview/);
+
+    await pageB.goto("/agents");
+    await pageB.getByRole("button", { name: "Register Agent" }).click();
+    await pageB.getByPlaceholder("support-triage-agent").fill(`beta-agent-${suffix}`);
+    await pageB.getByRole("button", { name: "Create Agent" }).click();
+    await expect(pageB.getByText(`beta-agent-${suffix}`)).toBeVisible();
+
+    // 3. User B visits /organization, runs axe check, and adds User A as viewer
+    await pageB.goto("/organization");
+    await expect(pageB.getByRole("heading", { name: "Organization & Members" })).toBeVisible();
+    const axeOrg = await new AxeBuilder({ page: pageB })
+      .withTags(["wcag2a", "wcag2aa"])
+      .analyze();
+    expect(
+      axeOrg.violations.filter((v) => v.impact === "critical" || v.impact === "serious"),
+    ).toEqual([]);
+
+    await pageB.getByLabel("Registered User Email").fill(userAEmail);
+    await pageB.getByLabel("Role", { exact: true }).selectOption("viewer");
+    await pageB.getByRole("button", { name: "Add Member" }).click();
+    await expect(pageB.getByText(userAEmail)).toBeVisible();
+
+    // Last-owner protection: User B cannot remove self
+    await pageB.getByLabel(`Remove ${userBEmail}`).click();
+    await pageB.getByRole("button", { name: "Remove Member" }).click();
+    await expect(pageB.getByText(/last active Owner/i)).toBeVisible();
+
+    // 4. User A reloads /agents, sees Alpha Org, switches to Beta Org
+    await pageA.reload();
+    const switcher = pageA.getByLabel("Active organization");
+    const betaOptionValue = await switcher
+      .locator("option", { hasText: `Beta Org ${suffix}` })
+      .getAttribute("value");
+    const alphaOptionValue = await switcher
+      .locator("option", { hasText: `Alpha Org ${suffix}` })
+      .getAttribute("value");
+    expect(betaOptionValue).toBeTruthy();
+    expect(alphaOptionValue).toBeTruthy();
+
+    await switcher.selectOption(betaOptionValue!);
+    await pageA.waitForLoadState("networkidle");
+
+    // Alpha data disappears, Beta data appears, Viewer RBAC hides Register Agent
+    await expect(pageA.getByText(`beta-agent-${suffix}`)).toBeVisible();
+    await expect(pageA.getByText(`alpha-agent-${suffix}`)).toHaveCount(0);
+    await expect(pageA.getByRole("button", { name: "Register Agent" })).toHaveCount(0);
+
+    // Direct API mutation as Viewer in Beta Org returns 403
+    const viewerCreateRes = await pageA.request.post("/api/console/agents", {
+      headers: originHeaders,
+      data: {
+        name: `viewer-forbidden-${suffix}`,
+        model_provider: "test",
+        model_name: "test-model-v1",
+        system_prompt: "Blocked",
+      },
+    });
+    expect(viewerCreateRes.status()).toBe(403);
+
+    // User A visits /organization as Viewer: Add Member form is hidden, direct POST returns 403
+    await pageA.goto("/organization");
+    await expect(pageA.getByLabel("Registered User Email")).toHaveCount(0);
+    const viewerAddRes = await pageA.request.post("/api/console/organization/members", {
+      headers: originHeaders,
+      data: { email: userBEmail, role: "admin" },
+    });
+    expect(viewerAddRes.status()).toBe(403);
+
+    // 5. User A switches back to Alpha Org -> only Alpha data visible
+    await pageA.getByLabel("Active organization").selectOption(alphaOptionValue!);
+    await pageA.waitForLoadState("networkidle");
+    await pageA.goto("/agents");
+    await expect(pageA.getByText(`alpha-agent-${suffix}`)).toBeVisible();
+    await expect(pageA.getByText(`beta-agent-${suffix}`)).toHaveCount(0);
+
+    // 6. User B promotes User A to developer, then removes User A from Beta Org
+    await pageB.getByLabel(`Role for ${userAEmail}`).selectOption("developer");
+    await pageB.getByRole("button", { name: "Update Role" }).click();
+    await expect(pageB.getByText(/role to developer/i)).toBeVisible();
+
+    await pageB.getByLabel(`Remove ${userAEmail}`).click();
+    await pageB.getByRole("button", { name: "Remove Member" }).click();
+    await expect(pageB.getByText(new RegExp(`Removed.*from Beta Org ${suffix}`, "i"))).toBeVisible();
+
+    // User A can no longer switch to Beta Org
+    const removedSwitch = await pageA.request.post("/api/auth/switch-organization", {
+      headers: originHeaders,
+      data: { organization_id: betaOptionValue },
+    });
+    expect(removedSwitch.status()).toBe(403);
+
+    // User B cannot switch to Alpha Org
+    const crossSwitch = await pageB.request.post("/api/auth/switch-organization", {
+      headers: originHeaders,
+      data: { organization_id: alphaOptionValue },
+    });
+    expect(crossSwitch.status()).toBe(403);
+
+    await ctxA.close();
+    await ctxB.close();
+  });
+
+  test("Workflow 9: Login brute-force rate limit returns 429 and Retry-After", async ({
     request,
   }) => {
     const originHeaders = { Origin: "http://127.0.0.1:13000" };

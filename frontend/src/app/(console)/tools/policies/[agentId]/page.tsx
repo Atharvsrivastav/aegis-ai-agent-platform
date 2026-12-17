@@ -5,6 +5,7 @@ import { ToolPolicyManagerClient } from "@/features/tools/tool-policy-manager-cl
 import { getAgent } from "@/lib/api/agents.api";
 import { AegisApiError } from "@/lib/api/client";
 import { listAgentToolPolicies, listRegisteredTools } from "@/lib/api/tools.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 
 export const metadata: Metadata = {
   title: "Agent Tool Policies",
@@ -16,6 +17,7 @@ export default async function AgentToolPoliciesPage({
   params: Promise<{ agentId: string }>;
 }) {
   const { agentId } = await params;
+  const session = await requireOperatorSession();
 
   let agent;
   try {
@@ -40,6 +42,7 @@ export default async function AgentToolPoliciesPage({
         agentId={agent.id}
         tools={toolsRes.items}
         policies={policiesRes.items}
+        permissions={session.permissions}
       />
     </div>
   );

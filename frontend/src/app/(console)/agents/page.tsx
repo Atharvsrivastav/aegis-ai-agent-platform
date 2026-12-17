@@ -3,13 +3,17 @@ import { ErrorBanner } from "@/components/feedback/states";
 import { PageHeader } from "@/components/layout/page-header";
 import { AgentsRegistryClient } from "@/features/agents/agents-registry-client";
 import { listAgents } from "@/lib/api/agents.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 
 export const metadata: Metadata = {
   title: "Agents",
 };
 
 export default async function AgentsPage() {
-  const result = await listAgents(100, 0).catch((e: Error) => e);
+  const [session, result] = await Promise.all([
+    requireOperatorSession(),
+    listAgents(100, 0).catch((e: Error) => e),
+  ]);
 
   return (
     <div>
@@ -20,7 +24,10 @@ export default async function AgentsPage() {
       {result instanceof Error ? (
         <ErrorBanner detail={result.message} />
       ) : (
-        <AgentsRegistryClient initialAgents={result.items} />
+        <AgentsRegistryClient
+          initialAgents={result.items}
+          permissions={session.permissions}
+        />
       )}
     </div>
   );

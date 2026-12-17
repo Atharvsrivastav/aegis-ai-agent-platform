@@ -6,6 +6,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { JobActionsClient } from "@/features/jobs/job-actions-client";
 import { AegisApiError } from "@/lib/api/client";
 import { getJob } from "@/lib/api/jobs.api";
+import { requireOperatorSession } from "@/lib/auth/session";
 import { formatDateTime, truncateId } from "@/lib/utils";
 
 export const metadata: Metadata = {
@@ -18,6 +19,7 @@ export default async function JobDetailPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
+  const session = await requireOperatorSession();
 
   let job;
   try {
@@ -44,7 +46,11 @@ export default async function JobDetailPage({
         actions={
           <div className="flex items-center gap-2">
             <StatusBadge status={job.status} />
-            <JobActionsClient jobId={job.id} status={job.status} />
+            <JobActionsClient
+              jobId={job.id}
+              status={job.status}
+              permissions={session.permissions}
+            />
           </div>
         }
       />

@@ -189,13 +189,12 @@ def claim_next_jobs(
                 "SELECT job_id, organization_id, job_type, status, priority, payload, "
                 "result_reference, attempts, max_attempts, scheduled_at, started_at, "
                 "heartbeat_at, lease_expires_at, worker_id, lease_token, created_at, updated_at "
-                "FROM public.aegis_claim_next_jobs(:limit, :lease_secs, :max_per_org, :now)"
+                "FROM public.aegis_claim_next_jobs(:limit, :lease_secs, :max_per_org)"
             ),
             {
                 "limit": limit,
                 "lease_secs": lease_duration_seconds,
                 "max_per_org": max_concurrent_jobs_per_org,
-                "now": ref_now,
             },
         ).all()
         db.commit()
@@ -402,13 +401,12 @@ def renew_lease(
         row = db.execute(
             text(
                 "SELECT lease_valid, cancel_requested "
-                "FROM public.aegis_renew_lease(:job_id, :lease_token, :lease_secs, :now)"
+                "FROM public.aegis_renew_lease(:job_id, :lease_token, :lease_secs)"
             ),
             {
                 "job_id": job_id,
                 "lease_token": lease_token,
                 "lease_secs": lease_duration_seconds,
-                "now": ref_now,
             },
         ).one()
         db.commit()
@@ -472,7 +470,7 @@ def complete_job(
             db.execute(
                 text(
                     "SELECT public.aegis_complete_job("
-                    ":job_id, :lease_token, CAST(:result_reference AS jsonb), :now)"
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb))"
                 ),
                 {
                     "job_id": job_id,
@@ -480,7 +478,6 @@ def complete_job(
                     "result_reference": json.dumps(result_reference)
                     if result_reference is not None
                     else None,
-                    "now": ref_now,
                 },
             ).scalar_one()
         )
@@ -541,13 +538,12 @@ def update_job_result_reference(
             db.execute(
                 text(
                     "SELECT public.aegis_update_job_result_reference("
-                    ":job_id, :lease_token, CAST(:result_reference AS jsonb), :now)"
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb))"
                 ),
                 {
                     "job_id": job_id,
                     "lease_token": lease_token,
                     "result_reference": json.dumps(result_reference),
-                    "now": ref_now,
                 },
             ).scalar_one()
         )
@@ -604,13 +600,12 @@ def upsert_worker_heartbeat(
             db.execute(
                 text(
                     "SELECT public.aegis_upsert_worker_heartbeat("
-                    ":active_jobs, :max_concurrent, :status, :now)"
+                    ":active_jobs, :max_concurrent, :status)"
                 ),
                 {
                     "active_jobs": active_jobs,
                     "max_concurrent": max_concurrent_jobs,
                     "status": status,
-                    "now": ref_now,
                 },
             ).scalar_one()
         )
@@ -659,8 +654,7 @@ def mark_worker_stopped(
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
     if use_db_principal and is_pg:
         db.execute(
-            text("SELECT public.aegis_upsert_worker_heartbeat(0, 1, 'stopped', :now)"),
-            {"now": ref_now},
+            text("SELECT public.aegis_upsert_worker_heartbeat(0, 1, 'stopped')")
         )
         db.commit()
         return
@@ -731,19 +725,18 @@ def fail_or_retry_job(
                 jitter_ratio=retry_policy.jitter_ratio,
             )
             next_status = "retrying"
-            scheduled_at = ref_now + timedelta(seconds=delay_seconds)
         elif retryable:
+            delay_seconds = 0.0
             next_status = "dead_letter"
-            scheduled_at = ref_now
         else:
+            delay_seconds = 0.0
             next_status = "failed"
-            scheduled_at = ref_now
 
         resulting: str | None = db.execute(
             text(
                 "SELECT public.aegis_fail_or_retry_job("
                 ":job_id, :lease_token, :error_category, :error_message, "
-                ":next_status, :scheduled_at, CAST(:result_reference AS jsonb), :now)"
+                ":next_status, :retry_delay, CAST(:result_reference AS jsonb))"
             ),
             {
                 "job_id": job_id,
@@ -751,11 +744,10 @@ def fail_or_retry_job(
                 "error_category": error_category,
                 "error_message": error_message[:2000],
                 "next_status": next_status,
-                "scheduled_at": scheduled_at,
+                "retry_delay": float(delay_seconds),
                 "result_reference": json.dumps(result_reference)
                 if result_reference is not None
                 else None,
-                "now": ref_now,
             },
         ).scalar_one()
         db.commit()

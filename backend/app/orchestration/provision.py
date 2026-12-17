@@ -1,6 +1,7 @@
 """Provisioning, rotation, and revocation for database-verified worker identities (M8.2A)."""
 
 import argparse
+import logging
 import re
 import uuid
 from datetime import UTC, datetime
@@ -16,6 +17,8 @@ from app.orchestration.identity_models import (
     WorkerPrincipal,
 )
 from app.orchestration.models import ExecutionJob
+
+logger = logging.getLogger(__name__)
 
 _VALID_PG_IDENT = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
 
@@ -35,10 +38,130 @@ _EXEC_DOMAIN_TABLES: tuple[str, ...] = (
 )
 
 
+class UnsafePostgresRoleError(ValueError):
+    """Raised when an existing PostgreSQL role violates least-privilege requirements."""
+
+
+class RoleRevocationError(RuntimeError):
+    """Raised when database-level worker principal revocation fails (fail-closed)."""
+
+
 def _validate_pg_identifier(name: str) -> str:
     if not _VALID_PG_IDENT.fullmatch(name):
         raise ValueError(f"Invalid PostgreSQL identifier: '{name}'.")
     return name
+
+
+def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> None:
+    """Reject existing PostgreSQL roles with unsafe attributes, memberships, or grants."""
+    ident = _validate_pg_identifier(db_role)
+    attrs = db.execute(
+        text(
+            "SELECT rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls "
+            "FROM pg_roles WHERE rolname = :rname"
+        ),
+        {"rname": ident},
+    ).one_or_none()
+    if attrs is None:
+        raise UnsafePostgresRoleError(f"Role '{ident}' does not exist.")
+
+    flag_names = ("SUPERUSER", "CREATEROLE", "CREATEDB", "REPLICATION", "BYPASSRLS")
+    bad_flags = [label for label, val in zip(flag_names, attrs, strict=True) if bool(val)]
+    if bad_flags:
+        raise UnsafePostgresRoleError(
+            f"Existing role '{ident}' has forbidden attributes: {', '.join(bad_flags)}."
+        )
+
+    memberships = {
+        str(row[0])
+        for row in db.execute(
+            text(
+                "WITH RECURSIVE role_tree AS ("
+                "  SELECT m.roleid "
+                "  FROM pg_auth_members m "
+                "  JOIN pg_roles u ON u.oid = m.member "
+                "  WHERE u.rolname = :rname "
+                "  UNION "
+                "  SELECT m.roleid "
+                "  FROM pg_auth_members m "
+                "  JOIN role_tree rt ON rt.roleid = m.member"
+                ") "
+                "SELECT r.rolname FROM pg_roles r JOIN role_tree rt ON rt.roleid = r.oid"
+            ),
+            {"rname": ident},
+        ).all()
+    }
+
+    allowed_memberships = {"aegis_queue"} if role_kind == "queue" else set()
+    unexpected = memberships - allowed_memberships
+    if unexpected:
+        raise UnsafePostgresRoleError(
+            f"Existing {role_kind} role '{ident}' has unexpected memberships: "
+            f"{', '.join(sorted(unexpected))}."
+        )
+
+    if role_kind == "queue":
+        for tbl in ("public.execution_jobs", "public.organizations", "public.agent_definitions"):
+            has_tbl = bool(
+                db.scalar(
+                    text(
+                        "SELECT has_table_privilege("
+                        ":rname, :tbl, 'SELECT, INSERT, UPDATE, DELETE')"
+                    ),
+                    {"rname": ident, "tbl": tbl},
+                )
+            )
+            if has_tbl:
+                raise UnsafePostgresRoleError(
+                    f"Existing queue role '{ident}' has direct table privileges on {tbl}."
+                )
+        has_reaper_fn = bool(
+            db.scalar(
+                text(
+                    "SELECT has_function_privilege("
+                    ":rname, :fn, 'EXECUTE')"
+                ),
+                {
+                    "rname": ident,
+                    "fn": (
+                        "public.aegis_recover_expired_leases("
+                        "integer, double precision, double precision)"
+                    ),
+                },
+            )
+        )
+        if has_reaper_fn:
+            raise UnsafePostgresRoleError(
+                f"Existing queue role '{ident}' has EXECUTE privilege on reaper recovery."
+            )
+    elif role_kind == "execution":
+        has_exec_jobs = bool(
+            db.scalar(
+                text(
+                    "SELECT has_table_privilege("
+                    ":rname, 'public.execution_jobs', 'SELECT, INSERT, UPDATE, DELETE')"
+                ),
+                {"rname": ident},
+            )
+        )
+        if has_exec_jobs:
+            raise UnsafePostgresRoleError(
+                f"Existing execution role '{ident}' has direct privileges on execution_jobs."
+            )
+        for fn_sig in (
+            "public.aegis_claim_next_jobs(integer, integer, integer)",
+            "public.aegis_recover_expired_leases(integer, double precision, double precision)",
+        ):
+            has_fn = bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
+                    {"rname": ident, "fn": fn_sig},
+                )
+            )
+            if has_fn:
+                raise UnsafePostgresRoleError(
+                    f"Existing execution role '{ident}' has EXECUTE privilege on {fn_sig}."
+                )
 
 
 def _ensure_pg_role(
@@ -48,10 +171,12 @@ def _ensure_pg_role(
     password: str,
     role_kind: str,
 ) -> None:
-    """Create or update a non-privileged PostgreSQL login role for a worker."""
+    """Create or validate+update a non-privileged PostgreSQL login role for a worker."""
     ident = _validate_pg_identifier(db_role)
     if "'" in password or "\x00" in password or not password:
         raise ValueError("Invalid role password.")
+    if role_kind not in {"queue", "execution"}:
+        raise ValueError(f"Unsupported role_kind '{role_kind}'.")
 
     exists = db.scalar(
         text("SELECT 1 FROM pg_roles WHERE rolname = :rname"),
@@ -61,20 +186,49 @@ def _ensure_pg_role(
         db.execute(
             text(
                 f"CREATE ROLE {ident} LOGIN PASSWORD '{password}' "
-                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
             )
         )
     else:
+        _validate_existing_pg_role(db, db_role=ident, role_kind=role_kind)
         db.execute(text(f"ALTER ROLE {ident} WITH LOGIN PASSWORD '{password}'"))
 
     if role_kind == "queue":
         db.execute(text(f"GRANT aegis_queue TO {ident}"))
-    elif role_kind == "execution":
-        db.execute(text(f"REVOKE ALL ON execution_jobs FROM {ident}"))
+    else:
+        db.execute(text(f"REVOKE ALL ON public.execution_jobs FROM {ident}"))
         for table_name in _EXEC_DOMAIN_TABLES:
             db.execute(text(f"GRANT SELECT, INSERT, UPDATE ON public.{table_name} TO {ident}"))
+
+
+def _disable_pg_role_and_terminate(
+    db: Session,
+    *,
+    db_role: str,
+    role_kind: str,
+) -> None:
+    """Disable login, revoke grants/memberships, and terminate active PG sessions for db_role."""
+    ident = _validate_pg_identifier(db_role)
+    exists = db.scalar(
+        text("SELECT 1 FROM pg_roles WHERE rolname = :rname"),
+        {"rname": ident},
+    )
+    if exists is None:
+        raise RoleRevocationError(f"Cannot revoke missing PostgreSQL role '{ident}'.")
+
+    db.execute(text(f"ALTER ROLE {ident} NOLOGIN"))
+    if role_kind == "queue":
+        db.execute(text(f"REVOKE aegis_queue FROM {ident}"))
     else:
-        raise ValueError(f"Unsupported role_kind '{role_kind}'.")
+        db.execute(text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {ident}"))
+    db.execute(
+        text(
+            "SELECT pg_terminate_backend(pid) "
+            "FROM pg_stat_activity "
+            "WHERE usename = :rname AND pid <> pg_backend_pid()"
+        ),
+        {"rname": ident},
+    )
 
 
 def provision_worker_identity(
@@ -95,83 +249,90 @@ def provision_worker_identity(
         raise ValueError("queue_db_role and exec_db_role must be distinct.")
 
     now = datetime.now(UTC)
-    worker = db.scalar(select(Worker).where(Worker.name == worker_name))
-    if worker is None:
-        worker = Worker(name=worker_name, status="active", created_at=now, updated_at=now)
-        db.add(worker)
-        db.flush()
-    else:
-        worker.status = "active"
-        worker.updated_at = now
-
-    for role_kind, db_role in (("queue", queue_db_role), ("execution", exec_db_role)):
-        active_existing = db.scalar(
-            select(WorkerPrincipal).where(
-                WorkerPrincipal.worker_id == worker.id,
-                WorkerPrincipal.role_kind == role_kind,
-                WorkerPrincipal.status == "active",
-            )
-        )
-        if active_existing is not None and active_existing.db_role != db_role:
-            active_existing.status = "revoked"
-            active_existing.revoked_at = now
-            active_existing.updated_at = now
-            db.flush()
-
-        existing_role = db.scalar(
-            select(WorkerPrincipal).where(WorkerPrincipal.db_role == db_role)
-        )
-        if existing_role is None:
-            db.add(
-                WorkerPrincipal(
-                    db_role=db_role,
-                    worker_id=worker.id,
-                    role_kind=role_kind,
-                    status="active",
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
-        else:
-            if existing_role.worker_id != worker.id or existing_role.role_kind != role_kind:
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    try:
+        if create_pg_roles and is_pg:
+            if not queue_password or not exec_password:
                 raise ValueError(
-                    f"Principal '{db_role}' is already bound to another worker or role_kind."
+                    "queue_password and exec_password are required for PG role creation."
                 )
-            existing_role.status = "active"
-            existing_role.revoked_at = None
-            existing_role.updated_at = now
+            _ensure_pg_role(db, db_role=queue_db_role, password=queue_password, role_kind="queue")
+            _ensure_pg_role(db, db_role=exec_db_role, password=exec_password, role_kind="execution")
 
-    for org_id in organization_ids:
-        scope = db.scalar(
-            select(WorkerOrganizationScope).where(
-                WorkerOrganizationScope.worker_id == worker.id,
-                WorkerOrganizationScope.organization_id == org_id,
-            )
-        )
-        if scope is None:
-            db.add(
-                WorkerOrganizationScope(
-                    worker_id=worker.id,
-                    organization_id=org_id,
-                    status="active",
-                    created_at=now,
-                    updated_at=now,
-                )
-            )
+        worker = db.scalar(select(Worker).where(Worker.name == worker_name))
+        if worker is None:
+            worker = Worker(name=worker_name, status="active", created_at=now, updated_at=now)
+            db.add(worker)
+            db.flush()
         else:
-            scope.status = "active"
-            scope.revoked_at = None
-            scope.updated_at = now
+            worker.status = "active"
+            worker.updated_at = now
 
-    if create_pg_roles and db.bind is not None and db.bind.dialect.name == "postgresql":
-        if not queue_password or not exec_password:
-            raise ValueError("queue_password and exec_password are required for PG role creation.")
-        _ensure_pg_role(db, db_role=queue_db_role, password=queue_password, role_kind="queue")
-        _ensure_pg_role(db, db_role=exec_db_role, password=exec_password, role_kind="execution")
+        for role_kind, db_role in (("queue", queue_db_role), ("execution", exec_db_role)):
+            active_existing = db.scalar(
+                select(WorkerPrincipal).where(
+                    WorkerPrincipal.worker_id == worker.id,
+                    WorkerPrincipal.role_kind == role_kind,
+                    WorkerPrincipal.status == "active",
+                )
+            )
+            if active_existing is not None and active_existing.db_role != db_role:
+                active_existing.status = "revoked"
+                active_existing.revoked_at = now
+                active_existing.updated_at = now
+                db.flush()
 
-    db.commit()
-    db.refresh(worker)
-    return worker
+            existing_role = db.scalar(
+                select(WorkerPrincipal).where(WorkerPrincipal.db_role == db_role)
+            )
+            if existing_role is None:
+                db.add(
+                    WorkerPrincipal(
+                        db_role=db_role,
+                        worker_id=worker.id,
+                        role_kind=role_kind,
+                        status="active",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                if existing_role.worker_id != worker.id or existing_role.role_kind != role_kind:
+                    raise ValueError(
+                        f"Principal '{db_role}' is already bound to another worker or role_kind."
+                    )
+                existing_role.status = "active"
+                existing_role.revoked_at = None
+                existing_role.updated_at = now
+
+        for org_id in organization_ids:
+            scope = db.scalar(
+                select(WorkerOrganizationScope).where(
+                    WorkerOrganizationScope.worker_id == worker.id,
+                    WorkerOrganizationScope.organization_id == org_id,
+                )
+            )
+            if scope is None:
+                db.add(
+                    WorkerOrganizationScope(
+                        worker_id=worker.id,
+                        organization_id=org_id,
+                        status="active",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            else:
+                scope.status = "active"
+                scope.revoked_at = None
+                scope.updated_at = now
+
+        db.commit()
+        db.refresh(worker)
+        return worker
+    except Exception:
+        db.rollback()
+        raise
 
 
 def rotate_worker_principal(
@@ -183,83 +344,146 @@ def rotate_worker_principal(
     new_password: str | None = None,
     create_pg_role: bool = False,
 ) -> WorkerPrincipal:
-    """Revoke the active principal for (worker_name, role_kind) and activate new_db_role."""
+    """Atomically rotate a worker principal, disabling and terminating the old principal."""
     _validate_pg_identifier(new_db_role)
     if role_kind not in {"queue", "execution"}:
         raise ValueError("role_kind must be 'queue' or 'execution'.")
 
     now = datetime.now(UTC)
-    worker = db.scalar(select(Worker).where(Worker.name == worker_name))
-    if worker is None:
-        raise ValueError(f"Worker '{worker_name}' not found.")
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    try:
+        stmt = select(Worker).where(Worker.name == worker_name)
+        if is_pg:
+            stmt = stmt.with_for_update()
+        worker = db.scalar(stmt)
+        if worker is None:
+            raise ValueError(f"Worker '{worker_name}' not found.")
+        if worker.status != "active":
+            raise ValueError(f"Cannot rotate principal for revoked worker '{worker_name}'.")
 
-    old_principal = db.scalar(
-        select(WorkerPrincipal).where(
-            WorkerPrincipal.worker_id == worker.id,
-            WorkerPrincipal.role_kind == role_kind,
-            WorkerPrincipal.status == "active",
+        old_principal = db.scalar(
+            select(WorkerPrincipal).where(
+                WorkerPrincipal.worker_id == worker.id,
+                WorkerPrincipal.role_kind == role_kind,
+                WorkerPrincipal.status == "active",
+            )
         )
-    )
-    if old_principal is not None:
-        old_principal.status = "revoked"
-        old_principal.revoked_at = now
-        old_principal.updated_at = now
-        db.flush()
+        old_role_name = old_principal.db_role if old_principal is not None else None
+        if old_role_name == new_db_role:
+            raise ValueError("Replacement principal db_role must differ from current active role.")
 
-    new_principal = WorkerPrincipal(
-        db_role=new_db_role,
-        worker_id=worker.id,
-        role_kind=role_kind,
-        status="active",
-        created_at=now,
-        updated_at=now,
-    )
-    db.add(new_principal)
+        if create_pg_role and is_pg:
+            if not new_password:
+                raise ValueError("new_password is required when create_pg_role=True.")
+            _ensure_pg_role(db, db_role=new_db_role, password=new_password, role_kind=role_kind)
 
-    if create_pg_role and db.bind is not None and db.bind.dialect.name == "postgresql":
-        if not new_password:
-            raise ValueError("new_password is required when create_pg_role=True.")
-        _ensure_pg_role(db, db_role=new_db_role, password=new_password, role_kind=role_kind)
-        if old_principal is not None and _VALID_PG_IDENT.fullmatch(old_principal.db_role):
-            db.execute(text(f"ALTER ROLE {old_principal.db_role} NOLOGIN"))
+        if old_principal is not None:
+            old_principal.status = "revoked"
+            old_principal.revoked_at = now
+            old_principal.updated_at = now
+            db.flush()
+            if create_pg_role and is_pg:
+                _disable_pg_role_and_terminate(
+                    db, db_role=old_principal.db_role, role_kind=role_kind
+                )
 
-    db.commit()
-    db.refresh(new_principal)
-    return new_principal
+        new_principal = WorkerPrincipal(
+            db_role=new_db_role,
+            worker_id=worker.id,
+            role_kind=role_kind,
+            status="active",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(new_principal)
+        db.commit()
+        db.refresh(new_principal)
+        logger.info(
+            "worker.principal_rotated worker=%s role_kind=%s old_role=%s new_role=%s",
+            worker_name,
+            role_kind,
+            old_role_name,
+            new_db_role,
+        )
+        return new_principal
+    except Exception:
+        db.rollback()
+        raise
 
 
-def revoke_worker_identity(db: Session, *, worker_name: str) -> Worker:
-    """Revoke a worker, its principals, and synchronously invalidate its active leases."""
+def revoke_worker_identity(
+    db: Session,
+    *,
+    worker_name: str,
+    manage_pg_roles: bool = True,
+) -> Worker:
+    """Transactionally revoke worker, disable/terminate all DB roles, and clear active leases."""
     now = datetime.now(UTC)
-    stmt = select(Worker).where(Worker.name == worker_name)
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
-    worker = db.scalar(stmt)
-    if worker is None:
-        raise ValueError(f"Worker '{worker_name}' not found.")
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    try:
+        stmt = select(Worker).where(Worker.name == worker_name)
+        if is_pg:
+            stmt = stmt.with_for_update()
+        worker = db.scalar(stmt)
+        if worker is None:
+            raise ValueError(f"Worker '{worker_name}' not found.")
 
-    worker.status = "revoked"
-    worker.updated_at = now
+        if is_pg:
+            # Lock running jobs for this worker in deterministic ID order before clearing leases.
+            db.scalars(
+                select(ExecutionJob.id)
+                .where(
+                    ExecutionJob.worker_id == worker.name,
+                    ExecutionJob.status == "running",
+                )
+                .order_by(ExecutionJob.id.asc())
+                .with_for_update()
+            ).all()
 
-    db.execute(
-        update(WorkerPrincipal)
-        .where(
-            WorkerPrincipal.worker_id == worker.id,
-            WorkerPrincipal.status == "active",
+        principals = list(
+            db.scalars(
+                select(WorkerPrincipal).where(WorkerPrincipal.worker_id == worker.id)
+            ).all()
         )
-        .values(status="revoked", revoked_at=now, updated_at=now)
-    )
-    db.execute(
-        update(ExecutionJob)
-        .where(
-            ExecutionJob.worker_id == worker.name,
-            ExecutionJob.status == "running",
+
+        worker.status = "revoked"
+        worker.updated_at = now
+        for principal in principals:
+            if principal.status == "active":
+                principal.status = "revoked"
+                principal.revoked_at = now
+                principal.updated_at = now
+
+        db.execute(
+            update(ExecutionJob)
+            .where(
+                ExecutionJob.worker_id == worker.name,
+                ExecutionJob.status == "running",
+            )
+            .values(lease_token_hash=None, lease_expires_at=now, updated_at=now)
         )
-        .values(lease_token_hash=None, lease_expires_at=now, updated_at=now)
-    )
-    db.commit()
-    db.refresh(worker)
-    return worker
+
+        if manage_pg_roles and is_pg:
+            for principal in principals:
+                _disable_pg_role_and_terminate(
+                    db, db_role=principal.db_role, role_kind=principal.role_kind
+                )
+
+        db.commit()
+        db.refresh(worker)
+        logger.warning(
+            "worker.identity_revoked worker=%s principals=%d",
+            worker_name,
+            len(principals),
+        )
+        return worker
+    except Exception as exc:
+        db.rollback()
+        if isinstance(exc, (ValueError, RoleRevocationError)):
+            raise
+        raise RoleRevocationError(
+            f"Failed to revoke worker '{worker_name}' ({type(exc).__name__})."
+        ) from exc
 
 
 def revoke_worker_org_scope(

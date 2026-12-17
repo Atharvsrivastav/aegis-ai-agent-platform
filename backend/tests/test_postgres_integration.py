@@ -2407,11 +2407,10 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
 def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
     """Adversarial PG16 test for M8.2A DB-verified worker identity, lease tokens & isolation."""
     import asyncio
-    from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import Engine, create_engine
     from sqlalchemy.engine import make_url
-    from sqlalchemy.exc import ProgrammingError
+    from sqlalchemy.exc import DataError, InterfaceError, OperationalError, ProgrammingError
     from sqlalchemy.orm import Session, sessionmaker
 
     from app.db.session import create_session_factory
@@ -2430,6 +2429,7 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
         fail_or_retry_job,
         get_job_lease_token,
         renew_lease,
+        update_job_result_reference,
     )
     from app.orchestration.recovery import recover_expired_leases
     from app.orchestration.retry import RetryPolicy
@@ -2621,7 +2621,7 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                 is None
             )
 
-        # 5. Forged token & expired lease are rejected; reaper recovers & invalidates old token
+        # 5. Forged timestamps, parameter bounds & expired lease rejection
         with aq_factory() as aq_db:
             assert (
                 renew_lease(
@@ -2634,7 +2634,56 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                 )
                 == (False, False)
             )
-            future_expired = datetime.now(UTC) + timedelta(seconds=120)
+            # Forged timestamp parameter does not exist on worker functions
+            with pytest.raises(ProgrammingError):
+                aq_db.execute(
+                    text(
+                        "SELECT * FROM public.aegis_claim_next_jobs("
+                        "1, 60, NULL, '1970-01-01'::timestamptz)"
+                    )
+                )
+            aq_db.rollback()
+            # Direct clock/lease tampering on execution_jobs is denied
+            with pytest.raises(ProgrammingError):
+                aq_db.execute(
+                    text(
+                        "UPDATE public.execution_jobs "
+                        "SET lease_expires_at = clock_timestamp() + interval '1 hour'"
+                    )
+                )
+            aq_db.rollback()
+            # Out-of-bounds p_limit / lease_duration_seconds rejected
+            with pytest.raises((ProgrammingError, DataError)):
+                aq_db.execute(text("SELECT * FROM public.aegis_claim_next_jobs(101, 60, NULL)"))
+            aq_db.rollback()
+            with pytest.raises((ProgrammingError, DataError)):
+                aq_db.execute(text("SELECT * FROM public.aegis_claim_next_jobs(1, 99999, NULL)"))
+            aq_db.rollback()
+
+        # Expire job_a lease in DB via privileged test owner, then verify worker operations reject
+        with admin_factory() as db:
+            db.execute(
+                text(
+                    "UPDATE public.execution_jobs "
+                    "SET lease_expires_at = pg_catalog.clock_timestamp() - interval '30 seconds' "
+                    "WHERE id = :jid"
+                ),
+                {"jid": job_a.id},
+            )
+            db.commit()
+
+        with aq_factory() as aq_db:
+            assert (
+                renew_lease(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_duration_seconds=30,
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                == (False, False)
+            )
             assert (
                 complete_job(
                     aq_db,
@@ -2642,16 +2691,38 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                     worker_id=w_a_name,
                     lease_token=tok_a,
                     use_db_principal=True,
-                    now=future_expired,
                 )
                 is False
+            )
+            assert (
+                update_job_result_reference(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    result_reference={"tamper": True},
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                is False
+            )
+            assert (
+                fail_or_retry_job(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    error_category="permanent_failure",
+                    error_message="expired",
+                    retry_policy=RetryPolicy(),
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                is None
             )
 
         with reaper_factory() as rep_db:
             recovered = recover_expired_leases(
                 rep_db,
                 retry_policy=RetryPolicy(base_delay_seconds=0.1, max_delay_seconds=1.0),
-                now=datetime.now(UTC) + timedelta(seconds=120),
                 use_db_principal=True,
             )
             assert any(j.id == job_a.id and j.status == "retrying" for j in recovered)
@@ -2669,7 +2740,7 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                 is False
             )
 
-        # 6. Scope revocation blocks claiming; credential rotation revokes old principal
+        # 6. Scope revocation blocks claiming; rotation & revocation disable/terminate PG roles
         with admin_factory() as db:
             revoke_worker_org_scope(db, worker_name=w_a_name, organization_id=org_a_id)
         with aq_factory() as aq_db:
@@ -2679,7 +2750,6 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                     worker_id=w_a_name,
                     limit=5,
                     use_db_principal=True,
-                    now=datetime.now(UTC) + timedelta(seconds=10),
                 )
                 == []
             )
@@ -2695,21 +2765,44 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
             )
         aq_v2_factory = _role_factory(role_aq_v2)
 
-        # Old principal fails immediately; new principal succeeds after revocation test
-        with aq_factory() as aq_db:
-            with pytest.raises(ProgrammingError):
+        # Old rotated principal fails immediately (NOLOGIN + terminated + revoked in registry)
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            with aq_factory() as aq_db:
                 claim_next_jobs(aq_db, worker_id=w_a_name, limit=1, use_db_principal=True)
-            aq_db.rollback()
 
-        with aq_v2_factory() as aq2_db:
-            assert claim_next_jobs(aq2_db, worker_id=w_a_name, limit=1, use_db_principal=True) == []
+        # Keep existing open connections for BOTH queue (aq2) and execution (ae) before revocation
+        aq2_open = aq_v2_factory()
+        ae_open = ae_factory()
+        assert aq2_open.execute(text("SELECT 1")).scalar() == 1
+        org_cnt = int(
+            ae_open.execute(text("SELECT count(*) FROM public.organizations")).scalar_one()
+        )
+        assert org_cnt >= 2
 
         with admin_factory() as db:
             revoke_worker_identity(db, worker_name=w_a_name)
-        with aq_v2_factory() as aq2_db:
-            with pytest.raises(ProgrammingError):
-                claim_next_jobs(aq2_db, worker_id=w_a_name, limit=1, use_db_principal=True)
-            aq2_db.rollback()
+
+        # Previously established sessions are terminated and cannot continue
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            aq2_open.execute(text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, NULL)"))
+        aq2_open.close()
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            ae_open.execute(text("SELECT count(*) FROM public.organizations"))
+        ae_open.close()
+
+        # New connections with revoked queue or execution credentials fail login
+        parsed_chk = make_url(POSTGRES_URL)
+        for revoked_role in (role_aq_v2, role_ae):
+            bad_eng = create_engine(
+                parsed_chk.set(username=revoked_role, password=role_pw).render_as_string(
+                    hide_password=False
+                )
+            )
+            try:
+                with pytest.raises(OperationalError), bad_eng.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+            finally:
+                bad_eng.dispose()
 
         # 7. DurableWorker end-to-end with separate queue & exec engines executes Org B job
         worker_b = DurableWorker(
@@ -2952,6 +3045,217 @@ def test_postgres_m8_2a_concurrent_claim_single_owner() -> None:
                     if exists:
                         conn.execute(
                             text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_role_hardening_and_concurrent_revocation() -> None:
+    """Verify _ensure_pg_role rejects unsafe existing roles and concurrent revocation is safe."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.provision import (
+        RoleRevocationError,
+        UnsafePostgresRoleError,
+        provision_worker_identity,
+        revoke_worker_identity,
+    )
+    from app.orchestration.queue import (
+        claim_next_jobs,
+        enqueue_job,
+        get_job_lease_token,
+        renew_lease,
+    )
+    from app.orchestration.schemas import JobSubmitRequest
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    r_super = f"aegis_bad_sup_{suffix}"
+    r_bypass = f"aegis_bad_byp_{suffix}"
+    r_create = f"aegis_bad_cre_{suffix}"
+    r_member = f"aegis_bad_mem_{suffix}"
+    r_safe_q = f"aegis_safe_q_{suffix}"
+    r_safe_e = f"aegis_safe_e_{suffix}"
+    r_ghost_q = f"aegis_ghost_q_{suffix}"
+    r_ghost_e = f"aegis_ghost_e_{suffix}"
+    w_safe = f"worker-safe-{suffix}"
+    w_ghost = f"worker-ghost-{suffix}"
+    pw = "SafeRolePass!123"
+    org_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Role Hardening", slug=f"rh-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            # Pre-create unsafe roles + one safe role
+            db.execute(text(f"CREATE ROLE {r_super} LOGIN SUPERUSER PASSWORD '{pw}'"))
+            db.execute(text(f"CREATE ROLE {r_bypass} LOGIN BYPASSRLS PASSWORD '{pw}'"))
+            db.execute(text(f"CREATE ROLE {r_create} LOGIN CREATEROLE PASSWORD '{pw}'"))
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_member} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"GRANT aegis_reaper TO {r_member}"))
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_safe_q} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                )
+            )
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_safe_e} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                )
+            )
+            db.commit()
+
+            for unsafe_role in (r_super, r_bypass, r_create, r_member):
+                with pytest.raises(UnsafePostgresRoleError):
+                    provision_worker_identity(
+                        db,
+                        worker_name=f"bad-{unsafe_role}",
+                        queue_db_role=unsafe_role,
+                        exec_db_role=r_safe_e,
+                        organization_ids=[org_id],
+                        queue_password=pw,
+                        exec_password=pw,
+                        create_pg_roles=True,
+                    )
+
+            # Safe existing roles succeed
+            provision_worker_identity(
+                db,
+                worker_name=w_safe,
+                queue_db_role=r_safe_q,
+                exec_db_role=r_safe_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+
+            # Missing PG role during revocation fails closed
+            provision_worker_identity(
+                db,
+                worker_name=w_ghost,
+                queue_db_role=r_ghost_q,
+                exec_db_role=r_ghost_e,
+                organization_ids=[org_id],
+                create_pg_roles=False,
+            )
+            with pytest.raises(RoleRevocationError):
+                revoke_worker_identity(db, worker_name=w_ghost, manage_pg_roles=True)
+
+            job, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "concurrent-revoke"},
+                ),
+                organization_id=org_id,
+                validate_resources=False,
+            )
+
+        q_url = make_url(POSTGRES_URL).set(username=r_safe_q, password=pw).render_as_string(
+            hide_password=False
+        )
+        q_eng = create_engine(q_url, pool_size=2)
+        engines.append(q_eng)
+        q_factory = create_session_factory(q_eng)
+
+        with q_factory() as q_db:
+            claimed = claim_next_jobs(
+                q_db, worker_id=w_safe, limit=1, lease_duration_seconds=30, use_db_principal=True
+            )
+            assert len(claimed) == 1
+            tok = get_job_lease_token(claimed[0])
+
+        def _try_renew() -> tuple[bool, bool]:
+            try:
+                with q_factory() as r_db:
+                    return renew_lease(
+                        r_db,
+                        job_id=job.id,
+                        worker_id=w_safe,
+                        lease_duration_seconds=30,
+                        lease_token=tok,
+                        use_db_principal=True,
+                    )
+            except (OperationalError, InterfaceError, ProgrammingError):
+                return False, False
+
+        def _do_revoke() -> None:
+            with admin_factory() as a_db:
+                revoke_worker_identity(a_db, worker_name=w_safe)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_rev = pool.submit(_do_revoke)
+            f_ren = pool.submit(_try_renew)
+            f_rev.result()
+            _ = f_ren.result()
+
+        # After revocation finishes, subsequent renewals must fail and lease_token_hash is NULL
+        assert _try_renew() == (False, False)
+        with admin_factory() as a_db:
+            refreshed = a_db.get(ExecutionJob, job.id)
+            assert refreshed is not None and refreshed.lease_token_hash is None
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_organization_scopes WHERE organization_id = :oid"
+                        ),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                for wn in (w_safe, w_ghost):
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_principals WHERE worker_id IN "
+                            "(SELECT id FROM workers WHERE name = :wn)"
+                        ),
+                        {"wn": wn},
+                    )
+                    conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wn})
+                for rn in (r_super, r_bypass, r_create, r_member, r_safe_q, r_safe_e):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(
+                                f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
+                            )
                         )
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:

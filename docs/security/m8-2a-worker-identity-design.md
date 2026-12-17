@@ -23,17 +23,18 @@
 
 ## 2. Worker Identity Lifecycle & Database Verification
 
-1. **Provisioning:** An administrator/operator runs `python -m app.orchestration.provision` (using migration/admin DB credentials) to create:
+1. **Provisioning & Role Hardening:** An administrator/operator runs `python -m app.orchestration.provision` (using migration/admin DB credentials) to create:
    - A `workers` row (`id UUID PK`, `name TEXT UNIQUE`, `status IN ('active','revoked')`).
-   - Two non-interchangeable PostgreSQL `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` roles mapped in `worker_principals`:
+   - Two non-interchangeable PostgreSQL `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS` roles mapped in `worker_principals`:
      - `role_kind = 'queue'`: granted membership in `aegis_queue` (or direct `EXECUTE` on worker queue functions only; **zero** direct table grants on `execution_jobs`, `organizations`, or customer domain tables).
-     - `role_kind = 'execution'`: granted domain table privileges for running handlers, **zero** `EXECUTE` grants on queue claim/lease/recovery functions.
+     - `role_kind = 'execution'`: granted domain table privileges for running handlers, **zero** `EXECUTE` grants on queue claim/lease/recovery functions or `execution_jobs`.
+   - If a target PostgreSQL role already exists, `_validate_existing_pg_role()` inspects `pg_roles` (`rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolreplication`, `rolbypassrls`), recursive `pg_auth_members` memberships, and `has_table_privilege` / `has_function_privilege`, rejecting unsafe roles (`UnsafePostgresRoleError`) without silently downgrading unrelated privileged accounts.
    - Explicit `worker_organization_scopes` rows (`(worker_id, organization_id)` with `status = 'active'`). No worker has implicit global organization access.
 2. **Database-Verifiable Authentication (`session_user`):**
    - Every queue `SECURITY DEFINER` function calls `public._aegis_resolve_active_worker('queue')`, which inspects PostgreSQL `session_user`, looks up `public.worker_principals` joined with `public.workers`, and requires `w.status = 'active' AND p.status = 'active' AND p.role_kind = 'queue'`.
    - Caller-supplied `worker_id` strings are **never** accepted by PostgreSQL queue functions; `execution_jobs.worker_id` is populated exclusively from the resolved `workers.name`.
-3. **Revocation:**
-   - Setting `workers.status = 'revoked'` or `worker_principals.status = 'revoked'` immediately causes all subsequent queue function calls by that `session_user` to fail with `insufficient_privilege` (`42501`).
+3. **Synchronous Revocation:**
+   - `revoke_worker_identity()` transactionally locks `workers` (`FOR UPDATE`) and running `execution_jobs` (`ORDER BY id FOR UPDATE`), marks `workers.status = 'revoked'` and all active `worker_principals.status = 'revoked'`, clears active `lease_token_hash = NULL` / `lease_expires_at = now`, and on PostgreSQL disables both queue and execution logins (`ALTER ROLE ... NOLOGIN`), revokes grants/memberships, and terminates existing sessions (`pg_terminate_backend`). It fails closed (`RoleRevocationError`) if database-level revocation cannot be completed.
    - Revoking a `worker_organization_scopes` row (`status = 'revoked'`) immediately blocks claiming, renewing, or completing jobs for that organization.
 
 ---
@@ -42,7 +43,7 @@
 
 1. **Generation:** On claim, `aegis_claim_next_jobs` generates a 256-bit CSPRNG hex token (`replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '')`, 64 hex chars, zero extension dependency) in PostgreSQL (and `secrets.token_hex(32)` in Python fallback for SQLite unit tests).
 2. **Storage & Exposure:** Only `pg_catalog.sha256(pg_catalog.convert_to(v_token, 'UTF8'))` (`32`-byte `BYTEA`) is persisted in `execution_jobs.lease_token_hash`. The plaintext token is returned **once** to the claiming worker and held only in memory for the active task—never logged and never exposed by API responses.
-3. **Verification:** Every lease-sensitive operation (`renew_lease`, `complete_job`, `fail_or_retry_job`, `finalize_cancelled_job`, `update_job_result_reference`) verifies:
+3. **Verification & Server-Clock Enforcement:** Every lease-sensitive operation (`renew_lease`, `complete_job`, `fail_or_retry_job`, `finalize_cancelled_job`, `update_job_result_reference`) uses PostgreSQL's server clock (`pg_catalog.clock_timestamp()`, with no caller-controlled `p_now` parameter) and enforces explicit parameter bounds (`p_limit` `1..100`, `p_lease_duration_seconds` `5..3600`, `p_max_concurrent_jobs_per_org` `1..64`, `p_retry_delay_seconds` `0..3600`, recovery `p_limit` `1..500`). Each operation verifies:
    - `session_user` resolves to an active `'queue'` principal and active `workers` record.
    - `execution_jobs.worker_id = v_worker_name` and `execution_jobs.status = 'running'`.
    - `execution_jobs.lease_token_hash = sha256(p_lease_token)` (using `hmac.compare_digest` in Python fallback).

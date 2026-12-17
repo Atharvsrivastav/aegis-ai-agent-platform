@@ -31,13 +31,12 @@ def recover_expired_leases(
         rows = db.execute(
             text(
                 "SELECT job_id, resulting_status "
-                "FROM public.aegis_recover_expired_leases(:limit, :base_delay, :max_delay, :now)"
+                "FROM public.aegis_recover_expired_leases(:limit, :base_delay, :max_delay)"
             ),
             {
                 "limit": limit,
                 "base_delay": policy.base_delay_seconds,
                 "max_delay": policy.max_delay_seconds,
-                "now": ref_now,
             },
         ).all()
         db.commit()

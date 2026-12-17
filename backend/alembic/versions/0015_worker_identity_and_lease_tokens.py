@@ -1,6 +1,6 @@
 """Create worker identity tables, lease_token_hash, and PostgreSQL queue functions.
 
-Revision ID: 0015_worker_identity_and_lease_tokens
+Revision ID: 0015_worker_identity_leases
 Revises: 0014_security_audit_logs
 Create Date: 2026-12-17
 """
@@ -62,8 +62,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_claim_next_jobs(
     p_limit INTEGER DEFAULT 1,
     p_lease_duration_seconds INTEGER DEFAULT 60,
-    p_max_concurrent_jobs_per_org INTEGER DEFAULT NULL,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_max_concurrent_jobs_per_org INTEGER DEFAULT NULL
 )
 RETURNS TABLE(
     job_id UUID,
@@ -91,7 +90,7 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_lease_expires TIMESTAMPTZ;
     v_org RECORD;
     v_running_count INTEGER;
@@ -100,14 +99,19 @@ DECLARE
     v_token_hash BYTEA;
     v_claimed_count INTEGER := 0;
 BEGIN
-    IF p_limit IS NULL OR p_limit <= 0 THEN
-        RETURN;
+    IF p_limit IS NULL OR p_limit < 1 OR p_limit > 100 THEN
+        RAISE EXCEPTION 'p_limit must be between 1 and 100' USING ERRCODE = '22023';
     END IF;
-    IF p_lease_duration_seconds IS NULL OR p_lease_duration_seconds < 1 THEN
-        RAISE EXCEPTION 'lease_duration_seconds must be >= 1' USING ERRCODE = '22023';
+    IF p_lease_duration_seconds IS NULL
+       OR p_lease_duration_seconds < 5
+       OR p_lease_duration_seconds > 3600 THEN
+        RAISE EXCEPTION 'p_lease_duration_seconds must be between 5 and 3600'
+            USING ERRCODE = '22023';
     END IF;
-    IF p_max_concurrent_jobs_per_org IS NOT NULL AND p_max_concurrent_jobs_per_org < 1 THEN
-        RAISE EXCEPTION 'max_concurrent_jobs_per_org must be >= 1' USING ERRCODE = '22023';
+    IF p_max_concurrent_jobs_per_org IS NOT NULL
+       AND (p_max_concurrent_jobs_per_org < 1 OR p_max_concurrent_jobs_per_org > 64) THEN
+        RAISE EXCEPTION 'p_max_concurrent_jobs_per_org must be between 1 and 64'
+            USING ERRCODE = '22023';
     END IF;
 
     SELECT w.worker_id, w.worker_name
@@ -237,8 +241,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_renew_lease(
     p_job_id UUID,
     p_lease_token TEXT,
-    p_lease_duration_seconds INTEGER DEFAULT 60,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_lease_duration_seconds INTEGER DEFAULT 60
 )
 RETURNS TABLE(lease_valid BOOLEAN, cancel_requested BOOLEAN)
 LANGUAGE plpgsql
@@ -248,7 +251,7 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_token_hash BYTEA;
     v_cancel BOOLEAN;
 BEGIN
@@ -260,8 +263,11 @@ BEGIN
         RETURN QUERY SELECT false, false;
         RETURN;
     END IF;
-    IF p_lease_duration_seconds IS NULL OR p_lease_duration_seconds < 1 THEN
-        RAISE EXCEPTION 'lease_duration_seconds must be >= 1' USING ERRCODE = '22023';
+    IF p_lease_duration_seconds IS NULL
+       OR p_lease_duration_seconds < 5
+       OR p_lease_duration_seconds > 3600 THEN
+        RAISE EXCEPTION 'p_lease_duration_seconds must be between 5 and 3600'
+            USING ERRCODE = '22023';
     END IF;
 
     v_token_hash := pg_catalog.sha256(pg_catalog.convert_to(p_lease_token, 'UTF8'));
@@ -303,8 +309,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_complete_job(
     p_job_id UUID,
     p_lease_token TEXT,
-    p_result_reference JSONB DEFAULT NULL,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_result_reference JSONB DEFAULT NULL
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -314,7 +319,7 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_token_hash BYTEA;
 BEGIN
     SELECT w.worker_id, w.worker_name
@@ -359,9 +364,8 @@ CREATE OR REPLACE FUNCTION public.aegis_fail_or_retry_job(
     p_error_category TEXT,
     p_error_message TEXT,
     p_next_status TEXT,
-    p_scheduled_at TIMESTAMPTZ,
-    p_result_reference JSONB DEFAULT NULL,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_retry_delay_seconds DOUBLE PRECISION DEFAULT 0.0,
+    p_result_reference JSONB DEFAULT NULL
 )
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -371,9 +375,10 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_token_hash BYTEA;
     v_resulting_status TEXT;
+    v_clamped_delay DOUBLE PRECISION;
 BEGIN
     SELECT w.worker_id, w.worker_name
     INTO v_worker_id, v_worker_name
@@ -382,17 +387,31 @@ BEGIN
     IF p_job_id IS NULL OR p_lease_token IS NULL OR pg_catalog.length(p_lease_token) = 0 THEN
         RETURN NULL;
     END IF;
-    IF p_next_status NOT IN ('retrying', 'dead_letter', 'failed') THEN
+    IF p_error_category IS NULL
+       OR pg_catalog.length(p_error_category) = 0
+       OR pg_catalog.length(p_error_category) > 64 THEN
+        RAISE EXCEPTION 'p_error_category must be 1..64 characters' USING ERRCODE = '22023';
+    END IF;
+    IF p_next_status IS NULL OR p_next_status NOT IN ('retrying', 'dead_letter', 'failed') THEN
         RAISE EXCEPTION 'Invalid failure transition status "%"', p_next_status
             USING ERRCODE = '22023';
     END IF;
+    IF p_retry_delay_seconds IS NULL
+       OR p_retry_delay_seconds = 'NaN'::DOUBLE PRECISION
+       OR p_retry_delay_seconds < 0.0
+       OR p_retry_delay_seconds > 3600.0 THEN
+        RAISE EXCEPTION 'p_retry_delay_seconds must be between 0.0 and 3600.0'
+            USING ERRCODE = '22023';
+    END IF;
 
+    v_clamped_delay := LEAST(GREATEST(p_retry_delay_seconds, 0.0), 3600.0);
     v_token_hash := pg_catalog.sha256(pg_catalog.convert_to(p_lease_token, 'UTF8'));
 
     UPDATE public.execution_jobs ej
     SET status = p_next_status,
         scheduled_at = CASE
-            WHEN p_next_status = 'retrying' THEN p_scheduled_at
+            WHEN p_next_status = 'retrying'
+            THEN v_now + pg_catalog.make_interval(secs => v_clamped_delay)
             ELSE ej.scheduled_at
         END,
         failed_at = CASE
@@ -429,8 +448,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_finalize_cancelled_job(
     p_job_id UUID,
     p_lease_token TEXT,
-    p_result_reference JSONB DEFAULT NULL,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_result_reference JSONB DEFAULT NULL
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -440,7 +458,7 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_token_hash BYTEA;
 BEGIN
     SELECT w.worker_id, w.worker_name
@@ -484,8 +502,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_update_job_result_reference(
     p_job_id UUID,
     p_lease_token TEXT,
-    p_result_reference JSONB,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_result_reference JSONB
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -495,14 +512,17 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_token_hash BYTEA;
 BEGIN
     SELECT w.worker_id, w.worker_name
     INTO v_worker_id, v_worker_name
     FROM public._aegis_resolve_active_worker('queue') w;
 
-    IF p_job_id IS NULL OR p_lease_token IS NULL OR pg_catalog.length(p_lease_token) = 0 THEN
+    IF p_job_id IS NULL
+       OR p_lease_token IS NULL
+       OR pg_catalog.length(p_lease_token) = 0
+       OR p_result_reference IS NULL THEN
         RETURN false;
     END IF;
 
@@ -533,8 +553,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_upsert_worker_heartbeat(
     p_active_jobs INTEGER DEFAULT 0,
     p_max_concurrent_jobs INTEGER DEFAULT 4,
-    p_status TEXT DEFAULT 'running',
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_status TEXT DEFAULT 'running'
 )
 RETURNS TEXT
 LANGUAGE plpgsql
@@ -544,14 +563,23 @@ AS $$
 DECLARE
     v_worker_id UUID;
     v_worker_name TEXT;
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
 BEGIN
     SELECT w.worker_id, w.worker_name
     INTO v_worker_id, v_worker_name
     FROM public._aegis_resolve_active_worker('queue') w;
 
-    IF p_status NOT IN ('running', 'stopped') THEN
+    IF p_status IS NULL OR p_status NOT IN ('running', 'stopped') THEN
         RAISE EXCEPTION 'Invalid heartbeat status "%"', p_status USING ERRCODE = '22023';
+    END IF;
+    IF p_active_jobs IS NULL OR p_active_jobs < 0 OR p_active_jobs > 1000 THEN
+        RAISE EXCEPTION 'p_active_jobs must be between 0 and 1000' USING ERRCODE = '22023';
+    END IF;
+    IF p_max_concurrent_jobs IS NULL
+       OR p_max_concurrent_jobs < 1
+       OR p_max_concurrent_jobs > 1000 THEN
+        RAISE EXCEPTION 'p_max_concurrent_jobs must be between 1 and 1000'
+            USING ERRCODE = '22023';
     END IF;
 
     INSERT INTO public.worker_heartbeats (
@@ -566,8 +594,8 @@ BEGIN
     VALUES (
         v_worker_name,
         p_status,
-        GREATEST(COALESCE(p_active_jobs, 0), 0),
-        GREATEST(COALESCE(p_max_concurrent_jobs, 1), 1),
+        p_active_jobs,
+        p_max_concurrent_jobs,
         v_now,
         v_now,
         v_now
@@ -591,8 +619,7 @@ $$;
 CREATE OR REPLACE FUNCTION public.aegis_recover_expired_leases(
     p_limit INTEGER DEFAULT 50,
     p_base_delay_seconds DOUBLE PRECISION DEFAULT 2.0,
-    p_max_delay_seconds DOUBLE PRECISION DEFAULT 60.0,
-    p_now TIMESTAMPTZ DEFAULT NULL
+    p_max_delay_seconds DOUBLE PRECISION DEFAULT 60.0
 )
 RETURNS TABLE(job_id UUID, resulting_status TEXT)
 LANGUAGE plpgsql
@@ -600,7 +627,7 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-    v_now TIMESTAMPTZ := COALESCE(p_now, pg_catalog.clock_timestamp());
+    v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
     v_cand RECORD;
     v_target_status TEXT;
     v_scheduled_at TIMESTAMPTZ;
@@ -610,8 +637,20 @@ DECLARE
     v_err_msg TEXT;
     v_delay DOUBLE PRECISION;
 BEGIN
-    IF p_limit IS NULL OR p_limit <= 0 THEN
-        RETURN;
+    IF p_limit IS NULL OR p_limit < 1 OR p_limit > 500 THEN
+        RAISE EXCEPTION 'p_limit must be between 1 and 500' USING ERRCODE = '22023';
+    END IF;
+    IF p_base_delay_seconds IS NULL
+       OR p_base_delay_seconds <= 0.0
+       OR p_base_delay_seconds > 300.0 THEN
+        RAISE EXCEPTION 'p_base_delay_seconds must be in (0.0, 300.0]'
+            USING ERRCODE = '22023';
+    END IF;
+    IF p_max_delay_seconds IS NULL
+       OR p_max_delay_seconds < p_base_delay_seconds
+       OR p_max_delay_seconds > 3600.0 THEN
+        RAISE EXCEPTION 'p_max_delay_seconds must be in [p_base_delay_seconds, 3600.0]'
+            USING ERRCODE = '22023';
     END IF;
 
     FOR v_cand IN
@@ -672,71 +711,59 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public._aegis_resolve_active_worker(TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_claim_next_jobs(
-    INTEGER, INTEGER, INTEGER, TIMESTAMPTZ
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_renew_lease(
-    UUID, TEXT, INTEGER, TIMESTAMPTZ
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_complete_job(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
-) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_claim_next_jobs(INTEGER, INTEGER, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_renew_lease(UUID, TEXT, INTEGER) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_complete_job(UUID, TEXT, JSONB) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.aegis_fail_or_retry_job(
-    UUID, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, JSONB, TIMESTAMPTZ
+    UUID, TEXT, TEXT, TEXT, TEXT, DOUBLE PRECISION, JSONB
 ) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_finalize_cancelled_job(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_update_job_result_reference(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
-) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.aegis_upsert_worker_heartbeat(
-    INTEGER, INTEGER, TEXT, TIMESTAMPTZ
-) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_finalize_cancelled_job(UUID, TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_update_job_result_reference(UUID, TEXT, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.aegis_upsert_worker_heartbeat(INTEGER, INTEGER, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.aegis_recover_expired_leases(
-    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION, TIMESTAMPTZ
+    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION
 ) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.aegis_claim_next_jobs(
-    INTEGER, INTEGER, INTEGER, TIMESTAMPTZ
+    INTEGER, INTEGER, INTEGER
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_renew_lease(
-    UUID, TEXT, INTEGER, TIMESTAMPTZ
+    UUID, TEXT, INTEGER
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_complete_job(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
+    UUID, TEXT, JSONB
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_fail_or_retry_job(
-    UUID, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, JSONB, TIMESTAMPTZ
+    UUID, TEXT, TEXT, TEXT, TEXT, DOUBLE PRECISION, JSONB
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_finalize_cancelled_job(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
+    UUID, TEXT, JSONB
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_update_job_result_reference(
-    UUID, TEXT, JSONB, TIMESTAMPTZ
+    UUID, TEXT, JSONB
 ) TO aegis_queue;
 GRANT EXECUTE ON FUNCTION public.aegis_upsert_worker_heartbeat(
-    INTEGER, INTEGER, TEXT, TIMESTAMPTZ
+    INTEGER, INTEGER, TEXT
 ) TO aegis_queue;
 
 GRANT EXECUTE ON FUNCTION public.aegis_recover_expired_leases(
-    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION, TIMESTAMPTZ
+    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION
 ) TO aegis_reaper;
 """
 
 _PG_DROP_FUNCTIONS_SQL = """
 DROP FUNCTION IF EXISTS public.aegis_recover_expired_leases(
-    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION, TIMESTAMPTZ
+    INTEGER, DOUBLE PRECISION, DOUBLE PRECISION
 );
-DROP FUNCTION IF EXISTS public.aegis_upsert_worker_heartbeat(INTEGER, INTEGER, TEXT, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.aegis_update_job_result_reference(UUID, TEXT, JSONB, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.aegis_finalize_cancelled_job(UUID, TEXT, JSONB, TIMESTAMPTZ);
+DROP FUNCTION IF EXISTS public.aegis_upsert_worker_heartbeat(INTEGER, INTEGER, TEXT);
+DROP FUNCTION IF EXISTS public.aegis_update_job_result_reference(UUID, TEXT, JSONB);
+DROP FUNCTION IF EXISTS public.aegis_finalize_cancelled_job(UUID, TEXT, JSONB);
 DROP FUNCTION IF EXISTS public.aegis_fail_or_retry_job(
-    UUID, TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, JSONB, TIMESTAMPTZ
+    UUID, TEXT, TEXT, TEXT, TEXT, DOUBLE PRECISION, JSONB
 );
-DROP FUNCTION IF EXISTS public.aegis_complete_job(UUID, TEXT, JSONB, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.aegis_renew_lease(UUID, TEXT, INTEGER, TIMESTAMPTZ);
-DROP FUNCTION IF EXISTS public.aegis_claim_next_jobs(INTEGER, INTEGER, INTEGER, TIMESTAMPTZ);
+DROP FUNCTION IF EXISTS public.aegis_complete_job(UUID, TEXT, JSONB);
+DROP FUNCTION IF EXISTS public.aegis_renew_lease(UUID, TEXT, INTEGER);
+DROP FUNCTION IF EXISTS public.aegis_claim_next_jobs(INTEGER, INTEGER, INTEGER);
 DROP FUNCTION IF EXISTS public._aegis_resolve_active_worker(TEXT);
 """
 

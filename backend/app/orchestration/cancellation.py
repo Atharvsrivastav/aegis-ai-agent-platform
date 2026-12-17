@@ -85,7 +85,7 @@ def finalize_cancelled_job(
             db.execute(
                 text(
                     "SELECT public.aegis_finalize_cancelled_job("
-                    ":job_id, :lease_token, CAST(:result_reference AS jsonb), :now)"
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb))"
                 ),
                 {
                     "job_id": job_id,
@@ -93,7 +93,6 @@ def finalize_cancelled_job(
                     "result_reference": json.dumps(result_reference)
                     if result_reference is not None
                     else None,
-                    "now": ref_now,
                 },
             ).scalar_one()
         )

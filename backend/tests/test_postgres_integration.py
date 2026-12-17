@@ -1562,6 +1562,7 @@ def test_postgres_atomic_tenant_concurrency_and_release(
         complete_job,
         enqueue_job,
         fail_or_retry_job,
+        get_job_lease_token,
     )
     from app.orchestration.recovery import recover_expired_leases
     from app.orchestration.retry import RetryPolicy
@@ -1649,7 +1650,7 @@ def test_postgres_atomic_tenant_concurrency_and_release(
         # 1. Concurrency limit = 1 across 4 simultaneous workers (Barrier race)
         barrier1 = Barrier(4)
 
-        def _race_claim_limit1(wid: str) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        def _race_claim_limit1(wid: str) -> list[tuple[uuid.UUID, uuid.UUID, str | None]]:
             barrier1.wait(timeout=10)
             with session_factory() as wdb:
                 jobs = claim_next_jobs(
@@ -1660,29 +1661,43 @@ def test_postgres_atomic_tenant_concurrency_and_release(
                     lease_duration_seconds=30,
                     now=now,
                 )
-                return [(j.id, j.organization_id) for j in jobs]
+                return [(j.id, j.organization_id, get_job_lease_token(j)) for j in jobs]
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             batches1 = list(pool.map(_race_claim_limit1, [f"w1-{i}" for i in range(4)]))
 
         all_claimed1 = [pair for b in batches1 for pair in b]
-        assert len({jid for jid, _ in all_claimed1}) == len(all_claimed1)
+        assert len({jid for jid, _, _ in all_claimed1}) == len(all_claimed1)
         assert _running_count(org_a_id) == 1
         assert _running_count(org_b_id) == 1
 
         # 2. Complete Org A's job and cancel Org B's job -> slots released immediately
-        a_job1 = next(jid for jid, oid in all_claimed1 if oid == org_a_id)
-        b_job1 = next(jid for jid, oid in all_claimed1 if oid == org_b_id)
+        a_job1, _, a_tok1 = next(item for item in all_claimed1 if item[1] == org_a_id)
+        b_job1, _, b_tok1 = next(item for item in all_claimed1 if item[1] == org_b_id)
         a_worker1 = next(
-            f"w1-{idx}" for idx, batch in enumerate(batches1) if any(j == a_job1 for j, _ in batch)
+            f"w1-{idx}"
+            for idx, batch in enumerate(batches1)
+            if any(j == a_job1 for j, _, _ in batch)
         )
         b_worker1 = next(
-            f"w1-{idx}" for idx, batch in enumerate(batches1) if any(j == b_job1 for j, _ in batch)
+            f"w1-{idx}"
+            for idx, batch in enumerate(batches1)
+            if any(j == b_job1 for j, _, _ in batch)
         )
         with session_factory() as db:
-            assert complete_job(db, job_id=a_job1, worker_id=a_worker1, now=now) is True
+            assert (
+                complete_job(
+                    db, job_id=a_job1, worker_id=a_worker1, lease_token=a_tok1, now=now
+                )
+                is True
+            )
             request_job_cancellation(db, b_job1, organization_id=org_b_id, now=now)
-            assert finalize_cancelled_job(db, job_id=b_job1, worker_id=b_worker1, now=now) is True
+            assert (
+                finalize_cancelled_job(
+                    db, job_id=b_job1, worker_id=b_worker1, lease_token=b_tok1, now=now
+                )
+                is True
+            )
         assert _running_count(org_a_id) == 0
         assert _running_count(org_b_id) == 0
 
@@ -2720,7 +2735,10 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                 for oid in (org_a_id, org_b_id):
                     if oid is not None:
                         conn.execute(
-                            text("DELETE FROM execution_spans WHERE organization_id = :oid"),
+                            text(
+                                "DELETE FROM execution_spans WHERE trace_id IN "
+                                "(SELECT id FROM execution_traces WHERE organization_id = :oid)"
+                            ),
                             {"oid": oid},
                         )
                         conn.execute(

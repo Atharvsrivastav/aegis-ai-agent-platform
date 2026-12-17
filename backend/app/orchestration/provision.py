@@ -287,20 +287,22 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
                 raise UnsafePostgresRoleError(
                     f"Existing execution role '{ident}' has direct privileges on {tbl_short}."
                 )
-        for fn_sig in (
-            "public.aegis_claim_next_jobs(integer, integer, integer)",
-            "public.aegis_renew_lease(uuid, text, integer)",
-            "public.aegis_complete_job(uuid, text, jsonb)",
-            "public.aegis_fail_or_retry_job(uuid, text, text, text, boolean, integer)",
-            "public.aegis_finalize_cancelled_job(uuid, text)",
-            "public.aegis_update_job_result_reference(uuid, text, jsonb)",
-            "public.aegis_upsert_worker_heartbeat(text, integer, integer, text)",
-            "public.aegis_recover_expired_leases(integer, double precision, double precision)",
-        ):
+        exec_fn_rows = db.execute(
+            text(
+                "SELECT p.oid::regprocedure::text "
+                "FROM pg_proc p "
+                "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                "WHERE ns.nspname = 'public' "
+                "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
+                "       OR p.proname LIKE '\\_aegis\\_%' ESCAPE '\\') "
+                "ORDER BY 1"
+            )
+        ).all()
+        for (fn_sig,) in exec_fn_rows:
             has_fn = bool(
                 db.scalar(
                     text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
-                    {"rname": ident, "fn": fn_sig},
+                    {"rname": ident, "fn": str(fn_sig)},
                 )
             )
             if has_fn:

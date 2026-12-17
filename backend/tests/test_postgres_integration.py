@@ -5158,6 +5158,9 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                     exec_password=pw,
                     create_pg_roles=True,
                 )
+            # Clear tbl_nest ownership from r_nest_a before reusing r_nest_a for Part B1 privs
+            db.execute(text(f"ALTER TABLE public.{tbl_nest} OWNER TO {r_trusted_owner}"))
+            db.commit()
 
             with pytest.raises(UnsafeRoleOwnershipError):
                 rotate_worker_principal(

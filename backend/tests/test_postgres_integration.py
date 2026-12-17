@@ -2121,12 +2121,14 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
     admin_factory = create_session_factory(admin_engine)
 
     role_name = f"aegis_rls_sim_{uuid.uuid4().hex[:8]}"
+    policy_name = f"p_sim_audit_org_{uuid.uuid4().hex[:8]}"
     role_pw = "SimRlsPass!123"
     org_a_id: uuid.UUID | None = None
     org_b_id: uuid.UUID | None = None
     sim_engine = None
     had_rls = False
     had_force_rls = False
+    ddl_committed = False
 
     try:
         with admin_factory() as db:
@@ -2156,6 +2158,18 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
             ).one()
             had_rls = bool(rls_row[0])
             had_force_rls = bool(rls_row[1])
+            existing_policy = int(
+                conn.execute(
+                    text(
+                        "SELECT count(*) FROM pg_policies "
+                        "WHERE schemaname = current_schema() "
+                        "AND tablename = 'security_audit_logs' "
+                        "AND policyname = :pname"
+                    ),
+                    {"pname": policy_name},
+                ).scalar_one()
+            )
+            assert existing_policy == 0
             conn.execute(
                 text(
                     f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' "
@@ -2168,11 +2182,13 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
             conn.execute(
                 text(f"GRANT SELECT, INSERT ON security_audit_logs TO {role_name}")
             )
-            conn.execute(text("ALTER TABLE security_audit_logs ENABLE ROW LEVEL SECURITY"))
-            conn.execute(text("ALTER TABLE security_audit_logs FORCE ROW LEVEL SECURITY"))
+            if not had_rls:
+                conn.execute(text("ALTER TABLE security_audit_logs ENABLE ROW LEVEL SECURITY"))
+            if not had_force_rls:
+                conn.execute(text("ALTER TABLE security_audit_logs FORCE ROW LEVEL SECURITY"))
             conn.execute(
                 text(
-                    "CREATE POLICY p_sim_audit_org ON security_audit_logs "
+                    f"CREATE POLICY {policy_name} ON security_audit_logs "
                     "USING ("
                     "  organization_id = CASE "
                     "    WHEN current_setting('app.current_organization_id', true) "
@@ -2193,6 +2209,7 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
                     ")"
                 )
             )
+        ddl_committed = True
 
         # Build a pool_size=1 engine as the non-owner, NOBYPASSRLS role
         from sqlalchemy.engine import make_url
@@ -2315,11 +2332,18 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
         if sim_engine is not None:
             sim_engine.dispose()
         with admin_engine.begin() as conn:
-            conn.execute(text("DROP POLICY IF EXISTS p_sim_audit_org ON security_audit_logs"))
-            if not had_force_rls:
-                conn.execute(text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY"))
-            if not had_rls:
-                conn.execute(text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY"))
+            if ddl_committed:
+                conn.execute(
+                    text(f"DROP POLICY IF EXISTS {policy_name} ON security_audit_logs")
+                )
+                if not had_force_rls:
+                    conn.execute(
+                        text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY")
+                    )
+                if not had_rls:
+                    conn.execute(
+                        text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY")
+                    )
             if org_a_id is not None:
                 conn.execute(
                     text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),
@@ -2336,8 +2360,9 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
                     {"oid": org_b_id},
                 )
                 conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id})
-            conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
-            conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
-            conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+            if ddl_committed:
+                conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
+                conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
+                conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
         admin_engine.dispose()
         get_settings.cache_clear()

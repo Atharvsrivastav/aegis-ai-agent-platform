@@ -1,8 +1,10 @@
 # AEGIS M8 — Implementation Readiness & Adversarial Review
 
-- **Audited `main` Baseline:** `1cf800a342ba6d64d38903dd4adcf8897db8f91d`
-- **PR / Branch:** `#17` (`feature/m8-security-audit`)
-- **Status:** Planning & Readiness Gate (neither M8.1 nor M8.2 is implemented)
+- **Phase 0 Audited `main` Baseline:** `1cf800a342ba6d64d38903dd4adcf8897db8f91d` (`PR #17`, merged)
+- **Active PR / Branch:** `PR #18` (`feature/m8-1-enterprise-security`, open / pending review)
+- **Milestone Status:**
+  - **M8.1 (Implemented on PR #18):** PostgreSQL-backed API rate limiting (`0013_api_rate_limits`), tenant-scoped append-only security audit logging (`0014_security_audit_logs`) with `after_begin` transaction-local tenant context propagation for isolated audit writes, registration policy enforcement, HTTP security headers, legacy `console-auth` removal, zero-downtime `API_KEY` / `API_KEY_PREVIOUS` rotation, BFF `Retry-After` forwarding, secret redaction, and CI dependency/container scanning.
+  - **M8.2 (Deferred / Not Yet Implemented):** Database-enforced PostgreSQL `FORCE ROW LEVEL SECURITY` policies (`0016`), dedicated `NOBYPASSRLS` / per-worker / per-tenant database roles, canonical `workers` registry & opaque lease tokens (`0015`), and database-level `REVOKE UPDATE, DELETE` on `security_audit_logs`. Production deployment and database-enforced PostgreSQL RLS are **not** yet completed.
 
 ---
 

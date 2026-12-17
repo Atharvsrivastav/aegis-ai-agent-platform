@@ -201,14 +201,22 @@ def _ensure_pg_role(
             db.execute(text(f"GRANT SELECT, INSERT, UPDATE ON public.{table_name} TO {ident}"))
 
 
+def _quote_pg_ident(ident: str) -> str:
+    """Validate and double-quote a PostgreSQL identifier."""
+    validated = _validate_pg_identifier(ident)
+    return f'"{validated}"'
+
+
 def _disable_pg_role_and_terminate(
     db: Session,
     *,
     db_role: str,
     role_kind: str,
 ) -> None:
-    """Disable login, revoke grants/memberships, and terminate active PG sessions for db_role."""
+    """Disable login, revoke all memberships/grants, and terminate active PG sessions."""
+    _ = role_kind
     ident = _validate_pg_identifier(db_role)
+    q_ident = _quote_pg_ident(ident)
     exists = db.scalar(
         text("SELECT 1 FROM pg_roles WHERE rolname = :rname"),
         {"rname": ident},
@@ -216,19 +224,111 @@ def _disable_pg_role_and_terminate(
     if exists is None:
         raise RoleRevocationError(f"Cannot revoke missing PostgreSQL role '{ident}'.")
 
-    db.execute(text(f"ALTER ROLE {ident} NOLOGIN"))
-    if role_kind == "queue":
-        db.execute(text(f"REVOKE aegis_queue FROM {ident}"))
-    else:
-        db.execute(text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {ident}"))
-    db.execute(
+    # 1. Disable login immediately (transactional).
+    db.execute(text(f"ALTER ROLE {q_ident} NOLOGIN"))
+
+    # 2. Discover and revoke ALL direct role memberships held by this principal.
+    memberships = [
+        str(row[0])
+        for row in db.execute(
+            text(
+                "SELECT DISTINCT r.rolname "
+                "FROM pg_auth_members m "
+                "JOIN pg_roles u ON u.oid = m.member "
+                "JOIN pg_roles r ON r.oid = m.roleid "
+                "WHERE u.rolname = :rname "
+                "ORDER BY r.rolname"
+            ),
+            {"rname": ident},
+        ).all()
+    ]
+    for parent_role in memberships:
+        q_parent = _quote_pg_ident(parent_role)
+        db.execute(text(f"REVOKE {q_parent} FROM {q_ident}"))
+
+    # 3. Revoke direct privileges on all non-system schemas (tables, sequences, routines, schema).
+    schemas = [
+        str(row[0])
+        for row in db.execute(
+            text(
+                "SELECT nspname FROM pg_namespace "
+                "WHERE nspname NOT LIKE 'pg_%' AND nspname <> 'information_schema' "
+                "ORDER BY nspname"
+            )
+        ).all()
+    ]
+    for schema_name in schemas:
+        q_schema = _quote_pg_ident(schema_name)
+        db.execute(text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA {q_schema} FROM {q_ident}"))
+        db.execute(
+            text(f"REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {q_schema} FROM {q_ident}")
+        )
+        db.execute(
+            text(f"REVOKE ALL PRIVILEGES ON ALL ROUTINES IN SCHEMA {q_schema} FROM {q_ident}")
+        )
+        db.execute(text(f"REVOKE ALL PRIVILEGES ON SCHEMA {q_schema} FROM {q_ident}"))
+
+    # 4. Revoke direct database-level privileges for this role.
+    db_name = db.scalar(text("SELECT current_database()"))
+    if db_name is not None:
+        q_db = _quote_pg_ident(str(db_name))
+        db.execute(text(f"REVOKE ALL PRIVILEGES ON DATABASE {q_db} FROM {q_ident}"))
+
+    # 5. Revoke any default privileges targeting this role so future objects stay inaccessible.
+    obj_type_map = {
+        "r": "TABLES",
+        "S": "SEQUENCES",
+        "f": "FUNCTIONS",
+        "T": "TYPES",
+        "n": "SCHEMAS",
+    }
+    default_acls = db.execute(
         text(
-            "SELECT pg_terminate_backend(pid) "
+            "SELECT DISTINCT grantor.rolname, ns.nspname, d.defaclobjtype::text "
+            "FROM pg_default_acl d "
+            "JOIN pg_roles grantor ON grantor.oid = d.defaclrole "
+            "LEFT JOIN pg_namespace ns ON ns.oid = d.defaclnamespace "
+            "CROSS JOIN LATERAL aclexplode(d.defaclacl) acl "
+            "JOIN pg_roles grantee ON grantee.oid = acl.grantee "
+            "WHERE grantee.rolname = :rname"
+        ),
+        {"rname": ident},
+    ).all()
+    for grantor_name, ns_name, obj_code in default_acls:
+        acl_target = obj_type_map.get(str(obj_code))
+        if acl_target is None:
+            continue
+        q_grantor = _quote_pg_ident(str(grantor_name))
+        if ns_name is not None:
+            q_ns = _quote_pg_ident(str(ns_name))
+            db.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_grantor} IN SCHEMA {q_ns} "
+                    f"REVOKE ALL ON {acl_target} FROM {q_ident}"
+                )
+            )
+        else:
+            db.execute(
+                text(
+                    f"ALTER DEFAULT PRIVILEGES FOR ROLE {q_grantor} "
+                    f"REVOKE ALL ON {acl_target} FROM {q_ident}"
+                )
+            )
+
+    # 6. Terminate any active backend sessions authenticated as this role.
+    term_rows = db.execute(
+        text(
+            "SELECT pid, pg_terminate_backend(pid) AS terminated "
             "FROM pg_stat_activity "
             "WHERE usename = :rname AND pid <> pg_backend_pid()"
         ),
         {"rname": ident},
-    )
+    ).all()
+    for pid, terminated in term_rows:
+        if not bool(terminated):
+            raise RoleRevocationError(
+                f"Failed to terminate active PostgreSQL backend pid={pid} for role '{ident}'."
+            )
 
 
 def provision_worker_identity(

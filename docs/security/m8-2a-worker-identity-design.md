@@ -33,8 +33,13 @@
 2. **Database-Verifiable Authentication (`session_user`):**
    - Every queue `SECURITY DEFINER` function calls `public._aegis_resolve_active_worker('queue')`, which inspects PostgreSQL `session_user`, looks up `public.worker_principals` joined with `public.workers`, and requires `w.status = 'active' AND p.status = 'active' AND p.role_kind = 'queue'`.
    - Caller-supplied `worker_id` strings are **never** accepted by PostgreSQL queue functions; `execution_jobs.worker_id` is populated exclusively from the resolved `workers.name`.
-3. **Synchronous Revocation:**
-   - `revoke_worker_identity()` transactionally locks `workers` (`FOR UPDATE`) and running `execution_jobs` (`ORDER BY id FOR UPDATE`), marks `workers.status = 'revoked'` and all active `worker_principals.status = 'revoked'`, clears active `lease_token_hash = NULL` / `lease_expires_at = now`, and on PostgreSQL disables both queue and execution logins (`ALTER ROLE ... NOLOGIN`), revokes grants/memberships, and terminates existing sessions (`pg_terminate_backend`). It fails closed (`RoleRevocationError`) if database-level revocation cannot be completed.
+3. **Synchronous, Comprehensive Revocation:**
+   - `revoke_worker_identity()` transactionally locks `workers` (`FOR UPDATE`) and running `execution_jobs` (`ORDER BY id FOR UPDATE`), marks `workers.status = 'revoked'` and all active `worker_principals.status = 'revoked'`, clears active `lease_token_hash = NULL` / `lease_expires_at = now`, and calls `_disable_pg_role_and_terminate()` for **every** principal of that worker (`queue` and `execution`):
+     1. Disables login (`ALTER ROLE ... NOLOGIN`).
+     2. Discovers all direct role memberships in `pg_auth_members` and revokes each one (`REVOKE <parent> FROM <role>`), including unexpected post-provisioning memberships.
+     3. Revokes direct privileges across all non-system schemas (`ALL TABLES`, `ALL SEQUENCES`, `ALL ROUTINES` covering functions & procedures, and `ON SCHEMA`), direct `ON DATABASE` grants, and any `pg_default_acl` default privileges targeting that role—without touching `PUBLIC` or unrelated roles.
+     4. Executes `pg_terminate_backend(pid)` last (right before `db.commit()`) for active sessions on `pg_stat_activity`.
+   - If any step fails, the transaction rolls back (`RoleRevocationError`), preserving `workers.status = 'active'` and never falsely reporting revocation. Note: `ALTER ROLE`/`REVOKE`/table updates are fully transactional; `pg_terminate_backend` sends an immediate OS signal when executed, so running it last minimizes any side effect on error.
    - Revoking a `worker_organization_scopes` row (`status = 'revoked'`) immediately blocks claiming, renewing, or completing jobs for that organization.
 
 ---

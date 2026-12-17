@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0015_worker_identity_and_lease_tokens"
+            assert version == "0015_worker_identity_leases"
         finally:
             engine.dispose()
 

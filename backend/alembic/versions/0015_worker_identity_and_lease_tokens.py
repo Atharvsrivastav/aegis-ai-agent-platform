@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision: str = "0015_worker_identity_and_lease_tokens"
+revision: str = "0015_worker_identity_leases"
 down_revision: str | Sequence[str] | None = "0014_security_audit_logs"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

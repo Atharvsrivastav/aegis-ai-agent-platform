@@ -1,6 +1,7 @@
 """SQLAlchemy ORM models for AEGIS."""
 
 from app.models.agent import AgentDefinition, AgentRun
+from app.models.audit_log import SecurityAuditLog
 from app.models.console_auth import ConsoleSession, LoginRateLimit
 from app.models.evaluation import (
     EvaluationCase,
@@ -10,12 +11,14 @@ from app.models.evaluation import (
 )
 from app.models.identity import Organization, OrganizationMembership, User
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
+from app.models.rate_limit import ApiRateLimit
 from app.models.tool import ToolAuditLog, ToolPolicy
 from app.orchestration.models import ExecutionJob, WorkerHeartbeat
 
 __all__ = [
     "AgentDefinition",
     "AgentRun",
+    "ApiRateLimit",
     "ConsoleSession",
     "EvaluationCase",
     "EvaluationDataset",
@@ -28,6 +31,7 @@ __all__ = [
     "ModelPricing",
     "Organization",
     "OrganizationMembership",
+    "SecurityAuditLog",
     "ToolAuditLog",
     "ToolPolicy",
     "User",

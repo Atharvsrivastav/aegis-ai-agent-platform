@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
+from app.api.rate_limit import enforce_route_rate_limit
 from app.auth.dependencies import OrganizationContext, require_permission
 from app.auth.permissions import Permission
 from app.core.config import Settings, get_settings
@@ -310,6 +311,13 @@ async def post_evaluation_run(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> EvaluationRunDetailResponse:
     """Execute an agent against all cases in a dataset and persist results."""
+    enforce_route_rate_limit(
+        db,
+        settings,
+        endpoint_group="evaluation_runs",
+        organization_id=org_ctx.organization_id,
+        user_id=org_ctx.user_id,
+    )
     try:
         run = await run_evaluation_suite(
             db,

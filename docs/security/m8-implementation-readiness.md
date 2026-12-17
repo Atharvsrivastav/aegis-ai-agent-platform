@@ -1,25 +1,33 @@
 # AEGIS M8 — Implementation Readiness & Adversarial Review
 
-- **Audited `main` Baseline:** `1cf800a342ba6d64d38903dd4adcf8897db8f91d`
-- **PR / Branch:** `#17` (`feature/m8-security-audit`)
-- **Status:** Planning & Readiness Gate (neither M8.1 nor M8.2 is implemented)
+- **Phase 0 Audited `main` Baseline:** `1cf800a342ba6d64d38903dd4adcf8897db8f91d` (`PR #17`, merged)
+- **Active PR / Branch:** `PR #18` (`feature/m8-1-enterprise-security`, open / pending review)
+- **Milestone Status:**
+  - **M8.1 (Delivered in PR #18 — CI passing, NOT deployed to production):**
+    - PostgreSQL-backed atomic API rate limiting (`AEGIS-SEC-02`, migration `0013_api_rate_limits`).
+    - Tenant-scoped, append-only security audit logging (`AEGIS-SEC-03`, migration `0014_security_audit_logs`, `GET /api/v1/organizations/current/audit-logs`, `SecurityAuditPanel`).
+    - Transaction-local tenant context propagation (`after_begin` listener in `backend/app/db/session.py` + isolated `audit_db` in `backend/app/api/rate_limit.py`) for isolated rate-limit audit writes.
+    - Dynamic `Retry-After` propagation (`AEGIS-SEC-08`, `AegisApiError`, `handleBffError`, `POST /api/auth/login`).
+  - **Deferred / Separately Scoped Security Findings (NOT delivered in PR #18):** `AEGIS-SEC-04` (Registration policy), `AEGIS-SEC-05` (Legacy `console-auth` cleanup), `AEGIS-SEC-06` (HTTP security headers), `AEGIS-SEC-07` (API key rotation), `AEGIS-SEC-09` (Output secret redaction), and `AEGIS-SEC-10`–`SEC-14` (CI scanning & low hygiene) remain scoped to follow-up milestones.
+  - **M8.2 (Deferred / Not Yet Implemented):** Database-enforced PostgreSQL `FORCE ROW LEVEL SECURITY` policies (`0016`), dedicated `NOBYPASSRLS` / per-worker / per-tenant database roles, canonical `workers` registry & opaque lease tokens (`0015`), and database-level `REVOKE UPDATE, DELETE` on `security_audit_logs`. Production deployment, full enterprise security completion, and database-enforced PostgreSQL RLS are **not** completed.
 
 ---
 
-## 1. M8.1 — Security Controls Readiness
+## 1. M8.1 — Security Controls Status & Readiness
 
-M8.1 has **no dependency on M8.2** and can begin immediately once PR #17 is approved.
+PR #18 delivers `AEGIS-SEC-02`, `AEGIS-SEC-03`, and `AEGIS-SEC-08` (plus `after_begin` isolated audit context). All other M8.1b/M8.3/M8.4 items remain deferred or separately scoped.
 
-| Workstream | Finding Ref | Dependencies | Files Likely Affected | Migration Req. | Security Risks | Test Requirements | Acceptance Criteria |
+| Workstream | Finding Ref | Status | Dependencies | Files Affected / Planned | Migration | Security Risks & Notes | Verification / Acceptance Criteria |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **API Rate Limiting** | `AEGIS-SEC-02` (High) | `LoginRateLimit` pattern (`models/console_auth.py`) | `core/config.py`, `api/routes/{agents,evaluations,jobs,auth}.py`, new rate-limit service/model | `0013_api_rate_limits` (from `0012`) | Race conditions under concurrent bursts; key-cardinality DoS | Burst tests on `/agents/runs`, `/evaluations/runs`, `/jobs`, `/auth/change-password` asserting `429` + `Retry-After` | Per-org / per-user sliding-window limits enforced fail-closed; `429` + `Retry-After` returned |
-| **Registration Policy** | `AEGIS-SEC-04` (Med) | None | `core/config.py`, `api/routes/auth.py:81-115`, `frontend/src/app/api/auth/register/route.ts`, `/login` UI | None | Accidental `true` default in production | `POST /api/v1/auth/register` returns `403` when `ALLOW_PUBLIC_REGISTRATION=false` | `ALLOW_PUBLIC_REGISTRATION` defaults `false` in `production`/`staging`, `true` in `dev`/`test` |
-| **Security Audit Logging** | `AEGIS-SEC-03` (Med) | `OrganizationContext`, `request_id` middleware | New `SecurityAuditLog` model, `services/{auth,organization,tool}_service.py`, `api/routes/organizations.py` | `0014_security_audit_logs` (`organization_id NOT NULL`; app-level filtering until M8.2 `0016` RLS) | Logging raw secrets/tokens in metadata; pre-auth failed logins must stay in stdout logs (not `security_audit_logs`) | Verify registration, post-auth login, org switch, password change, logout, member add/role/remove, tool-policy, and job-cancel write tenant-scoped rows; failed logins stay out of tenant API | `GET /api/v1/organizations/current/audit-logs` (`org:admin`) returns scoped events; zero secrets logged |
-| **HTTP Security Headers** | `AEGIS-SEC-06` (Med) | None | `frontend/next.config.ts:1-8`, `backend/app/main.py:44-99` | None | Overly permissive CSP (`unsafe-eval`) | Assert `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy` | Headers present on `/login` and `/api/v1/*` (`Cache-Control: no-store`) |
-| **Legacy Auth Cleanup** | `AEGIS-SEC-05` (Med) | Migrate remaining tests | `backend/app/main.py:56`, remove `api/routes/console_auth.py` | None | Breaking legacy test helpers | Assert `/api/v1/console-auth/*` returns `404` | Legacy userless session creation removed |
-| **API Key Rotation** | `AEGIS-SEC-07` (Med) | None | `core/config.py:42`, `core/security.py:14-31` | None | Non-constant-time comparison | Test `API_KEY` + `API_KEY_PREVIOUS` both pass; invalid returns `401` | Zero-downtime rotation using `secrets.compare_digest` |
-| **BFF `Retry-After` & Redaction** | `SEC-08`, `SEC-09` (Med) | None | `frontend/src/app/api/auth/login/route.ts:96-100`, `lib/api/client.ts`, `services/run_service.py` | None | Dropping `Retry-After`; breaking structured JSON output | Vitest for dynamic `Retry-After`; pytest for `sk-...` redaction | Dynamic `Retry-After` forwarded; configurable redaction scrubs secrets |
-| **CI Scanning & Low Hygiene** | `SEC-10`–`SEC-14` | None | `.github/workflows/{backend,frontend}-ci.yml`, `frontend/src/lib/auth/session.ts:62-65`, `core/logging.py` | None | False-positive CI noise | CI runs `pip-audit`, `npm audit`, Trivy; test removing `"aegis-fallback-salt"` | Minimal `GITHUB_TOKEN` `contents: read`; fallback salt removed; expired rows purged |
+| **API Rate Limiting** | `AEGIS-SEC-02` (High) | **Implemented (PR #18)** | `api_rate_limits` atomic upsert (`rate_limit_service.py`) | `core/config.py`, `api/rate_limit.py`, `api/routes/{agents,evaluations,jobs,auth}.py`, `models/rate_limit.py`, `services/rate_limit_service.py` | `0013_api_rate_limits` (from `0012`) | Concurrent burst safety via `INSERT ... ON CONFLICT DO UPDATE`; fail-closed `503` on storage error | Burst tests on `/agents/runs`, `/evaluations/runs`, `/jobs`, `/auth/change-password` return `429` + `Retry-After` |
+| **Security Audit Logging** | `AEGIS-SEC-03` (Med) | **Implemented (PR #18)** | `OrganizationContext`, `request_id` middleware, `after_begin` tenant context | `models/audit_log.py`, `services/{audit,auth,organization,tool}_service.py`, `api/routes/{organizations,tools,jobs}.py`, `db/session.py`, `frontend/.../security-audit-panel.tsx` | `0014_security_audit_logs` (`organization_id NOT NULL`; app-level filtering until M8.2 `0016` RLS) | Metadata allowlist/redaction; pre-auth failed logins stay in stdout logs; `after_begin` sets `set_config` for `audit_db` insert + post-commit `refresh` | `GET /api/v1/organizations/current/audit-logs` (`org:admin`) returns scoped events; PG16 `FORCE RLS` simulation test passes |
+| **BFF `Retry-After` Propagation** | `AEGIS-SEC-08` (Med) | **Implemented (PR #18)** | None | `frontend/src/app/api/auth/login/route.ts`, `frontend/src/lib/api/client.ts`, `frontend/src/lib/auth/bff.ts` | None | Dropping `Retry-After` on 429 responses | Vitest (`login-retry-after.test.ts`) verifies dynamic `Retry-After` forwarding |
+| **Registration Policy** | `AEGIS-SEC-04` (Med) | **Deferred / Separately Scoped** | None | `core/config.py`, `api/routes/auth.py`, `frontend/src/app/api/auth/register/route.ts`, `/login` UI | None | Accidental `true` default in production | Planned: `ALLOW_PUBLIC_REGISTRATION` defaults `false` in `production`/`staging` |
+| **HTTP Security Headers** | `AEGIS-SEC-06` (Med) | **Deferred / Separately Scoped** | None | `frontend/next.config.ts`, `backend/app/main.py` | None | Overly permissive CSP (`unsafe-eval`) | Planned: `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy` |
+| **Legacy Auth Cleanup** | `AEGIS-SEC-05` (Med) | **Deferred / Separately Scoped** | Migrate remaining tests | `backend/app/main.py`, `api/routes/console_auth.py` | None | Breaking legacy test helpers | Planned: `/api/v1/console-auth/*` removed |
+| **API Key Rotation** | `AEGIS-SEC-07` (Med) | **Deferred / Separately Scoped** | None | `core/config.py`, `core/security.py` | None | Non-constant-time comparison | Planned: `API_KEY` + `API_KEY_PREVIOUS` via `secrets.compare_digest` |
+| **Output Secret Redaction** | `AEGIS-SEC-09` (Med) | **Deferred / Separately Scoped** | None | `services/run_service.py` | None | Breaking structured JSON output | Planned: configurable redaction scrubs `sk-...` tokens in persisted outputs |
+| **CI Scanning & Low Hygiene** | `SEC-10`–`SEC-14` | **Deferred / Separately Scoped** | None | `.github/workflows/{backend,frontend}-ci.yml`, `frontend/src/lib/auth/session.ts`, `core/logging.py` | None | False-positive CI noise | Planned: `pip-audit`, `npm audit`, Trivy; remove `"aegis-fallback-salt"`; purge expired rows |
 
 ---
 
@@ -66,4 +74,19 @@ M8.2 **must not start** until the open operational decisions in Section 4 below 
 2. **Option C Backend Termination (`pg_terminate_backend`):** Decide whether worker deactivation and/or `worker_organization_scopes` removal must also issue `ALTER ROLE ... NOLOGIN` + `pg_terminate_backend()`.
 3. **`update_job_result_reference` Session Placement:** Decide whether `handlers.py` continues updating `execution_jobs.result_reference` via `exec_db` (requiring `UPDATE` on `execution_jobs` for `aegis_worker_exec_<id>`) or delegates it to the queue session / a `SECURITY DEFINER` function.
 4. **`pgcrypto` Extension vs. PG 16 Built-ins:** Confirm `pgcrypto` availability in all target PostgreSQL 16 environments (or standardize on dual `gen_random_uuid()` + `pg_catalog.sha256()`).
-5. **Migration `0016` Revision Alignment:** Confirm M8.1 lands `0013_api_rate_limits` and `0014_security_audit_logs` first so M8.2 can cleanly chain `0015_worker_identity_and_lease_tokens` and `0016_postgres_rls_and_queue_functions` (including `security_audit_logs` in the 12-table RLS inventory).
+5. **Migration `0016` Revision Alignment:** Confirm M8.1's `0013_api_rate_limits` and `0014_security_audit_logs` are merged cleanly so M8.2 can chain `0015_worker_identity_and_lease_tokens` and `0016_postgres_rls_and_queue_functions` (including `security_audit_logs` in the 12-table RLS inventory).
+
+---
+
+## 5. M8.1 Operational Reference (Rate Limits, Audit Taxonomy & Migrations)
+
+- **Rate-Limit Defaults (`backend/app/core/config.py`):**
+  - `RATE_LIMIT_AGENT_RUNS_MAX=30`, `RATE_LIMIT_AGENT_RUNS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_EVALUATION_RUNS_MAX=10`, `RATE_LIMIT_EVALUATION_RUNS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_JOBS_MAX=60`, `RATE_LIMIT_JOBS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_CHANGE_PASSWORD_MAX=5`, `RATE_LIMIT_CHANGE_PASSWORD_WINDOW_SECONDS=300`
+  - Operators adjust limits via environment variables; storage failures fail closed (`503 Service Unavailable`).
+- **Audit Event Taxonomy (`security_audit_logs`):** `auth.register.succeeded`, `auth.login.succeeded`, `auth.organization.switched`, `auth.password.changed`, `auth.logout.revoked`, `organization.updated`, `membership.added`, `membership.updated`, `membership.removed`, `tool_policy.upserted`, `tool_policy.deleted`, `job.cancelled`, `security.rate_limit_exceeded`. Pre-authentication failed logins remain in structured UTC JSON stdout logs only.
+- **Retention & Immutability Boundary:** `security_audit_logs` is append-only in application `Session` code (`before_flush` blocks ORM instance mutations/deletes, and `do_orm_execute` blocks bulk `Session.execute(update(...))` / `delete(...)`). Database-level `REVOKE UPDATE, DELETE` is deferred to M8.2 (`0016`), and DB superusers/table owners are never blocked by application-level guards or RLS.
+- **Isolated Rate-Limit Audit Session (`api/rate_limit.py` & `db/session.py`):** When `ApiRateLimitedError` (`429`) triggers `security.rate_limit_exceeded`, the isolated `audit_db` session sets `audit_db.info["organization_id"]` from the server-verified `organization_id` (clearing `audit_db.info` in `finally:`). A `Session` `after_begin` listener in `backend/app/db/session.py` reads `session.info.get("organization_id")` on PostgreSQL and executes transaction-local `SELECT set_config('app.current_organization_id', :org_id, true)` at the start of every transaction—covering both the `INSERT`+`COMMIT` transaction and the post-commit `db.refresh(entry)` transaction—so `record_security_audit_event(..., commit=True)` succeeds under M8.2 `FORCE RLS` without leaking context on pooled connection reuse. If writing that audit record fails after the rate-limit counter has already committed, the error is logged (`rate_limit.audit_write_failed`) and the endpoint still fails closed with HTTP `429` + `Retry-After` (never allowing the protected request to execute).
+- **Migrations & Rollback:** `alembic upgrade head` applies `0012 -> 0013_api_rate_limits -> 0014_security_audit_logs` without touching existing customer data. Downgrading `0014` or `0013` drops `security_audit_logs` or `api_rate_limits` and destroys their stored rows.

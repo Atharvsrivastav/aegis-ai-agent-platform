@@ -5,6 +5,7 @@ import { useState } from "react";
 import { Building2, ShieldCheck, Trash2, UserPlus } from "lucide-react";
 import { ConfirmDialog } from "@/components/feedback/confirm-dialog";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { SecurityAuditPanel } from "@/features/organization/security-audit-panel";
 import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import type {
   OrganizationDetail,
@@ -565,6 +566,8 @@ export function OrganizationConsoleClient({
         onConfirm={confirmRemoveMember}
         onCancel={() => setPendingRemove(null)}
       />
+
+      {isOrgAdmin ? <SecurityAuditPanel organizationId={orgState.id} /> : null}
     </div>
   );
 }

@@ -69,7 +69,14 @@ export function validateUuidParam(id: string): NextResponse | null {
 
 export function handleBffError(err: unknown): NextResponse {
   if (err instanceof AegisApiError) {
-    return NextResponse.json({ detail: err.detail }, { status: err.status });
+    const headers =
+      err.status === 429 && err.retryAfter
+        ? { "Retry-After": err.retryAfter }
+        : undefined;
+    return NextResponse.json(
+      { detail: err.detail },
+      { status: err.status, headers },
+    );
   }
   return NextResponse.json(
     { detail: "Unexpected console proxy error." },

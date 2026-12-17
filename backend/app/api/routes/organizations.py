@@ -1,9 +1,10 @@
 """Organization overview and member management endpoints (M7.4)."""
 
 import uuid
+from datetime import datetime
 from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import (
@@ -14,6 +15,7 @@ from app.auth.dependencies import (
 from app.auth.permissions import Permission
 from app.core.security import require_api_key
 from app.db.session import get_db
+from app.schemas.audit_log import SecurityAuditLogListResponse, SecurityAuditLogResponse
 from app.schemas.organization import (
     MembershipStatus,
     OrganizationDetailResponse,
@@ -24,6 +26,7 @@ from app.schemas.organization import (
     OrganizationRole,
     OrganizationUpdateRequest,
 )
+from app.services.audit_service import list_security_audit_logs
 from app.services.organization_service import (
     MembershipConflictError,
     MembershipForbiddenError,
@@ -274,3 +277,41 @@ def delete_current_organization_member(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except MembershipConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.get(
+    "/current/audit-logs",
+    response_model=SecurityAuditLogListResponse,
+    status_code=status.HTTP_200_OK,
+    summary="List tenant-scoped security audit logs (Owner only)",
+)
+def get_current_organization_audit_logs(
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.ORG_ADMIN))],
+    db: Annotated[Session, Depends(get_db)],
+    event_type: Annotated[str | None, Query(max_length=64)] = None,
+    start_at: Annotated[datetime | None, Query()] = None,
+    end_at: Annotated[datetime | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> SecurityAuditLogListResponse:
+    """Return paginated tenant-scoped security audit logs for the active organization."""
+    if start_at is not None and end_at is not None and start_at > end_at:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="start_at must be less than or equal to end_at.",
+        )
+    items, total = list_security_audit_logs(
+        db,
+        organization_id=org_ctx.organization_id,
+        event_type=event_type,
+        start_at=start_at,
+        end_at=end_at,
+        limit=limit,
+        offset=offset,
+    )
+    return SecurityAuditLogListResponse(
+        items=[SecurityAuditLogResponse.model_validate(item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )

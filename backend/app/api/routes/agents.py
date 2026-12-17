@@ -6,6 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.rate_limit import enforce_route_rate_limit
 from app.auth.dependencies import OrganizationContext, require_permission
 from app.auth.permissions import Permission
 from app.core.config import Settings, get_settings
@@ -113,6 +114,13 @@ async def create_agent_run(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AgentRunResponse:
     """Execute a registered agent and persist the AgentRun record."""
+    enforce_route_rate_limit(
+        db,
+        settings,
+        endpoint_group="agent_runs",
+        organization_id=org_ctx.organization_id,
+        user_id=org_ctx.user_id,
+    )
     try:
         run = await execute_agent_run(
             db,

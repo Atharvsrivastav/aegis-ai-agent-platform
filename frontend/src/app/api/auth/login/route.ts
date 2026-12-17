@@ -94,9 +94,10 @@ export async function POST(request: Request): Promise<NextResponse> {
   } catch (err) {
     if (err instanceof AegisApiError) {
       if (err.status === 429) {
+        const retryAfter = err.retryAfter ?? "60";
         return NextResponse.json(
           { detail: err.detail || "Too many login attempts. Try again later." },
-          { status: 429, headers: { "Retry-After": "60" } },
+          { status: 429, headers: { "Retry-After": retryAfter } },
         );
       }
       if (err.status === 401) {

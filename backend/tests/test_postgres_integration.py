@@ -2103,13 +2103,15 @@ def test_postgres_concurrent_api_rate_limit_and_audit_isolation() -> None:
         get_settings.cache_clear()
 
 
-def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> None:
+def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Simulate M8.2 FORCE RLS on security_audit_logs and verify isolated audit_db context."""
     from fastapi import HTTPException
     from sqlalchemy import create_engine
     from sqlalchemy.exc import ProgrammingError
 
-    from app.api.rate_limit import enforce_route_rate_limit
+    from app.api.rate_limit import _record_rate_limit_audit_isolated, enforce_route_rate_limit
     from app.db.session import create_session_factory
     from app.models.identity import Organization
 
@@ -2123,6 +2125,8 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
     org_a_id: uuid.UUID | None = None
     org_b_id: uuid.UUID | None = None
     sim_engine = None
+    had_rls = False
+    had_force_rls = False
 
     try:
         with admin_factory() as db:
@@ -2144,6 +2148,14 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
             org_b_id = org_b.id
 
         with admin_engine.begin() as conn:
+            rls_row = conn.execute(
+                text(
+                    "SELECT relrowsecurity, relforcerowsecurity "
+                    "FROM pg_class WHERE oid = 'security_audit_logs'::regclass"
+                )
+            ).one()
+            had_rls = bool(rls_row[0])
+            had_force_rls = bool(rls_row[1])
             conn.execute(
                 text(
                     f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' "
@@ -2212,6 +2224,16 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
                 )
             sim_db.rollback()
 
+            # Direct isolated audit write (insert + commit + post-commit db.refresh)
+            # must succeed under FORCE RLS without raising.
+            _record_rate_limit_audit_isolated(
+                sim_db,
+                organization_id=org_a_id,
+                user_id=None,
+                endpoint_group="jobs",
+                retry_after_seconds=60,
+            )
+
             # 1st request allowed; 2nd request hits 429 and isolated audit_db sets GUC & succeeds!
             enforce_route_rate_limit(
                 sim_db,
@@ -2220,7 +2242,7 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
                 organization_id=org_a_id,
                 user_id=None,
             )
-            with pytest.raises(HTTPException) as exc_info:
+            with caplog.at_level("WARNING"), pytest.raises(HTTPException) as exc_info:
                 enforce_route_rate_limit(
                     sim_db,
                     sim_settings,
@@ -2229,14 +2251,54 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
                     user_id=None,
                 )
             assert exc_info.value.status_code == 429
+            assert "rate_limit.audit_write_failed" not in caplog.text
 
-            # Pooled connection reuse must NOT retain app.current_organization_id
-            guc_after = sim_db.execute(
+            # Visibility check under FORCE RLS: visible to Org A, hidden from Org B and unscoped
+            sim_db.execute(
+                text("SELECT set_config('app.current_organization_id', :oid, true)"),
+                {"oid": str(org_a_id)},
+            )
+            visible_a = int(
+                sim_db.execute(
+                    text(
+                        "SELECT count(*) FROM security_audit_logs "
+                        "WHERE event_type = 'security.rate_limit_exceeded'"
+                    )
+                ).scalar_one()
+            )
+            assert visible_a == 2
+            sim_db.commit()
+
+            sim_db.execute(
+                text("SELECT set_config('app.current_organization_id', :oid, true)"),
+                {"oid": str(org_b_id)},
+            )
+            visible_b = int(
+                sim_db.execute(
+                    text(
+                        "SELECT count(*) FROM security_audit_logs "
+                        "WHERE event_type = 'security.rate_limit_exceeded'"
+                    )
+                ).scalar_one()
+            )
+            assert visible_b == 0
+            sim_db.commit()
+
+        # Subsequent transaction on a reused pooled connection (pool_size=1)
+        # must have zero leaked tenant context.
+        with sim_factory() as reused_db:
+            guc_after = reused_db.execute(
                 text("SELECT current_setting('app.current_organization_id', true)")
             ).scalar()
             assert guc_after in (None, "")
+            visible_unscoped = int(
+                reused_db.execute(
+                    text("SELECT count(*) FROM security_audit_logs")
+                ).scalar_one()
+            )
+            assert visible_unscoped == 0
 
-        # Verify audit row actually persisted for Org A
+        # Verify audit rows actually persisted for Org A
         with admin_factory() as db:
             count_a = int(
                 db.execute(
@@ -2248,14 +2310,16 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup() -> No
                     {"oid": org_a_id},
                 ).scalar_one()
             )
-            assert count_a == 1
+            assert count_a == 2
     finally:
         if sim_engine is not None:
             sim_engine.dispose()
         with admin_engine.begin() as conn:
             conn.execute(text("DROP POLICY IF EXISTS p_sim_audit_org ON security_audit_logs"))
-            conn.execute(text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY"))
-            conn.execute(text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY"))
+            if not had_force_rls:
+                conn.execute(text("ALTER TABLE security_audit_logs NO FORCE ROW LEVEL SECURITY"))
+            if not had_rls:
+                conn.execute(text("ALTER TABLE security_audit_logs DISABLE ROW LEVEL SECURITY"))
             if org_a_id is not None:
                 conn.execute(
                     text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),

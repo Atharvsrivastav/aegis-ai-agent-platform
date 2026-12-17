@@ -5,9 +5,9 @@ from collections.abc import Iterator
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, SessionTransaction, sessionmaker
 
 from app.core.config import Settings
 
@@ -39,6 +39,23 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
         autocommit=False,
         expire_on_commit=False,
     )
+
+
+@event.listens_for(Session, "after_begin")
+def _set_tenant_context_after_begin(
+    session: Session,
+    _transaction: SessionTransaction,
+    connection: Connection,
+) -> None:
+    """Apply transaction-local PostgreSQL tenant context when session.info carries it."""
+    if connection.dialect.name != "postgresql":
+        return
+    org_id = session.info.get("organization_id")
+    if org_id is not None:
+        connection.execute(
+            text("SELECT set_config('app.current_organization_id', :org_id, true)"),
+            {"org_id": str(org_id)},
+        )
 
 
 def get_db_engine(request: Request) -> Engine:

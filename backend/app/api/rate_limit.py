@@ -4,7 +4,6 @@ import logging
 import uuid
 
 from fastapi import HTTPException, status
-from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -33,11 +32,6 @@ def _record_rate_limit_audit_isolated(
     ) as audit_db:
         audit_db.info["organization_id"] = str(organization_id)
         try:
-            if bind is not None and bind.dialect.name == "postgresql":
-                audit_db.execute(
-                    text("SELECT set_config('app.current_organization_id', :org_id, true)"),
-                    {"org_id": str(organization_id)},
-                )
             record_security_audit_event(
                 audit_db,
                 organization_id=organization_id,

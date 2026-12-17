@@ -66,4 +66,18 @@ M8.2 **must not start** until the open operational decisions in Section 4 below 
 2. **Option C Backend Termination (`pg_terminate_backend`):** Decide whether worker deactivation and/or `worker_organization_scopes` removal must also issue `ALTER ROLE ... NOLOGIN` + `pg_terminate_backend()`.
 3. **`update_job_result_reference` Session Placement:** Decide whether `handlers.py` continues updating `execution_jobs.result_reference` via `exec_db` (requiring `UPDATE` on `execution_jobs` for `aegis_worker_exec_<id>`) or delegates it to the queue session / a `SECURITY DEFINER` function.
 4. **`pgcrypto` Extension vs. PG 16 Built-ins:** Confirm `pgcrypto` availability in all target PostgreSQL 16 environments (or standardize on dual `gen_random_uuid()` + `pg_catalog.sha256()`).
-5. **Migration `0016` Revision Alignment:** Confirm M8.1 lands `0013_api_rate_limits` and `0014_security_audit_logs` first so M8.2 can cleanly chain `0015_worker_identity_and_lease_tokens` and `0016_postgres_rls_and_queue_functions` (including `security_audit_logs` in the 12-table RLS inventory).
+5. **Migration `0016` Revision Alignment:** Confirm M8.1's `0013_api_rate_limits` and `0014_security_audit_logs` are merged cleanly so M8.2 can chain `0015_worker_identity_and_lease_tokens` and `0016_postgres_rls_and_queue_functions` (including `security_audit_logs` in the 12-table RLS inventory).
+
+---
+
+## 5. M8.1 Operational Reference (Rate Limits, Audit Taxonomy & Migrations)
+
+- **Rate-Limit Defaults (`backend/app/core/config.py`):**
+  - `RATE_LIMIT_AGENT_RUNS_MAX=30`, `RATE_LIMIT_AGENT_RUNS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_EVALUATION_RUNS_MAX=10`, `RATE_LIMIT_EVALUATION_RUNS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_JOBS_MAX=60`, `RATE_LIMIT_JOBS_WINDOW_SECONDS=60`
+  - `RATE_LIMIT_CHANGE_PASSWORD_MAX=5`, `RATE_LIMIT_CHANGE_PASSWORD_WINDOW_SECONDS=300`
+  - Operators adjust limits via environment variables; storage failures fail closed (`503 Service Unavailable`).
+- **Audit Event Taxonomy (`security_audit_logs`):** `auth.register.succeeded`, `auth.login.succeeded`, `auth.organization.switched`, `auth.password.changed`, `auth.logout.revoked`, `organization.updated`, `membership.added`, `membership.updated`, `membership.removed`, `tool_policy.upserted`, `tool_policy.deleted`, `job.cancelled`, `security.rate_limit_exceeded`. Pre-authentication failed logins remain in structured UTC JSON stdout logs only.
+- **Retention & Immutability Boundary:** `security_audit_logs` is append-only in application code (`before_flush` guard); DB superusers/owners are not blocked until M8.2 `REVOKE UPDATE, DELETE` (and DB superusers always bypass RLS/grants).
+- **Migrations & Rollback:** `alembic upgrade head` applies `0012 -> 0013_api_rate_limits -> 0014_security_audit_logs` without touching existing customer data. Downgrading `0014` or `0013` drops `security_audit_logs` or `api_rate_limits` and destroys their stored rows.

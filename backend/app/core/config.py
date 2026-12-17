@@ -64,6 +64,16 @@ class Settings(BaseSettings):
     console_login_max_attempts: int = Field(default=5, ge=1, le=100)
     console_login_window_seconds: int = Field(default=60, ge=5, le=3600)
 
+    # API endpoint rate limiting (PostgreSQL-backed, AEGIS-SEC-02)
+    rate_limit_agent_runs_max: int = Field(default=30, ge=1, le=10_000)
+    rate_limit_agent_runs_window_seconds: int = Field(default=60, ge=1, le=86_400)
+    rate_limit_evaluation_runs_max: int = Field(default=10, ge=1, le=10_000)
+    rate_limit_evaluation_runs_window_seconds: int = Field(default=60, ge=1, le=86_400)
+    rate_limit_jobs_max: int = Field(default=60, ge=1, le=10_000)
+    rate_limit_jobs_window_seconds: int = Field(default=60, ge=1, le=86_400)
+    rate_limit_change_password_max: int = Field(default=5, ge=1, le=100)
+    rate_limit_change_password_window_seconds: int = Field(default=300, ge=5, le=86_400)
+
     @model_validator(mode="after")
     def validate_non_dev_database_url(self) -> Self:
         """Prevent staging/production deployments from using insecure defaults."""

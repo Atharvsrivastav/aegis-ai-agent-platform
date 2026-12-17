@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
+from app.api.rate_limit import enforce_route_rate_limit
 from app.auth.passwords import PasswordPolicyError
 from app.core.config import Settings, get_settings
 from app.core.security import require_api_key
@@ -216,7 +217,17 @@ def change_password(
     payload: AuthChangePasswordRequest,
     ctx: Annotated[VerifiedSessionContext, Depends(require_verified_user_session)],
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
+    enforce_route_rate_limit(
+        db,
+        settings,
+        endpoint_group="change_password",
+        organization_id=(
+            ctx.active_organization.id if ctx.active_organization is not None else None
+        ),
+        user_id=ctx.user.id,
+    )
     try:
         change_user_password(
             db,

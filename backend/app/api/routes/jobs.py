@@ -6,8 +6,10 @@ from typing import Annotated, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.rate_limit import enforce_route_rate_limit
 from app.auth.dependencies import OrganizationContext, require_permission
 from app.auth.permissions import Permission
+from app.core.config import Settings, get_settings
 from app.core.security import require_api_key
 from app.db.session import get_db
 from app.orchestration.cancellation import request_job_cancellation
@@ -32,6 +34,7 @@ from app.orchestration.schemas import (
     WorkerHeartbeatResponse,
 )
 from app.orchestration.states import JobStatus
+from app.services.audit_service import record_security_audit_event
 
 router = APIRouter(
     prefix="/api/v1/jobs",
@@ -50,8 +53,16 @@ def submit_job(
     payload: JobSubmitRequest,
     org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.JOBS_MANAGE))],
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
 ) -> JobSubmitResponse:
     """Enqueue an idempotent durable ExecutionJob for worker processing."""
+    enforce_route_rate_limit(
+        db,
+        settings,
+        endpoint_group="jobs",
+        organization_id=org_ctx.organization_id,
+        user_id=org_ctx.user_id,
+    )
     try:
         job, _created = enqueue_job(
             db,
@@ -226,6 +237,16 @@ def cancel_job(
             db,
             job_id,
             organization_id=org_ctx.organization_id,
+        )
+        record_security_audit_event(
+            db,
+            organization_id=org_ctx.organization_id,
+            actor_user_id=org_ctx.user_id,
+            event_type="job.cancelled",
+            resource_type="execution_job",
+            resource_id=str(job.id),
+            metadata={"job_id": str(job.id), "status": job.status},
+            commit=True,
         )
     except JobNotFoundError as exc:
         raise HTTPException(

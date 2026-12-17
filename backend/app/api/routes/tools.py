@@ -21,6 +21,7 @@ from app.schemas.tool import (
     ToolSpecResponse,
 )
 from app.services.agent_service import AgentNotFoundError
+from app.services.audit_service import record_security_audit_event
 from app.services.tool_service import (
     ToolNotFoundError,
     ToolPolicyNotFoundError,
@@ -127,6 +128,20 @@ def put_agent_tool_policy(
             payload,
             organization_id=org_ctx.organization_id,
         )
+        record_security_audit_event(
+            db,
+            organization_id=org_ctx.organization_id,
+            actor_user_id=org_ctx.user_id,
+            event_type="tool_policy.upserted",
+            resource_type="tool_policy",
+            resource_id=str(policy.id),
+            metadata={
+                "agent_id": str(agent_id),
+                "tool_name": tool_name,
+                "effect": payload.effect,
+            },
+            commit=True,
+        )
     except (AgentNotFoundError, ToolNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -182,6 +197,16 @@ def remove_agent_tool_policy(
             agent_id,
             tool_name,
             organization_id=org_ctx.organization_id,
+        )
+        record_security_audit_event(
+            db,
+            organization_id=org_ctx.organization_id,
+            actor_user_id=org_ctx.user_id,
+            event_type="tool_policy.deleted",
+            resource_type="tool_policy",
+            resource_id=f"{agent_id}:{tool_name}",
+            metadata={"agent_id": str(agent_id), "tool_name": tool_name},
+            commit=True,
         )
     except (AgentNotFoundError, ToolPolicyNotFoundError) as exc:
         raise HTTPException(

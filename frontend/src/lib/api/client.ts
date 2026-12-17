@@ -7,11 +7,13 @@ import {
 export class AegisApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly retryAfter?: string;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, retryAfter?: string) {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -102,7 +104,8 @@ export async function aegisFetch<T>(
       parsed && typeof parsed === "object" && "detail" in parsed
         ? String((parsed as { detail: unknown }).detail)
         : `Backend request failed (${response.status}).`;
-    throw new AegisApiError(response.status, detail);
+    const retryAfter = response.headers.get("Retry-After") ?? undefined;
+    throw new AegisApiError(response.status, detail, retryAfter);
   }
 
   return parsed as T;

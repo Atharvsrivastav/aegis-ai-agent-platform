@@ -1985,3 +1985,110 @@ def test_postgres_concurrent_last_owner_protection_and_membership_races(
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
         engine.dispose()
         get_settings.cache_clear()
+
+
+def test_postgres_concurrent_api_rate_limit_and_audit_isolation() -> None:
+    """Verify atomic PostgreSQL rate limiting under concurrency and SecurityAuditLog isolation."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.db.session import create_session_factory
+    from app.models.audit_log import AuditLogImmutableError
+    from app.models.identity import Organization
+    from app.services.audit_service import list_security_audit_logs, record_security_audit_event
+    from app.services.rate_limit_service import ApiRateLimitedError, enforce_api_rate_limit
+
+    assert POSTGRES_URL is not None
+    settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    engine = create_db_engine(settings)
+    session_factory = create_session_factory(engine)
+    limited_settings = settings.model_copy(
+        update={
+            "rate_limit_agent_runs_max": 3,
+            "rate_limit_agent_runs_window_seconds": 60,
+        }
+    )
+
+    org_a_id: uuid.UUID | None = None
+    org_b_id: uuid.UUID | None = None
+    try:
+        with session_factory() as db:
+            org_a = Organization(
+                name="PG RL Org A",
+                slug=f"pg-rl-a-{uuid.uuid4().hex[:8]}",
+                status="active",
+            )
+            org_b = Organization(
+                name="PG RL Org B",
+                slug=f"pg-rl-b-{uuid.uuid4().hex[:8]}",
+                status="active",
+            )
+            db.add_all([org_a, org_b])
+            db.commit()
+            db.refresh(org_a)
+            db.refresh(org_b)
+            org_a_id = org_a.id
+            org_b_id = org_b.id
+
+        def _hit_rate_limit(_idx: int) -> str:
+            with session_factory() as wdb:
+                try:
+                    enforce_api_rate_limit(
+                        wdb,
+                        limited_settings,
+                        endpoint_group="agent_runs",
+                        organization_id=org_a_id,
+                        user_id=None,
+                    )
+                    return "allowed"
+                except ApiRateLimitedError as exc:
+                    assert exc.retry_after_seconds >= 1
+                    return "limited"
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(_hit_rate_limit, range(8)))
+
+        assert outcomes.count("allowed") == 3
+        assert outcomes.count("limited") == 5
+
+        with session_factory() as db:
+            assert org_a_id is not None and org_b_id is not None
+            entry_a = record_security_audit_event(
+                db,
+                organization_id=org_a_id,
+                event_type="membership.added",
+                resource_type="organization",
+                resource_id=str(org_a_id),
+                metadata={"role": "developer"},
+                commit=True,
+            )
+            items_a, total_a = list_security_audit_logs(db, organization_id=org_a_id)
+            items_b, total_b = list_security_audit_logs(db, organization_id=org_b_id)
+            assert total_a == 1
+            assert items_a[0].id == entry_a.id
+            assert total_b == 0
+            assert items_b == []
+
+            entry_a.event_type = "mutated"
+            with pytest.raises(AuditLogImmutableError):
+                db.flush()
+            db.rollback()
+    finally:
+        with engine.begin() as conn:
+            if org_a_id is not None:
+                conn.execute(
+                    text("DELETE FROM api_rate_limits WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                )
+                conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_a_id})
+            if org_b_id is not None:
+                conn.execute(
+                    text("DELETE FROM security_audit_logs WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                )
+                conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_b_id})
+        engine.dispose()
+        get_settings.cache_clear()

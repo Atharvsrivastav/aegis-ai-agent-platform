@@ -33,6 +33,7 @@ from app.schemas.auth import (
     OrganizationSummaryResponse,
     UserProfileResponse,
 )
+from app.services.audit_service import record_security_audit_event
 
 logger = logging.getLogger(__name__)
 
@@ -299,6 +300,16 @@ def register_user_and_organization(
         updated_at=now,
     )
     db.add(membership)
+    db.flush()
+    record_security_audit_event(
+        db,
+        organization_id=org.id,
+        actor_user_id=user.id,
+        event_type="auth.register.succeeded",
+        resource_type="organization",
+        resource_id=str(org.id),
+        metadata={"slug": org.slug, "role": "owner"},
+    )
     db.commit()
     db.refresh(org)
     db.refresh(user)
@@ -358,6 +369,16 @@ def login_user(
         created_at=now,
     )
     db.add(session)
+    if active_org is not None:
+        record_security_audit_event(
+            db,
+            organization_id=active_org.id,
+            actor_user_id=user.id,
+            event_type="auth.login.succeeded",
+            resource_type="organization",
+            resource_id=str(active_org.id),
+            metadata={"role": active_membership.role if active_membership else None},
+        )
     db.commit()
     db.refresh(session)
     db.refresh(user)
@@ -420,6 +441,15 @@ def revoke_user_session(db: Session, *, session_id_hash: str) -> bool:
         return False
     if session.revoked_at is None:
         session.revoked_at = now
+        if session.active_organization_id is not None:
+            record_security_audit_event(
+                db,
+                organization_id=session.active_organization_id,
+                actor_user_id=session.user_id,
+                event_type="auth.logout.revoked",
+                resource_type="session",
+                resource_id=session_id_hash[:12],
+            )
         db.commit()
         logger.info("auth.session_revoked user_id=%s", session.user_id)
     return True
@@ -435,6 +465,15 @@ def switch_active_organization(
     for membership, org in ctx.all_memberships:
         if org.id == organization_id:
             ctx.session.active_organization_id = org.id
+            record_security_audit_event(
+                db,
+                organization_id=org.id,
+                actor_user_id=ctx.user.id,
+                event_type="auth.organization.switched",
+                resource_type="organization",
+                resource_id=str(org.id),
+                metadata={"role": membership.role},
+            )
             db.commit()
             db.refresh(ctx.session)
             logger.info(
@@ -479,6 +518,15 @@ def change_user_password(
     ).all()
     for s in other_sessions:
         s.revoked_at = now
+    if ctx.active_organization is not None:
+        record_security_audit_event(
+            db,
+            organization_id=ctx.active_organization.id,
+            actor_user_id=ctx.user.id,
+            event_type="auth.password.changed",
+            resource_type="user",
+            resource_id=str(ctx.user.id),
+        )
     db.commit()
     logger.info("auth.password_changed user_id=%s", ctx.user.id)
 
@@ -592,6 +640,16 @@ def bootstrap_initial_owner(
         updated_at=now,
     )
     db.add(membership)
+    db.flush()
+    record_security_audit_event(
+        db,
+        organization_id=org.id,
+        actor_user_id=user.id,
+        event_type="auth.register.succeeded",
+        resource_type="organization",
+        resource_id=str(org.id),
+        metadata={"slug": org.slug, "role": "owner"},
+    )
     db.commit()
     db.refresh(org)
     db.refresh(user)

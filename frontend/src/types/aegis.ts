@@ -378,3 +378,22 @@ export interface OrganizationMemberList {
   items: OrganizationMember[];
   total: number;
 }
+
+export interface SecurityAuditLogItem {
+  id: string;
+  organization_id: string;
+  actor_user_id: string | null;
+  event_type: string;
+  resource_type: string | null;
+  resource_id: string | null;
+  request_id: string | null;
+  safe_metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface SecurityAuditLogList {
+  items: SecurityAuditLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}

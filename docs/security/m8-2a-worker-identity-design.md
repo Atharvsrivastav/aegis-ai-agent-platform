@@ -1,0 +1,76 @@
+# AEGIS M8.2A — Secure Worker Identity & Queue Authorization Design
+
+- **Baseline `main` SHA:** `b8006b0cbe5d3a257dfa7097da4d1c2e60c60cea` (M8.1 merged, Alembic `0014_security_audit_logs`)
+- **Branch:** `feature/m8-2a-worker-identity`
+- **Status:** M8.2A Implementation Design (`0015_worker_identity_and_lease_tokens`)
+
+---
+
+## 1. Scope & Boundary (M8.2A vs. M8.2B)
+
+**M8.2A delivers:**
+- Canonical worker identity registry (`workers`), non-interchangeable database principal mapping (`worker_principals`), explicit tenant authorization (`worker_organization_scopes`), and tenant DB principal registry (`tenant_db_principals`).
+- Cryptographically random 256-bit opaque lease tokens (`execution_jobs.lease_token_hash BYTEA`, SHA-256) bound to database-verified worker identity, active organization scope, and lease state/expiration.
+- PostgreSQL `SECURITY DEFINER` queue and recovery functions (`SET search_path = pg_catalog, public`, `REVOKE ALL FROM PUBLIC`) separating ordinary worker queue operations (`aegis_queue` / `aegis_worker_<id>`) from privileged lease recovery (`aegis_reaper`).
+- `DurableWorker` multi-engine separation (`queue_engine` vs. `exec_engine`), strict fail-closed staging/production credential checks, and an idempotent worker provisioning/rotation CLI (`python -m app.orchestration.provision`).
+
+**Explicitly deferred to M8.2B:**
+- 12-table `FORCE ROW LEVEL SECURITY` policies (`0016_postgres_rls_and_queue_functions`) on customer domain tables and `security_audit_logs`.
+- API `require_active_organization` transaction-context initialization across all domain routes.
+- Database-level `REVOKE UPDATE, DELETE` on `security_audit_logs`.
+
+---
+
+## 2. Worker Identity Lifecycle & Database Verification
+
+1. **Provisioning:** An administrator/operator runs `python -m app.orchestration.provision` (using migration/admin DB credentials) to create:
+   - A `workers` row (`id UUID PK`, `name TEXT UNIQUE`, `status IN ('active','revoked')`).
+   - Two non-interchangeable PostgreSQL `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS` roles mapped in `worker_principals`:
+     - `role_kind = 'queue'`: granted membership in `aegis_queue` (or direct `EXECUTE` on worker queue functions only; **zero** direct table grants on `execution_jobs`, `organizations`, or customer domain tables).
+     - `role_kind = 'execution'`: granted domain table privileges for running handlers, **zero** `EXECUTE` grants on queue claim/lease/recovery functions.
+   - Explicit `worker_organization_scopes` rows (`(worker_id, organization_id)` with `status = 'active'`). No worker has implicit global organization access.
+2. **Database-Verifiable Authentication (`session_user`):**
+   - Every queue `SECURITY DEFINER` function calls `public._aegis_resolve_active_worker('queue')`, which inspects PostgreSQL `session_user`, looks up `public.worker_principals` joined with `public.workers`, and requires `w.status = 'active' AND p.status = 'active' AND p.role_kind = 'queue'`.
+   - Caller-supplied `worker_id` strings are **never** accepted by PostgreSQL queue functions; `execution_jobs.worker_id` is populated exclusively from the resolved `workers.name`.
+3. **Revocation:**
+   - Setting `workers.status = 'revoked'` or `worker_principals.status = 'revoked'` immediately causes all subsequent queue function calls by that `session_user` to fail with `insufficient_privilege` (`42501`).
+   - Revoking a `worker_organization_scopes` row (`status = 'revoked'`) immediately blocks claiming, renewing, or completing jobs for that organization.
+
+---
+
+## 3. Lease Token Generation & Verification
+
+1. **Generation:** On claim, `aegis_claim_next_jobs` generates a 256-bit CSPRNG hex token (`replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', '')`, 64 hex chars, zero extension dependency) in PostgreSQL (and `secrets.token_hex(32)` in Python fallback for SQLite unit tests).
+2. **Storage & Exposure:** Only `pg_catalog.sha256(pg_catalog.convert_to(v_token, 'UTF8'))` (`32`-byte `BYTEA`) is persisted in `execution_jobs.lease_token_hash`. The plaintext token is returned **once** to the claiming worker and held only in memory for the active task—never logged and never exposed by API responses.
+3. **Verification:** Every lease-sensitive operation (`renew_lease`, `complete_job`, `fail_or_retry_job`, `finalize_cancelled_job`, `update_job_result_reference`) verifies:
+   - `session_user` resolves to an active `'queue'` principal and active `workers` record.
+   - `execution_jobs.worker_id = v_worker_name` and `execution_jobs.status = 'running'`.
+   - `execution_jobs.lease_token_hash = sha256(p_lease_token)` (using `hmac.compare_digest` in Python fallback).
+   - `execution_jobs.lease_expires_at >= v_now` (expired leases cannot be renewed or completed).
+   - `worker_organization_scopes` remains `active` for `execution_jobs.organization_id`.
+4. **Invalidation:** `lease_token_hash` is set to `NULL` on completion, failure, retry, cancellation, and expired-lease recovery, ensuring stale or replayed tokens from previous owners never authorize new owners.
+
+---
+
+## 4. Queue Role & Recovery Separation
+
+- **`aegis_queue` (role group / worker queue principals):** `EXECUTE` only on `aegis_claim_next_jobs`, `aegis_renew_lease`, `aegis_complete_job`, `aegis_fail_or_retry_job`, `aegis_finalize_cancelled_job`, `aegis_update_job_result_reference`, and `aegis_upsert_worker_heartbeat`. Zero direct `SELECT/INSERT/UPDATE/DELETE` on `execution_jobs`, `organizations`, or domain tables.
+- **`aegis_reaper` (separate control-plane role):** `EXECUTE` only on `aegis_recover_expired_leases`, using `FOR UPDATE SKIP LOCKED` on `execution_jobs` only. Workers cannot invoke global lease recovery.
+- **Hardening:** All `SECURITY DEFINER` functions use `SET search_path = pg_catalog, public`, schema-qualified object names, static SQL (no `EXECUTE` dynamic SQL), and `REVOKE ALL FROM PUBLIC`.
+
+---
+
+## 5. Credential Provisioning, Rotation & Runtime Modes
+
+- **Rotation:** `worker_principals` enforces global uniqueness on `db_role` and a partial unique index `uq_worker_principals_active_worker_kind` on `(worker_id, role_kind) WHERE status = 'active'`. Operators can revoke an old principal (`status = 'revoked'`) and provision a new active principal for the same `(worker_id, role_kind)` without losing `workers` or `worker_organization_scopes` history.
+- **Staging & Production (`Settings`):** `WORKER_QUEUE_DATABASE_URL` and `WORKER_EXEC_DATABASE_URL` must be explicitly configured and distinct (never falling back to the shared API/admin `DATABASE_URL` or caller-supplied `WORKER_ID` without DB-verified principal credentials).
+- **Local Development & CI:**
+  - Local dev/SQLite unit tests use Python fallback functions in `queue.py` / `recovery.py` with `secrets.token_hex(32)` + `hmac.compare_digest` (no PostgreSQL `SECURITY DEFINER` functions in SQLite).
+  - PostgreSQL 16 integration tests provision real `NOSUPERUSER NOBYPASSRLS` roles, `aegis_queue`, and `aegis_reaper` and test over separate `Engine` connections.
+
+---
+
+## 6. Migration & Rollback (`0015_worker_identity_and_lease_tokens`)
+
+- **Upgrade (`0014 -> 0015`):** Adds `workers`, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals`, `execution_jobs.lease_token_hash BYTEA`, and (on PostgreSQL) `aegis_queue` / `aegis_reaper` roles + `SECURITY DEFINER` functions. Preserves all existing `execution_jobs` rows (`lease_token_hash` starts `NULL` for historical rows).
+- **Downgrade (`0015 -> 0014`):** Drops the PostgreSQL functions (preserving roles if still referenced or dropping if unused), drops `execution_jobs.lease_token_hash`, and drops the four identity tables.

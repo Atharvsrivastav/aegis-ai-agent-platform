@@ -12,6 +12,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -130,6 +131,10 @@ class ExecutionJob(Base):
         String(128),
         nullable=True,
         index=True,
+    )
+    lease_token_hash: Mapped[bytes | None] = mapped_column(
+        LargeBinary(32),
+        nullable=True,
     )
     idempotency_key: Mapped[str | None] = mapped_column(
         String(128),

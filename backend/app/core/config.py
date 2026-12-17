@@ -51,6 +51,10 @@ class Settings(BaseSettings):
 
     # Durable worker & retry configuration
     worker_id: str | None = Field(default=None, min_length=1, max_length=128)
+    worker_queue_database_url: str | None = Field(default=None, min_length=1)
+    worker_exec_database_url: str | None = Field(default=None, min_length=1)
+    reaper_database_url: str | None = Field(default=None, min_length=1)
+    worker_require_db_identity: bool = False
     worker_poll_interval_seconds: float = Field(default=1.0, gt=0.0, le=60.0)
     worker_max_concurrent_jobs: int = Field(default=4, ge=1, le=64)
     worker_max_concurrent_jobs_per_org: int = Field(default=2, ge=1, le=64)

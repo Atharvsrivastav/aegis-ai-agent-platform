@@ -127,10 +127,13 @@ jobs:
 
           DB_URL="postgresql+psycopg://aegis:ci_pg_pw@aegis_ci_pg:5432/aegis"
 
-          # Controlled one-shot migration
+          # Controlled one-shot migration + M8.2A worker identity provisioning
           docker run --rm --network aegis_ci_net \
             -e ENVIRONMENT=production -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key \
-            aegis-backend:ci sh -c "alembic upgrade head && alembic check"
+            aegis-backend:ci sh -c "alembic upgrade head && alembic check && python -m app.orchestration.provision --worker-name ci-worker-1 --queue-role aegis_ci_wq --exec-role aegis_ci_we --queue-password ci_wq_pw --exec-password ci_we_pw --create-pg-roles"
+
+          WQ_URL="postgresql+psycopg://aegis_ci_wq:ci_wq_pw@aegis_ci_pg:5432/aegis"
+          WE_URL="postgresql+psycopg://aegis_ci_we:ci_we_pw@aegis_ci_pg:5432/aegis"
 
           # Start API, Worker, and Frontend
           docker run -d --name aegis_ci_api --network aegis_ci_net -p 18000:8000 \
@@ -139,6 +142,9 @@ jobs:
 
           docker run -d --name aegis_ci_worker --network aegis_ci_net \
             -e ENVIRONMENT=production -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key \
+            -e WORKER_ID=ci-worker-1 \
+            -e WORKER_QUEUE_DATABASE_URL="$WQ_URL" \
+            -e WORKER_EXEC_DATABASE_URL="$WE_URL" \
             aegis-backend:ci python -m app.orchestration.worker
 
           docker run -d --name aegis_ci_fe --network aegis_ci_net -p 13000:3000 \
@@ -159,6 +165,7 @@ jobs:
           curl -fsS http://127.0.0.1:18000/health | grep -q '"status":"ok"'
           curl -fsS http://127.0.0.1:18000/ready | grep -q '"status":"ready"'
           curl -fsS http://127.0.0.1:18000/health/orchestration | grep -q '"status":"healthy"'
+          test "$(docker inspect -f '{{.State.Running}}' aegis_ci_worker)" = "true"
           curl -fsS -o /dev/null -w "%{http_code}" http://127.0.0.1:13000/login | grep -q "200"
 
           # Backup & Restore Drill into separate temporary database
@@ -167,5 +174,5 @@ jobs:
           docker exec aegis_ci_pg createdb -U aegis aegis_restore_drill
           docker exec -i aegis_ci_pg pg_restore -U aegis -d aegis_restore_drill --no-owner --no-privileges < /tmp/aegis_drill.dump
           REV=$(docker exec aegis_ci_pg psql -U aegis -d aegis_restore_drill -tAc "SELECT version_num FROM alembic_version;")
-          test "$REV" = "0014_security_audit_logs"
+          test "$REV" = "0015_worker_identity_and_lease_tokens"
           docker exec aegis_ci_pg dropdb -U aegis aegis_restore_drill

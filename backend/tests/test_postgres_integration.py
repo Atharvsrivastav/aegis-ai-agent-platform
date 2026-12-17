@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0014_security_audit_logs"
+            assert version == "0015_worker_identity_and_lease_tokens"
         finally:
             engine.dispose()
 
@@ -2380,6 +2380,553 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
                     conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
                     conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
                     conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
+    """Adversarial PG16 test for M8.2A DB-verified worker identity, lease tokens & isolation."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ProgrammingError
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from app.db.session import create_session_factory
+    from app.models.agent import AgentDefinition
+    from app.models.identity import Organization
+    from app.orchestration.provision import (
+        provision_worker_identity,
+        revoke_worker_identity,
+        revoke_worker_org_scope,
+        rotate_worker_principal,
+    )
+    from app.orchestration.queue import (
+        claim_next_jobs,
+        complete_job,
+        enqueue_job,
+        fail_or_retry_job,
+        get_job_lease_token,
+        renew_lease,
+    )
+    from app.orchestration.recovery import recover_expired_leases
+    from app.orchestration.retry import RetryPolicy
+    from app.orchestration.schemas import JobSubmitRequest
+    from app.orchestration.worker import DurableWorker, WorkerConfig
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_a_name = f"worker-a-{suffix}"
+    w_b_name = f"worker-b-{suffix}"
+    role_aq = f"aegis_wq_a_{suffix}"
+    role_aq_v2 = f"aegis_wq_a2_{suffix}"
+    role_ae = f"aegis_we_a_{suffix}"
+    role_bq = f"aegis_wq_b_{suffix}"
+    role_be = f"aegis_we_b_{suffix}"
+    role_reaper = f"aegis_reaper_t_{suffix}"
+    role_unknown = f"aegis_unk_{suffix}"
+    role_pw = "M82aRolePass!123"
+
+    org_a_id: uuid.UUID | None = None
+    org_b_id: uuid.UUID | None = None
+    engines_to_dispose: list[Engine] = []
+
+    def _role_factory(role: str) -> sessionmaker[Session]:
+        parsed = make_url(POSTGRES_URL)
+        url = parsed.set(username=role, password=role_pw).render_as_string(hide_password=False)
+        eng = create_engine(url, pool_size=2, max_overflow=0, pool_pre_ping=True)
+        engines_to_dispose.append(eng)
+        return create_session_factory(eng)
+
+    try:
+        with admin_factory() as db:
+            org_a = Organization(name="M82A Org A", slug=f"m82a-a-{suffix}", status="active")
+            org_b = Organization(name="M82A Org B", slug=f"m82a-b-{suffix}", status="active")
+            db.add_all([org_a, org_b])
+            db.commit()
+            db.refresh(org_a)
+            db.refresh(org_b)
+            org_a_id = org_a.id
+            org_b_id = org_b.id
+
+            agent_b = AgentDefinition(
+                organization_id=org_b_id,
+                name=f"m82a-agent-b-{suffix}",
+                model_provider="test",
+                model_name="test-model-v1",
+                system_prompt="Be concise.",
+            )
+            db.add(agent_b)
+            db.commit()
+            db.refresh(agent_b)
+
+            provision_worker_identity(
+                db,
+                worker_name=w_a_name,
+                queue_db_role=role_aq,
+                exec_db_role=role_ae,
+                organization_ids=[org_a_id],
+                queue_password=role_pw,
+                exec_password=role_pw,
+                create_pg_roles=True,
+            )
+            provision_worker_identity(
+                db,
+                worker_name=w_b_name,
+                queue_db_role=role_bq,
+                exec_db_role=role_be,
+                organization_ids=[org_b_id],
+                queue_password=role_pw,
+                exec_password=role_pw,
+                create_pg_roles=True,
+            )
+            db.execute(
+                text(
+                    f"CREATE ROLE {role_reaper} LOGIN PASSWORD '{role_pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"GRANT aegis_reaper TO {role_reaper}"))
+            db.execute(
+                text(
+                    f"CREATE ROLE {role_unknown} LOGIN PASSWORD '{role_pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"GRANT aegis_queue TO {role_unknown}"))
+            db.commit()
+
+        aq_factory = _role_factory(role_aq)
+        ae_factory = _role_factory(role_ae)
+        bq_factory = _role_factory(role_bq)
+        be_factory = _role_factory(role_be)
+        reaper_factory = _role_factory(role_reaper)
+        unk_factory = _role_factory(role_unknown)
+
+        # 1. Privilege boundaries: queue role cannot SELECT execution_jobs or call reaper;
+        #    exec role cannot call claim; unknown role cannot claim.
+        with aq_factory() as aq_db:
+            with pytest.raises(ProgrammingError):
+                aq_db.execute(text("SELECT id FROM execution_jobs LIMIT 1"))
+            aq_db.rollback()
+            with pytest.raises(ProgrammingError):
+                aq_db.execute(text("SELECT * FROM public.aegis_recover_expired_leases()"))
+            aq_db.rollback()
+
+        with ae_factory() as ae_db:
+            with pytest.raises(ProgrammingError):
+                claim_next_jobs(ae_db, worker_id=w_a_name, limit=1, use_db_principal=True)
+            ae_db.rollback()
+
+        with unk_factory() as unk_db:
+            with pytest.raises(ProgrammingError):
+                claim_next_jobs(unk_db, worker_id=w_a_name, limit=1, use_db_principal=True)
+            unk_db.rollback()
+
+        # 2. Enqueue job in Org A and job in Org B
+        with admin_factory() as db:
+            job_a, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "org-a-secret"},
+                ),
+                organization_id=org_a_id,
+                validate_resources=False,
+            )
+            job_b, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(agent_b.id), "prompt": "org-b-run"},
+                ),
+                organization_id=org_b_id,
+                validate_resources=False,
+            )
+
+        # 3. Worker A (scoped to Org A) claims job_a even if caller passes spoofed worker_id
+        with aq_factory() as aq_db:
+            claimed_a = claim_next_jobs(
+                aq_db,
+                worker_id=w_b_name,  # spoofed! Must be ignored in favor of session_user
+                limit=5,
+                lease_duration_seconds=30,
+                use_db_principal=True,
+            )
+            assert [j.id for j in claimed_a] == [job_a.id]
+            assert claimed_a[0].worker_id == w_a_name
+            tok_a = get_job_lease_token(claimed_a[0])
+            assert tok_a is not None and len(tok_a) == 64
+
+        # 4. Worker B cannot heartbeat, fail, or complete Worker A's job
+        with bq_factory() as bq_db:
+            assert (
+                renew_lease(
+                    bq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_duration_seconds=30,
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                == (False, False)
+            )
+            assert (
+                complete_job(
+                    bq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                is False
+            )
+            assert (
+                fail_or_retry_job(
+                    bq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    error_category="permanent_failure",
+                    error_message="hijack",
+                    retry_policy=RetryPolicy(),
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                is None
+            )
+
+        # 5. Forged token & expired lease are rejected; reaper recovers & invalidates old token
+        with aq_factory() as aq_db:
+            assert (
+                renew_lease(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_duration_seconds=30,
+                    lease_token="forged-token",
+                    use_db_principal=True,
+                )
+                == (False, False)
+            )
+            future_expired = datetime.now(UTC) + timedelta(seconds=120)
+            assert (
+                complete_job(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                    now=future_expired,
+                )
+                is False
+            )
+
+        with reaper_factory() as rep_db:
+            recovered = recover_expired_leases(
+                rep_db,
+                retry_policy=RetryPolicy(base_delay_seconds=0.1, max_delay_seconds=1.0),
+                now=datetime.now(UTC) + timedelta(seconds=120),
+                use_db_principal=True,
+            )
+            assert any(j.id == job_a.id and j.status == "retrying" for j in recovered)
+
+        # Replayed tok_a is rejected after recovery
+        with aq_factory() as aq_db:
+            assert (
+                complete_job(
+                    aq_db,
+                    job_id=job_a.id,
+                    worker_id=w_a_name,
+                    lease_token=tok_a,
+                    use_db_principal=True,
+                )
+                is False
+            )
+
+        # 6. Scope revocation blocks claiming; credential rotation revokes old principal
+        with admin_factory() as db:
+            revoke_worker_org_scope(db, worker_name=w_a_name, organization_id=org_a_id)
+        with aq_factory() as aq_db:
+            assert (
+                claim_next_jobs(
+                    aq_db,
+                    worker_id=w_a_name,
+                    limit=5,
+                    use_db_principal=True,
+                    now=datetime.now(UTC) + timedelta(seconds=10),
+                )
+                == []
+            )
+
+        with admin_factory() as db:
+            rotate_worker_principal(
+                db,
+                worker_name=w_a_name,
+                role_kind="queue",
+                new_db_role=role_aq_v2,
+                new_password=role_pw,
+                create_pg_role=True,
+            )
+        aq_v2_factory = _role_factory(role_aq_v2)
+
+        # Old principal fails immediately; new principal succeeds after revocation test
+        with aq_factory() as aq_db:
+            with pytest.raises(ProgrammingError):
+                claim_next_jobs(aq_db, worker_id=w_a_name, limit=1, use_db_principal=True)
+            aq_db.rollback()
+
+        with aq_v2_factory() as aq2_db:
+            assert claim_next_jobs(aq2_db, worker_id=w_a_name, limit=1, use_db_principal=True) == []
+
+        with admin_factory() as db:
+            revoke_worker_identity(db, worker_name=w_a_name)
+        with aq_v2_factory() as aq2_db:
+            with pytest.raises(ProgrammingError):
+                claim_next_jobs(aq2_db, worker_id=w_a_name, limit=1, use_db_principal=True)
+            aq2_db.rollback()
+
+        # 7. DurableWorker end-to-end with separate queue & exec engines executes Org B job
+        worker_b = DurableWorker(
+            bq_factory,
+            admin_settings,
+            config=WorkerConfig(worker_id=w_b_name, lease_duration_seconds=30),
+            exec_session_factory=be_factory,
+            use_db_principal=True,
+        )
+        dispatched = asyncio.run(worker_b.run_once())
+        assert dispatched == 1
+        asyncio.run(worker_b.shutdown())
+
+        with admin_factory() as db:
+            from app.orchestration.models import ExecutionJob
+
+            refreshed_b = db.get(ExecutionJob, job_b.id)
+            assert refreshed_b is not None
+            assert refreshed_b.status == "succeeded"
+            assert refreshed_b.worker_id == w_b_name
+            assert refreshed_b.lease_token_hash is None
+    finally:
+        for eng in engines_to_dispose:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                for oid in (org_a_id, org_b_id):
+                    if oid is not None:
+                        conn.execute(
+                            text("DELETE FROM execution_spans WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM execution_traces WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM agent_runs WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM agent_definitions WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text(
+                                "DELETE FROM worker_organization_scopes "
+                                "WHERE organization_id = :oid"
+                            ),
+                            {"oid": oid},
+                        )
+                for wname in (w_a_name, w_b_name):
+                    conn.execute(
+                        text("DELETE FROM worker_heartbeats WHERE worker_id = :wn"),
+                        {"wn": wname},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_principals WHERE worker_id IN "
+                            "(SELECT id FROM workers WHERE name = :wn)"
+                        ),
+                        {"wn": wname},
+                    )
+                    conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wname})
+                for oid in (org_a_id, org_b_id):
+                    if oid is not None:
+                        conn.execute(
+                            text("DELETE FROM organizations WHERE id = :oid"),
+                            {"oid": oid},
+                        )
+                for rname in (
+                    role_aq,
+                    role_aq_v2,
+                    role_ae,
+                    role_bq,
+                    role_be,
+                    role_reaper,
+                    role_unknown,
+                ):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rname},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(
+                                f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rname}"
+                            )
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rname}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_concurrent_claim_single_owner() -> None:
+    """Two DB-authenticated workers racing aegis_claim_next_jobs cannot double-own a job."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from app.db.session import create_session_factory
+    from app.models.identity import Organization
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.provision import provision_worker_identity
+    from app.orchestration.queue import claim_next_jobs, enqueue_job
+    from app.orchestration.schemas import JobSubmitRequest
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w1 = f"worker-race1-{suffix}"
+    w2 = f"worker-race2-{suffix}"
+    r1_q = f"aegis_race1_q_{suffix}"
+    r1_e = f"aegis_race1_e_{suffix}"
+    r2_q = f"aegis_race2_q_{suffix}"
+    r2_e = f"aegis_race2_e_{suffix}"
+    pw = "RacePass!123"
+    org_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Race Org", slug=f"race-org-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            provision_worker_identity(
+                db,
+                worker_name=w1,
+                queue_db_role=r1_q,
+                exec_db_role=r1_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            provision_worker_identity(
+                db,
+                worker_name=w2,
+                queue_db_role=r2_q,
+                exec_db_role=r2_e,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            job, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(uuid.uuid4()), "prompt": "race"},
+                ),
+                organization_id=org_id,
+                validate_resources=False,
+            )
+
+        def _make_factory(role: str) -> sessionmaker[Session]:
+            u = make_url(POSTGRES_URL).set(username=role, password=pw).render_as_string(
+                hide_password=False
+            )
+            eng = create_engine(u, pool_size=2)
+            engines.append(eng)
+            return create_session_factory(eng)
+
+        f1 = _make_factory(r1_q)
+        f2 = _make_factory(r2_q)
+
+        def _claim(factory: sessionmaker[Session], wname: str) -> list[ExecutionJob]:
+            with factory() as db:
+                return claim_next_jobs(
+                    db,
+                    worker_id=wname,
+                    limit=1,
+                    max_concurrent_jobs_per_org=2,
+                    use_db_principal=True,
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut1 = pool.submit(_claim, f1, w1)
+            fut2 = pool.submit(_claim, f2, w2)
+            res1 = fut1.result()
+            res2 = fut2.result()
+
+        total_claimed = len(res1) + len(res2)
+        assert total_claimed == 1
+        winner = (res1 or res2)[0]
+        assert winner.id == job.id
+        assert winner.worker_id in {w1, w2}
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_organization_scopes WHERE organization_id = :oid"
+                        ),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                for wn in (w1, w2):
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_principals WHERE worker_id IN "
+                            "(SELECT id FROM workers WHERE name = :wn)"
+                        ),
+                        {"wn": wn},
+                    )
+                    conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wn})
+                for rn in (r1_q, r1_e, r2_q, r2_e):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
             get_settings.cache_clear()

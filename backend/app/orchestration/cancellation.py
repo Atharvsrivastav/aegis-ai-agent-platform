@@ -1,10 +1,13 @@
 """Cooperative and immediate cancellation logic for durable jobs."""
 
+import hashlib
+import hmac
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from app.orchestration.models import ExecutionJob
@@ -47,6 +50,7 @@ def request_job_cancellation(
         job.cancel_requested = True
         job.cancelled_at = ref_now
         job.worker_id = None
+        job.lease_token_hash = None
         job.lease_expires_at = None
         db.commit()
         db.refresh(job)
@@ -66,11 +70,46 @@ def finalize_cancelled_job(
     *,
     job_id: uuid.UUID,
     worker_id: str,
+    lease_token: str | None = None,
+    use_db_principal: bool = False,
     result_reference: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Transition a running job to cancelled iff worker_id still owns the lease."""
+    """Transition a running job to cancelled iff worker_id and lease token still own it."""
     ref_now = now if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        if not lease_token:
+            return False
+        saved = bool(
+            db.execute(
+                text(
+                    "SELECT public.aegis_finalize_cancelled_job("
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb), :now)"
+                ),
+                {
+                    "job_id": job_id,
+                    "lease_token": lease_token,
+                    "result_reference": json.dumps(result_reference)
+                    if result_reference is not None
+                    else None,
+                    "now": ref_now,
+                },
+            ).scalar_one()
+        )
+        db.commit()
+        return saved
+
+    job = db.get(ExecutionJob, job_id)
+    if job is None or job.status != "running" or job.worker_id != worker_id:
+        return False
+    if job.lease_token_hash is not None:
+        if not lease_token:
+            return False
+        expected_hash = hashlib.sha256(lease_token.encode("utf-8")).digest()
+        if not hmac.compare_digest(job.lease_token_hash, expected_hash):
+            return False
+
     res = db.execute(
         update(ExecutionJob)
         .where(
@@ -84,6 +123,7 @@ def finalize_cancelled_job(
             cancelled_at=ref_now,
             result_reference=result_reference,
             worker_id=None,
+            lease_token_hash=None,
             lease_expires_at=None,
             updated_at=ref_now,
         )

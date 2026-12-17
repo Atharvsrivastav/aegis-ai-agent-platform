@@ -1704,7 +1704,7 @@ def test_postgres_atomic_tenant_concurrency_and_release(
         # 3. Concurrency limit = 2 across 4 simultaneous workers (Barrier race)
         barrier2 = Barrier(4)
 
-        def _race_claim_limit2(wid: str) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        def _race_claim_limit2(wid: str) -> list[tuple[uuid.UUID, uuid.UUID, str | None]]:
             barrier2.wait(timeout=10)
             with session_factory() as wdb:
                 jobs = claim_next_jobs(
@@ -1715,22 +1715,24 @@ def test_postgres_atomic_tenant_concurrency_and_release(
                     lease_duration_seconds=30,
                     now=now,
                 )
-                return [(j.id, j.organization_id) for j in jobs]
+                return [(j.id, j.organization_id, get_job_lease_token(j)) for j in jobs]
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             batches2 = list(pool.map(_race_claim_limit2, [f"w2-{i}" for i in range(4)]))
 
         all_claimed2 = [pair for b in batches2 for pair in b]
-        assert len({jid for jid, _ in all_claimed2}) == len(all_claimed2)
+        assert len({jid for jid, _, _ in all_claimed2}) == len(all_claimed2)
         assert _running_count(org_a_id) <= 2
         assert _running_count(org_b_id) <= 2
         assert _running_count(org_a_id) == 2
         assert _running_count(org_b_id) == 2
 
         # 4. Retry transition on Org A job releases slot; lease expiry on remaining releases slot
-        a_job2 = next(jid for jid, oid in all_claimed2 if oid == org_a_id)
+        a_job2, _, a_tok2 = next(item for item in all_claimed2 if item[1] == org_a_id)
         a_worker2 = next(
-            f"w2-{idx}" for idx, batch in enumerate(batches2) if any(j == a_job2 for j, _ in batch)
+            f"w2-{idx}"
+            for idx, batch in enumerate(batches2)
+            if any(j == a_job2 for j, _, _ in batch)
         )
         with session_factory() as db:
             new_status = fail_or_retry_job(
@@ -1740,6 +1742,7 @@ def test_postgres_atomic_tenant_concurrency_and_release(
                 error_category="transient_provider_error",
                 error_message="upstream 503",
                 retry_policy=RetryPolicy(base_delay_seconds=1.0, jitter_ratio=0.0),
+                lease_token=a_tok2,
                 now=now,
             )
             assert new_status == "retrying"
@@ -2736,8 +2739,9 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                     if oid is not None:
                         conn.execute(
                             text(
-                                "DELETE FROM execution_spans WHERE trace_id IN "
-                                "(SELECT id FROM execution_traces WHERE organization_id = :oid)"
+                                "DELETE FROM execution_spans WHERE trace_id IN ("
+                                "SELECT trace_id FROM execution_traces "
+                                "WHERE organization_id = :oid)"
                             ),
                             {"oid": oid},
                         )

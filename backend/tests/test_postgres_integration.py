@@ -4023,20 +4023,20 @@ def test_postgres_m8_2a_staged_partial_failure_and_retry() -> None:
         q_conn = q_eng.connect()
         assert q_conn.execute(text("SELECT session_user")).scalar() == r_q
 
-        # Allow Stage A, Stage B, and first role's real _revoke_pg_role_privileges to execute,
+        # Allow Stage A, Stage B, and first role's Stage C _finalize_pg_role_cleanup to execute,
         # then inject failure on the second role inside Stage C!
-        orig_revoke_privs = provision_mod._revoke_pg_role_privileges
+        orig_finalize_cleanup = provision_mod._finalize_pg_role_cleanup
         calls = {"count": 0}
 
         def _fail_on_second_role(db_sess: object, *, db_role: str) -> None:
             calls["count"] += 1
-            orig_revoke_privs(db_sess, db_role=db_role)  # type: ignore[arg-type]
+            orig_finalize_cleanup(db_sess, db_role=db_role)  # type: ignore[arg-type]
             if calls["count"] == 2:
                 raise RoleRevocationError("injected Stage C failure after real REVOKE")
 
         with (
             patch.object(
-                provision_mod, "_revoke_pg_role_privileges", side_effect=_fail_on_second_role
+                provision_mod, "_finalize_pg_role_cleanup", side_effect=_fail_on_second_role
             ),
             admin_factory() as db,
             pytest.raises(RoleRevocationError, match="injected Stage C failure"),
@@ -4395,6 +4395,609 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
                 )
                 conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
                 for rn in (r_q1, r_e1, r_unsafe, r_q2, r_q3):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
+    """Adversarial PG16 test: existing execution/queue sessions are blocked immediately at Stage A.
+
+    Also verifies open-transaction subsequent statements (D), failure immediately after Stage A
+    commit (E), concurrent new login rejection (C), and unrelated worker/tenant safety (G).
+    """
+    import threading
+    from unittest.mock import patch
+
+    from sqlalchemy import Engine, create_engine, select
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.agent import AgentDefinition
+    from app.models.identity import Organization
+    from app.orchestration import provision as provision_mod
+    from app.orchestration.identity_models import Worker, WorkerPrincipal
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.provision import (
+        RoleRevocationError,
+        provision_worker_identity,
+        revoke_worker_identity,
+    )
+    from app.orchestration.queue import (
+        claim_next_jobs,
+        enqueue_job,
+        get_job_lease_token,
+        renew_lease,
+    )
+    from app.orchestration.schemas import JobSubmitRequest
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_target = f"worker-exec-t-{suffix}"
+    w_unrel = f"worker-exec-u-{suffix}"
+    r_tq = f"aegis_et_q_{suffix}"
+    r_te = f"aegis_et_e_{suffix}"
+    r_uq = f"aegis_eu_q_{suffix}"
+    r_ue = f"aegis_eu_e_{suffix}"
+    pw = "ExecRevPass!123"
+    org_t_id: uuid.UUID | None = None
+    org_u_id: uuid.UUID | None = None
+    agent_t_id = uuid.uuid4()
+    agent_u_id = uuid.uuid4()
+    inserted_agent_id = uuid.uuid4()
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org_t = Organization(name="Target Org", slug=f"et-{suffix}", status="active")
+            org_u = Organization(name="Unrel Org", slug=f"eu-{suffix}", status="active")
+            db.add_all([org_t, org_u])
+            db.commit()
+            db.refresh(org_t)
+            db.refresh(org_u)
+            org_t_id = org_t.id
+            org_u_id = org_u.id
+
+            db.add_all(
+                [
+                    AgentDefinition(
+                        id=agent_t_id,
+                        organization_id=org_t_id,
+                        name=f"agent-t-{suffix}",
+                        description="target",
+                        model_provider="test",
+                        model_name="deterministic-test",
+                        system_prompt="hi",
+                        configuration={},
+                    ),
+                    AgentDefinition(
+                        id=agent_u_id,
+                        organization_id=org_u_id,
+                        name=f"agent-u-{suffix}",
+                        description="unrel",
+                        model_provider="test",
+                        model_name="deterministic-test",
+                        system_prompt="hi",
+                        configuration={},
+                    ),
+                ]
+            )
+            db.commit()
+
+            provision_worker_identity(
+                db,
+                worker_name=w_target,
+                queue_db_role=r_tq,
+                exec_db_role=r_te,
+                organization_ids=[org_t_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            provision_worker_identity(
+                db,
+                worker_name=w_unrel,
+                queue_db_role=r_uq,
+                exec_db_role=r_ue,
+                organization_ids=[org_u_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            job_t, _ = enqueue_job(
+                db,
+                JobSubmitRequest(
+                    job_type="agent_execution",
+                    payload={"agent_id": str(agent_t_id), "prompt": "exec-stage-a"},
+                ),
+                organization_id=org_t_id,
+                validate_resources=False,
+            )
+
+        def _make_eng(role_name: str) -> Engine:
+            u = make_url(POSTGRES_URL).set(username=role_name, password=pw).render_as_string(
+                hide_password=False
+            )
+            eng = create_engine(u, pool_size=1)
+            engines.append(eng)
+            return eng
+
+        tq_eng = _make_eng(r_tq)
+        te_eng = _make_eng(r_te)
+        te_tx_eng = _make_eng(r_te)
+        uq_eng = _make_eng(r_uq)
+        ue_eng = _make_eng(r_ue)
+
+        # Authenticate all connections BEFORE revocation begins
+        tq_factory = create_session_factory(tq_eng)
+        with tq_factory() as tq_claim_db:
+            claimed = claim_next_jobs(
+                tq_claim_db,
+                worker_id=w_target,
+                limit=1,
+                lease_duration_seconds=30,
+                use_db_principal=True,
+            )
+            assert len(claimed) == 1
+            lease_tok = get_job_lease_token(claimed[0])
+            assert lease_tok is not None
+
+        tq_conn = tq_eng.connect()
+        te_conn = te_eng.connect()
+        te_tx_conn = te_tx_eng.connect()
+        ue_conn = ue_eng.connect()
+        uq_factory = create_session_factory(uq_eng)
+
+        # Verify legitimate execution permissions BEFORE revocation (SELECT, INSERT, UPDATE)
+        assert (
+            te_conn.execute(
+                text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_t_id}
+            ).scalar()
+            == f"agent-t-{suffix}"
+        )
+        te_conn.execute(
+            text(
+                "INSERT INTO agent_definitions "
+                "(id, organization_id, name, description, model_provider, model_name, "
+                "system_prompt, configuration, created_at, updated_at) "
+                "VALUES (:id, :oid, :name, 'd', 'test', 'deterministic-test', 'p', '{}', "
+                "now(), now())"
+            ),
+            {"id": inserted_agent_id, "oid": org_t_id, "name": f"ins-{suffix}"},
+        )
+        te_conn.execute(
+            text("UPDATE agent_definitions SET description = 'before-rev' WHERE id = :aid"),
+            {"aid": inserted_agent_id},
+        )
+        te_conn.commit()
+
+        # Open an explicit transaction on te_tx_conn BEFORE revocation starts (Scenario D)
+        te_tx_conn.begin()
+        assert (
+            te_tx_conn.execute(
+                text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_t_id}
+            ).scalar()
+            == f"agent-t-{suffix}"
+        )
+
+        # Coordinate deterministic pause right after Stage A commits and BEFORE Stage B terminates
+        stage_a_committed = threading.Event()
+        pause_verified = threading.Event()
+        mid_revoke_checks: dict[str, object] = {}
+
+        orig_terminate = provision_mod._terminate_pg_role_sessions
+
+        def _pause_before_stage_b(db_sess: object, *, db_role: str, **kwargs: object) -> None:
+            if not stage_a_committed.is_set():
+                stage_a_committed.set()
+                assert pause_verified.wait(timeout=10)
+            orig_terminate(db_sess, db_role=db_role, **kwargs)  # type: ignore[arg-type]
+
+        def _revoke_thread() -> None:
+            with (
+                patch.object(
+                    provision_mod, "_terminate_pg_role_sessions", side_effect=_pause_before_stage_b
+                ),
+                admin_factory() as r_db,
+            ):
+                revoke_worker_identity(r_db, worker_name=w_target)
+
+        t_rev = threading.Thread(target=_revoke_thread, daemon=True)
+        t_rev.start()
+        assert stage_a_committed.wait(timeout=10)
+
+        try:
+            # Scenario A: Existing authenticated execution session blocked BEFORE Stage B
+            for op_name, sql_str, params in (
+                (
+                    "exec_select",
+                    "SELECT name FROM agent_definitions WHERE id = :aid",
+                    {"aid": agent_t_id},
+                ),
+                (
+                    "exec_insert",
+                    "INSERT INTO agent_definitions "
+                    "(id, organization_id, name, description, model_provider, model_name, "
+                    "system_prompt, configuration, created_at, updated_at) "
+                    "VALUES (:id, :oid, :name, 'd', 'test', 'm', 'p', '{}', now(), now())",
+                    {"id": uuid.uuid4(), "oid": org_t_id, "name": f"blocked-{suffix}"},
+                ),
+                (
+                    "exec_update",
+                    "UPDATE agent_definitions SET description = 'hacked' WHERE id = :aid",
+                    {"aid": agent_t_id},
+                ),
+            ):
+                try:
+                    te_conn.execute(text(sql_str), params)
+                    mid_revoke_checks[op_name] = "unexpected_success"
+                except ProgrammingError as exc:
+                    mid_revoke_checks[op_name] = f"blocked:{type(exc).__name__}"
+                    te_conn.rollback()
+
+            # Scenario D: Already-open transaction on te_tx_conn blocked on next statement
+            try:
+                te_tx_conn.execute(
+                    text("UPDATE agent_definitions SET description = 'tx-hack' WHERE id = :aid"),
+                    {"aid": agent_t_id},
+                )
+                mid_revoke_checks["open_tx_next_stmt"] = "unexpected_success"
+            except ProgrammingError as exc:
+                mid_revoke_checks["open_tx_next_stmt"] = f"blocked:{type(exc).__name__}"
+                te_tx_conn.rollback()
+
+            # Scenario B: Existing authenticated queue session blocked BEFORE Stage B
+            try:
+                tq_conn.execute(
+                    text("SELECT * FROM public.aegis_renew_lease(:jid, 30, :tok)"),
+                    {"jid": job_t.id, "tok": lease_tok},
+                )
+                mid_revoke_checks["queue_renew"] = "unexpected_success"
+            except ProgrammingError as exc:
+                mid_revoke_checks["queue_renew"] = f"blocked:{type(exc).__name__}"
+                tq_conn.rollback()
+
+            # Scenario C: New connection attempts rejected for both queue and execution roles
+            for label, role_name in (("new_queue", r_tq), ("new_exec", r_te)):
+                u = make_url(POSTGRES_URL).set(username=role_name, password=pw).render_as_string(
+                    hide_password=False
+                )
+                att_eng = create_engine(u, pool_size=1)
+                try:
+                    with att_eng.connect() as conn:
+                        conn.execute(text("SELECT 1"))
+                    mid_revoke_checks[label] = "unexpected_success"
+                except OperationalError as exc:
+                    mid_revoke_checks[label] = f"rejected:{type(exc).__name__}"
+                finally:
+                    att_eng.dispose()
+
+            # Scenario G: Unrelated worker & tenant remain fully operational
+            assert (
+                ue_conn.execute(
+                    text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_u_id}
+                ).scalar()
+                == f"agent-u-{suffix}"
+            )
+            with uq_factory() as uq_db:
+                assert (
+                    uq_db.execute(
+                        text("SELECT worker_name FROM public._aegis_resolve_active_worker('queue')")
+                    ).scalar()
+                    == w_unrel
+                )
+        finally:
+            pause_verified.set()
+
+        t_rev.join(timeout=15)
+        assert not t_rev.is_alive()
+
+        for key in (
+            "exec_select",
+            "exec_insert",
+            "exec_update",
+            "open_tx_next_stmt",
+            "queue_renew",
+        ):
+            assert str(mid_revoke_checks.get(key, "")).startswith("blocked:"), mid_revoke_checks
+        assert str(mid_revoke_checks.get("new_queue", "")).startswith("rejected:")
+        assert str(mid_revoke_checks.get("new_exec", "")).startswith("rejected:")
+
+        # After Stage B completes, existing sessions are terminated and 0 sessions remain
+        for dead_conn in (te_conn, te_tx_conn, tq_conn):
+            with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+                dead_conn.execute(text("SELECT 1"))
+            dead_conn.close()
+
+        # Scenario E: Failure immediately after Stage A commits -> fail-closed & recoverable
+        with admin_factory() as db:
+            w_row = db.scalar(select(Worker).where(Worker.name == w_target))
+            assert w_row is not None and w_row.status == "revoked"
+            p_rows = list(
+                db.scalars(
+                    select(WorkerPrincipal).where(WorkerPrincipal.worker_id == w_row.id)
+                ).all()
+            )
+            assert all(p.status == "revoked" for p in p_rows)
+            job_row = db.get(ExecutionJob, job_t.id)
+            assert job_row is not None and job_row.lease_token_hash is None
+            assert (
+                renew_lease(
+                    db,
+                    job_id=job_t.id,
+                    worker_id=w_target,
+                    lease_duration_seconds=30,
+                    lease_token=lease_tok,
+                )
+                == (False, False)
+            )
+
+        with (
+            patch.object(
+                provision_mod,
+                "_verify_pg_role_login_blocked",
+                side_effect=RoleRevocationError("post-stage-a failure"),
+            ),
+            admin_factory() as db,
+            pytest.raises(RoleRevocationError, match="post-stage-a failure"),
+        ):
+            revoke_worker_identity(db, worker_name=w_target)
+
+        # Retry completes cleanly and unrelated worker is still active
+        with admin_factory() as db:
+            revoke_worker_identity(db, worker_name=w_target)
+            u_row = db.scalar(select(Worker).where(Worker.name == w_unrel))
+            assert u_row is not None and u_row.status == "active"
+            assert bool(
+                db.scalar(
+                    text("SELECT rolcanlogin FROM pg_roles WHERE rolname = :rn"),
+                    {"rn": r_ue},
+                )
+            ) is True
+        ue_conn.close()
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                for oid in (org_t_id, org_u_id):
+                    if oid is not None:
+                        conn.execute(
+                            text("DELETE FROM execution_jobs WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM agent_definitions WHERE organization_id = :oid"),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text(
+                                "DELETE FROM worker_organization_scopes "
+                                "WHERE organization_id = :oid"
+                            ),
+                            {"oid": oid},
+                        )
+                        conn.execute(
+                            text("DELETE FROM organizations WHERE id = :oid"), {"oid": oid}
+                        )
+                for wn in (w_target, w_unrel):
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_principals WHERE worker_id IN "
+                            "(SELECT id FROM workers WHERE name = :wn)"
+                        ),
+                        {"wn": wn},
+                    )
+                    conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wn})
+                for rn in (r_tq, r_te, r_uq, r_ue):
+                    exists = conn.execute(
+                        text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                        {"rn": rn},
+                    ).scalar()
+                    if exists:
+                        conn.execute(
+                            text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}")
+                        )
+                        conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2a_exec_rotation_existing_session_blocked() -> None:
+    """Adversarial PG16 test: old execution session is blocked at Tx 1 during rotation."""
+    import threading
+    from unittest.mock import patch
+
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InterfaceError, OperationalError, ProgrammingError
+
+    from app.db.session import create_session_factory
+    from app.models.agent import AgentDefinition
+    from app.models.identity import Organization
+    from app.orchestration import provision as provision_mod
+    from app.orchestration.provision import provision_worker_identity, rotate_worker_principal
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    w_name = f"worker-erot-{suffix}"
+    r_q = f"aegis_er_q_{suffix}"
+    r_e1 = f"aegis_er_e1_{suffix}"
+    r_e2 = f"aegis_er_e2_{suffix}"
+    pw = "ExecRotPass!123"
+    org_id: uuid.UUID | None = None
+    agent_id = uuid.uuid4()
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Exec Rot Org", slug=f"erot-{suffix}", status="active")
+            db.add(org)
+            db.commit()
+            db.refresh(org)
+            org_id = org.id
+
+            db.add(
+                AgentDefinition(
+                    id=agent_id,
+                    organization_id=org_id,
+                    name=f"agent-erot-{suffix}",
+                    description="rot",
+                    model_provider="test",
+                    model_name="deterministic-test",
+                    system_prompt="hi",
+                    configuration={},
+                )
+            )
+            db.commit()
+
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_q,
+                exec_db_role=r_e1,
+                organization_ids=[org_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+
+        e1_url = make_url(POSTGRES_URL).set(username=r_e1, password=pw).render_as_string(
+            hide_password=False
+        )
+        e1_eng = create_engine(e1_url, pool_size=1)
+        engines.append(e1_eng)
+        e1_conn = e1_eng.connect()
+        assert (
+            e1_conn.execute(
+                text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_id}
+            ).scalar()
+            == f"agent-erot-{suffix}"
+        )
+
+        tx1_committed = threading.Event()
+        mid_checked = threading.Event()
+        mid_results: dict[str, str] = {}
+        orig_terminate = provision_mod._terminate_pg_role_sessions
+
+        def _pause_before_term(db_sess: object, *, db_role: str, **kwargs: object) -> None:
+            if not tx1_committed.is_set():
+                tx1_committed.set()
+                assert mid_checked.wait(timeout=10)
+            orig_terminate(db_sess, db_role=db_role, **kwargs)  # type: ignore[arg-type]
+
+        def _do_rotate() -> None:
+            with (
+                patch.object(
+                    provision_mod, "_terminate_pg_role_sessions", side_effect=_pause_before_term
+                ),
+                admin_factory() as db,
+            ):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="execution",
+                    new_db_role=r_e2,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
+
+        t_rot = threading.Thread(target=_do_rotate, daemon=True)
+        t_rot.start()
+        assert tx1_committed.wait(timeout=10)
+
+        try:
+            for op_name, sql_str in (
+                ("select", "SELECT name FROM agent_definitions WHERE id = :aid"),
+                ("update", "UPDATE agent_definitions SET description = 'stale' WHERE id = :aid"),
+            ):
+                try:
+                    e1_conn.execute(text(sql_str), {"aid": agent_id})
+                    mid_results[op_name] = "unexpected_success"
+                except ProgrammingError as exc:
+                    mid_results[op_name] = f"blocked:{type(exc).__name__}"
+                    e1_conn.rollback()
+
+            att_eng = create_engine(e1_url, pool_size=1)
+            try:
+                with att_eng.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+                mid_results["new_auth"] = "unexpected_success"
+            except OperationalError as exc:
+                mid_results["new_auth"] = f"rejected:{type(exc).__name__}"
+            finally:
+                att_eng.dispose()
+        finally:
+            mid_checked.set()
+
+        t_rot.join(timeout=15)
+        assert not t_rot.is_alive()
+        assert mid_results.get("select", "").startswith("blocked:")
+        assert mid_results.get("update", "").startswith("blocked:")
+        assert mid_results.get("new_auth", "").startswith("rejected:")
+
+        with pytest.raises((OperationalError, InterfaceError, ProgrammingError)):
+            e1_conn.execute(text("SELECT 1"))
+        e1_conn.close()
+
+        # New execution role r_e2 works end-to-end
+        e2_url = make_url(POSTGRES_URL).set(username=r_e2, password=pw).render_as_string(
+            hide_password=False
+        )
+        e2_eng = create_engine(e2_url, pool_size=1)
+        engines.append(e2_eng)
+        with e2_eng.connect() as e2_conn:
+            assert (
+                e2_conn.execute(
+                    text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_id}
+                ).scalar()
+                == f"agent-erot-{suffix}"
+            )
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            with admin_engine.begin() as conn:
+                if org_id is not None:
+                    conn.execute(
+                        text("DELETE FROM agent_definitions WHERE organization_id = :oid"),
+                        {"oid": org_id},
+                    )
+                    conn.execute(
+                        text(
+                            "DELETE FROM worker_organization_scopes WHERE organization_id = :oid"
+                        ),
+                        {"oid": org_id},
+                    )
+                    conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
+                conn.execute(
+                    text(
+                        "DELETE FROM worker_principals WHERE worker_id IN "
+                        "(SELECT id FROM workers WHERE name = :wn)"
+                    ),
+                    {"wn": w_name},
+                )
+                conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": w_name})
+                for rn in (r_q, r_e1, r_e2):
                     exists = conn.execute(
                         text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
                         {"rn": rn},

@@ -418,6 +418,11 @@ def _revoke_pg_role_privileges(db: Session, *, db_role: str) -> None:
         )
 
 
+def _finalize_pg_role_cleanup(db: Session, *, db_role: str) -> None:
+    """Post-termination Stage C verification and idempotent privilege cleanup."""
+    _revoke_pg_role_privileges(db, db_role=db_role)
+
+
 def _disable_pg_role_and_terminate(
     db: Session,
     *,
@@ -592,6 +597,7 @@ def rotate_worker_principal(
             _ensure_pg_role(db, db_role=new_db_role, password=new_password, role_kind=role_kind)
             if old_role_name is not None:
                 _block_pg_role_login(db, db_role=old_role_name)
+                _revoke_pg_role_privileges(db, db_role=old_role_name)
 
         if old_principal is not None:
             old_principal.status = "revoked"
@@ -621,14 +627,14 @@ def rotate_worker_principal(
         db.rollback()
         raise
 
-    # Stages B & C: Verify durable login block, terminate old sessions, and revoke old grants.
+    # Stages B & C: Verify durable login block, terminate old sessions, and finalize cleanup.
     if create_pg_role and is_pg and old_role_name is not None:
         try:
             _verify_pg_role_login_blocked(db, db_role=old_role_name)
             db.commit()
             _terminate_pg_role_sessions(db, db_role=old_role_name)
             db.commit()
-            _revoke_pg_role_privileges(db, db_role=old_role_name)
+            _finalize_pg_role_cleanup(db, db_role=old_role_name)
             db.commit()
         except Exception as exc:
             db.rollback()
@@ -662,12 +668,13 @@ def cleanup_revoked_pg_role(db: Session, *, db_role: str) -> None:
 
     try:
         _block_pg_role_login(db, db_role=ident)
+        _revoke_pg_role_privileges(db, db_role=ident)
         db.commit()
         _verify_pg_role_login_blocked(db, db_role=ident)
         db.commit()
         _terminate_pg_role_sessions(db, db_role=ident)
         db.commit()
-        _revoke_pg_role_privileges(db, db_role=ident)
+        _finalize_pg_role_cleanup(db, db_role=ident)
         db.commit()
     except Exception as exc:
         db.rollback()
@@ -720,6 +727,7 @@ def revoke_worker_identity(
         if manage_pg_roles and is_pg:
             for role_name in principal_roles:
                 _block_pg_role_login(db, db_role=role_name)
+                _revoke_pg_role_privileges(db, db_role=role_name)
 
         worker.status = "revoked"
         worker.updated_at = now
@@ -759,7 +767,7 @@ def revoke_worker_identity(
             db.commit()
 
             for role_name in principal_roles:
-                _revoke_pg_role_privileges(db, db_role=role_name)
+                _finalize_pg_role_cleanup(db, db_role=role_name)
             db.commit()
         except Exception as exc:
             db.rollback()

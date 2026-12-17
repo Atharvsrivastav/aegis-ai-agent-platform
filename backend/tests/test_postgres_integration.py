@@ -4277,30 +4277,31 @@ def test_postgres_m8_2a_rotation_failure_and_recovery() -> None:
         q1_eng = create_engine(q1_url, pool_size=1)
         engines.append(q1_eng)
         q1_factory = create_session_factory(q1_eng)
+        # Establish an authenticated session BEFORE rotation begins
+        with q1_factory() as pre_db:
+            assert pre_db.scalar(text("SELECT session_user")) == r_q1
+            with (
+                patch.object(
+                    provision_mod,
+                    "_terminate_pg_role_sessions",
+                    side_effect=RoleRevocationError("term fail"),
+                ),
+                admin_factory() as db,
+                pytest.raises(RoleRevocationError, match="term fail"),
+            ):
+                rotate_worker_principal(
+                    db,
+                    worker_name=w_name,
+                    role_kind="queue",
+                    new_db_role=r_q2,
+                    new_password=pw,
+                    create_pg_role=True,
+                )
 
-        with (
-            patch.object(
-                provision_mod,
-                "_terminate_pg_role_sessions",
-                side_effect=RoleRevocationError("term fail"),
-            ),
-            admin_factory() as db,
-            pytest.raises(RoleRevocationError, match="term fail"),
-        ):
-            rotate_worker_principal(
-                db,
-                worker_name=w_name,
-                role_kind="queue",
-                new_db_role=r_q2,
-                new_password=pw,
-                create_pg_role=True,
-            )
-
-        # Old role is NOLOGIN & revoked in worker_principals; stale q1 session cannot claim jobs!
-        with q1_factory() as stale_db:
+            # Old role is NOLOGIN & revoked in worker_principals; stale q1 session cannot claim!
             with pytest.raises(ProgrammingError):
                 claim_next_jobs(
-                    stale_db, worker_id=w_name, limit=1, use_db_principal=True
+                    pre_db, worker_id=w_name, limit=1, use_db_principal=True
                 )
         q1_eng.dispose()
 

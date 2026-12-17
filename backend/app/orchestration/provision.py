@@ -244,21 +244,29 @@ def _terminate_pg_role_sessions(
 ) -> None:
     """Terminate all active PostgreSQL sessions for db_role and verify zero remain."""
     ident = _validate_pg_identifier(db_role)
-    deadline = time.monotonic() + verify_timeout_seconds
-    while True:
-        term_rows = db.execute(
-            text(
-                "SELECT pid, pg_terminate_backend(pid) AS terminated "
-                "FROM pg_stat_activity "
-                "WHERE usename = :rname AND pid <> pg_backend_pid()"
-            ),
-            {"rname": ident},
-        ).all()
-        for pid, terminated in term_rows:
-            if not bool(terminated):
+    term_rows = db.execute(
+        text(
+            "SELECT pid, pg_terminate_backend(pid) AS terminated "
+            "FROM pg_stat_activity "
+            "WHERE usename = :rname AND pid <> pg_backend_pid()"
+        ),
+        {"rname": ident},
+    ).all()
+    for pid, terminated in term_rows:
+        if not bool(terminated):
+            still_present = bool(
+                db.scalar(
+                    text("SELECT 1 FROM pg_stat_activity WHERE pid = :pid AND usename = :rname"),
+                    {"pid": pid, "rname": ident},
+                )
+            )
+            if still_present:
                 raise RoleRevocationError(
                     f"Failed to terminate active PostgreSQL backend pid={pid} for role '{ident}'."
                 )
+
+    deadline = time.monotonic() + verify_timeout_seconds
+    while True:
         remaining = int(
             db.scalar(
                 text(

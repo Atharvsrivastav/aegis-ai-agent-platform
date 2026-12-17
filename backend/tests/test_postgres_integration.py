@@ -5099,6 +5099,7 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                     "LANGUAGE SQL AS $$ SELECT 1 $$"
                 )
             )
+            db.execute(text(f"REVOKE ALL ON FUNCTION public.{fn_owned}() FROM PUBLIC"))
             db.execute(text(f"ALTER FUNCTION public.{fn_owned}() OWNER TO {r_own_fn}"))
 
             # Queue role inheriting ownership via r_nest_a -> r_own_q

@@ -82,17 +82,23 @@ def _find_pg_role_ownership(db: Session, *, db_role: str) -> list[tuple[str, str
             "JOIN role_tree rt ON rt.oid = ns.nspowner "
             "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
             "UNION ALL "
+            "SELECT 'database' AS kind, d.datname AS qname, rt.rolname AS owner "
+            "FROM pg_database d "
+            "JOIN role_tree rt ON rt.oid = d.datdba "
+            "WHERE d.datname = current_database() "
+            "UNION ALL "
             "SELECT CASE c.relkind "
             "  WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' "
             "  WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized_view' "
             "  WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign_table' "
+            "  WHEN 'c' THEN 'composite_type' "
             "  ELSE 'relation' END AS kind, "
             "  ns.nspname || '.' || c.relname AS qname, rt.rolname AS owner "
             "FROM pg_class c "
             "JOIN pg_namespace ns ON ns.oid = c.relnamespace "
             "JOIN role_tree rt ON rt.oid = c.relowner "
             "WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname <> 'information_schema' "
-            "  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f') "
+            "  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f', 'c') "
             "UNION ALL "
             "SELECT CASE p.prokind WHEN 'p' THEN 'procedure' ELSE 'function' END AS kind, "
             "  ns.nspname || '.' || p.proname AS qname, rt.rolname AS owner "
@@ -215,7 +221,18 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
         )
 
     if role_kind == "queue":
-        for tbl in ("public.execution_jobs", "public.organizations", "public.agent_definitions"):
+        forbidden_queue_tables = (
+            "execution_jobs",
+            *_EXEC_DOMAIN_TABLES,
+            "workers",
+            "worker_principals",
+            "worker_organization_scopes",
+            "tenant_db_principals",
+            "security_audit_logs",
+            "api_rate_limits",
+        )
+        for tbl_short in forbidden_queue_tables:
+            tbl = f"public.{tbl_short}"
             has_tbl = bool(
                 db.scalar(
                     text(
@@ -249,21 +266,35 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
                 f"Existing queue role '{ident}' has EXECUTE privilege on reaper recovery."
             )
     elif role_kind == "execution":
-        has_exec_jobs = bool(
-            db.scalar(
-                text(
-                    "SELECT has_table_privilege("
-                    ":rname, 'public.execution_jobs', 'SELECT, INSERT, UPDATE, DELETE')"
-                ),
-                {"rname": ident},
+        for tbl_short in (
+            "execution_jobs",
+            "workers",
+            "worker_principals",
+            "worker_organization_scopes",
+            "tenant_db_principals",
+        ):
+            tbl = f"public.{tbl_short}"
+            has_forbidden_tbl = bool(
+                db.scalar(
+                    text(
+                        "SELECT has_table_privilege("
+                        ":rname, :tbl, 'SELECT, INSERT, UPDATE, DELETE')"
+                    ),
+                    {"rname": ident, "tbl": tbl},
+                )
             )
-        )
-        if has_exec_jobs:
-            raise UnsafePostgresRoleError(
-                f"Existing execution role '{ident}' has direct privileges on execution_jobs."
-            )
+            if has_forbidden_tbl:
+                raise UnsafePostgresRoleError(
+                    f"Existing execution role '{ident}' has direct privileges on {tbl_short}."
+                )
         for fn_sig in (
             "public.aegis_claim_next_jobs(integer, integer, integer)",
+            "public.aegis_renew_lease(uuid, text, integer)",
+            "public.aegis_complete_job(uuid, text, jsonb)",
+            "public.aegis_fail_or_retry_job(uuid, text, text, text, boolean, integer)",
+            "public.aegis_finalize_cancelled_job(uuid, text)",
+            "public.aegis_update_job_result_reference(uuid, text, jsonb)",
+            "public.aegis_upsert_worker_heartbeat(text, integer, integer, text)",
             "public.aegis_recover_expired_leases(integer, double precision, double precision)",
         ):
             has_fn = bool(
@@ -287,25 +318,26 @@ def _ensure_pg_role(
 ) -> None:
     """Create or validate+update a non-privileged PostgreSQL login role for a worker."""
     ident = _validate_pg_identifier(db_role)
-    if "'" in password or "\x00" in password or not password:
+    if "'" in password or "\\" in password or "\x00" in password or not password:
         raise ValueError("Invalid role password.")
     if role_kind not in {"queue", "execution"}:
         raise ValueError(f"Unsupported role_kind '{role_kind}'.")
 
+    q_ident = _quote_pg_ident(ident)
     exists = db.scalar(
         text("SELECT 1 FROM pg_roles WHERE rolname = :rname"),
         {"rname": ident},
     )
     if exists is None:
-        db.execute(
-            text(
-                f"CREATE ROLE {ident} LOGIN PASSWORD '{password}' "
-                "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
-            )
+        db.connection().exec_driver_sql(
+            f"CREATE ROLE {q_ident} LOGIN PASSWORD '{password}' "
+            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
         )
     else:
         _validate_existing_pg_role(db, db_role=ident, role_kind=role_kind)
-        db.execute(text(f"ALTER ROLE {ident} WITH LOGIN PASSWORD '{password}'"))
+        db.connection().exec_driver_sql(
+            f"ALTER ROLE {q_ident} WITH LOGIN PASSWORD '{password}'"
+        )
 
     if role_kind == "queue":
         db.execute(text(f"GRANT aegis_queue TO {ident}"))

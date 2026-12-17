@@ -5279,6 +5279,71 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                     create_pg_roles=True,
                     allow_reactivate_worker=True,
                 )
+
+            # OBS-M82A-02: Full grant checks reject queue->tool_policies and exec->aegis_renew_lease
+            db.execute(text(f"GRANT SELECT ON public.tool_policies TO {r_unrel}"))
+            db.commit()
+            with pytest.raises(UnsafePostgresRoleError, match="tool_policies"):
+                provision_worker_identity(
+                    db,
+                    worker_name=f"{w_name}-tp",
+                    queue_db_role=r_unrel,
+                    exec_db_role=f"aegis_aud_tmpe2_{suffix}",
+                    organization_ids=[org_id],
+                    queue_password=pw,
+                    exec_password=pw,
+                    create_pg_roles=True,
+                )
+            db.execute(text(f"REVOKE ALL ON public.tool_policies FROM {r_unrel}"))
+            db.execute(
+                text(
+                    "GRANT EXECUTE ON FUNCTION public.aegis_renew_lease(uuid, text, integer) "
+                    f"TO {r_unrel}"
+                )
+            )
+            db.commit()
+            with pytest.raises(UnsafePostgresRoleError, match="aegis_renew_lease"):
+                provision_worker_identity(
+                    db,
+                    worker_name=f"{w_name}-rn",
+                    queue_db_role=f"aegis_aud_tmpq2_{suffix}",
+                    exec_db_role=r_unrel,
+                    organization_ids=[org_id],
+                    queue_password=pw,
+                    exec_password=pw,
+                    create_pg_roles=True,
+                )
+            db.execute(
+                text(
+                    "REVOKE EXECUTE ON FUNCTION public.aegis_renew_lease(uuid, text, integer) "
+                    f"FROM {r_unrel}"
+                )
+            )
+            db.commit()
+
+            # OBS-M82A-01: ':' in password succeeds via exec_driver_sql; '\' is rejected
+            with pytest.raises(ValueError, match="Invalid role password"):
+                provision_worker_identity(
+                    db,
+                    worker_name=f"{w_name}-bs",
+                    queue_db_role=f"aegis_aud_bsq_{suffix}",
+                    exec_db_role=f"aegis_aud_bse_{suffix}",
+                    organization_ids=[org_id],
+                    queue_password="bad\\pass",
+                    exec_password=pw,
+                    create_pg_roles=True,
+                )
+            provision_worker_identity(
+                db,
+                worker_name=f"{w_name}-colon",
+                queue_db_role=f"aegis_aud_colq_{suffix}",
+                exec_db_role=f"aegis_aud_cole_{suffix}",
+                organization_ids=[org_id],
+                queue_password="Safe:Colon:Pass!123",
+                exec_password="Safe:Exec:Pass!123",
+                create_pg_roles=True,
+            )
+            revoke_worker_identity(db, worker_name=f"{w_name}-colon")
     finally:
         try:
             with admin_engine.begin() as conn:
@@ -5288,7 +5353,15 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                         {"oid": org_id},
                     )
                     conn.execute(text("DELETE FROM organizations WHERE id = :oid"), {"oid": org_id})
-                for wn in (w_name, f"{w_name}-bad", f"{w_name}-badq"):
+                for wn in (
+                    w_name,
+                    f"{w_name}-bad",
+                    f"{w_name}-badq",
+                    f"{w_name}-tp",
+                    f"{w_name}-rn",
+                    f"{w_name}-bs",
+                    f"{w_name}-colon",
+                ):
                     conn.execute(
                         text(
                             "DELETE FROM worker_principals WHERE worker_id IN "
@@ -5316,6 +5389,8 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                     r_unrel,
                     r_nest_a,
                     r_nest_b,
+                    f"aegis_aud_colq_{suffix}",
+                    f"aegis_aud_cole_{suffix}",
                 ):
                     exists = conn.execute(
                         text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),

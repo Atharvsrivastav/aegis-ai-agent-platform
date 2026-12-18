@@ -11,10 +11,6 @@ on:
       - ".github/workflows/frontend-ci.yml"
   pull_request:
     branches: [main, master]
-    paths:
-      - "frontend/**"
-      - "backend/**"
-      - ".github/workflows/frontend-ci.yml"
 
 jobs:
   frontend-ci:

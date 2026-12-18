@@ -107,6 +107,7 @@ jobs:
 
       - name: Scan backend container image with Trivy (pinned version, archive input, report-only)
         run: |
+          set -o pipefail
           docker save -o /tmp/aegis-backend-ci.tar aegis-backend:ci
           trap 'rm -f /tmp/aegis-backend-ci.tar' EXIT
           docker run --rm -v /tmp/aegis-backend-ci.tar:/scan/image.tar:ro \

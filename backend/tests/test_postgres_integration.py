@@ -2203,6 +2203,20 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
             conn.execute(
                 text(f"GRANT SELECT, INSERT ON security_audit_logs TO {role_name}")
             )
+            has_rls_fn = conn.execute(
+                text(
+                    "SELECT 1 FROM pg_proc p "
+                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                    "WHERE ns.nspname = 'public' AND p.proname = '_aegis_rls_org_allowed'"
+                )
+            ).scalar()
+            if has_rls_fn:
+                conn.execute(
+                    text(
+                        "GRANT EXECUTE ON FUNCTION "
+                        f"public._aegis_rls_org_allowed(uuid) TO {role_name}"
+                    )
+                )
             if not had_rls:
                 conn.execute(text("ALTER TABLE security_audit_logs ENABLE ROW LEVEL SECURITY"))
             if not had_force_rls:
@@ -2400,6 +2414,7 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
                 if ddl_committed:
                     conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
                     conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
+                    conn.execute(text(f"DROP OWNED BY {role_name}"))
                     conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
         finally:
             admin_engine.dispose()
@@ -2906,6 +2921,7 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rname}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rname}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rname}"))
         finally:
             admin_engine.dispose()
@@ -3257,6 +3273,7 @@ def test_postgres_m8_2a_role_hardening_and_concurrent_revocation() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -3559,6 +3576,7 @@ def test_postgres_m8_2a_comprehensive_revocation_matrix() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -5508,7 +5526,7 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                         user_id=user.id, organization_id=org_a.id, role="admin", status="active"
                     ),
                     OrganizationMembership(
-                        user_id=user.id, organization_id=org_b.id, role="member", status="active"
+                        user_id=user.id, organization_id=org_b.id, role="developer", status="active"
                     ),
                 ]
             )

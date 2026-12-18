@@ -146,7 +146,7 @@ def test_alembic_upgrade_downgrade_and_check(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0016_postgres_rls_and_queue"
+            assert version == "0017_rls_default_deny_api_role"
         finally:
             engine.dispose()
 

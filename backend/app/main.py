@@ -19,7 +19,11 @@ from app.api.routes.organizations import router as organizations_router
 from app.api.routes.tools import router as tools_router
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, request_id_var
-from app.db.session import create_db_engine, create_session_factory
+from app.db.session import (
+    create_db_engine,
+    create_session_factory,
+    verify_runtime_db_role_least_privilege,
+)
 
 _http_logger = logging.getLogger("aegis.http")
 
@@ -32,6 +36,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         engine = create_db_engine(resolved_settings)
+        try:
+            verify_runtime_db_role_least_privilege(engine, resolved_settings)
+        except Exception:
+            engine.dispose()
+            raise
         app_instance.state.engine = engine
         app_instance.state.session_factory = create_session_factory(engine)
         try:

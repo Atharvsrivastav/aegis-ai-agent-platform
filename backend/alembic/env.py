@@ -2,10 +2,10 @@
 
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 import app.models  # noqa: F401
+from alembic import context
 from app.core.config import get_settings
 from app.db.base import Base
 
@@ -18,8 +18,9 @@ target_metadata = Base.metadata
 
 
 def get_database_url() -> str:
-    """Resolve the database URL from application settings."""
-    return get_settings().database_url
+    """Resolve the database URL from application settings (preferring MIGRATION_DATABASE_URL)."""
+    settings = get_settings()
+    return settings.migration_database_url or settings.database_url
 
 
 def run_migrations_offline() -> None:

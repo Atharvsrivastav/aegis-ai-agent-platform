@@ -2,21 +2,11 @@
   "project": "AEGIS",
   "full_name": "AI Agent Reliability, Security & Observability Platform",
   "repository": "Atharvsrivastav/aegis-ai-agent-platform",
-  "main_sha": "253a4d3572d08b39e3a9437f4098b8857c91a657",
-  "current_branch": "feature/m8-2b-postgres-rls",
-  "latest_pr_head": "5da8c92",
-  "alembic_head": "0016_postgres_rls_and_queue",
-  "open_prs": [
-    {
-      "number": 20,
-      "title": "M8.2B: PostgreSQL FORCE RLS & Database-Level Tenant Isolation",
-      "branch": "feature/m8-2b-postgres-rls",
-      "base": "main",
-      "head_sha": "5da8c92",
-      "state": "OPEN",
-      "url": "https://github.com/Atharvsrivastav/aegis-ai-agent-platform/pull/20"
-    }
-  ],
+  "main_sha": "392515347c8d79a4a53524bf053f91a069778684",
+  "current_branch": "feature/m8-2b-rls-remediation",
+  "latest_pr_head": "pending-push",
+  "alembic_head": "0017_rls_default_deny_api_role",
+  "open_prs": [],
   "completed_milestones": [
     "M0",
     "M1",
@@ -38,11 +28,13 @@
     "M7.5",
     "M8-Phase-0",
     "M8.1",
-    "M8.2A"
+    "M8.2A",
+    "M8.2B"
   ],
-  "current_milestone": "M8.2B",
+  "current_milestone": "M8.2B-Remediation",
   "active_tasks": [
-    "Await user merge approval for PR #20 (M8.2B verified and CI-passing)"
+    "Open PR #21 (M8.2B Critical RLS & Production Identity Remediation) and verify CI",
+    "Continue M8.3 implementation after PR #21 CI verification"
   ],
   "blocked_tasks": [],
   "security_findings": {

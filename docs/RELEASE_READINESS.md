@@ -1,6 +1,6 @@
 # AEGIS Release Readiness Assessment
 
-- **Current State:** `M0`–`M8.2A` merged on `main` (`253a4d3572d08b39e3a9437f4098b8857c91a657`); `M8.2B` (PR #20, `5da8c92`) implemented (`0016_postgres_rls_and_queue`), reviewed by specialist subagents, and CI-verified, awaiting user merge approval.
+- **Current State:** `M0`–`M8.2B` merged on `main` (`392515347c8d79a4a53524bf053f91a069778684`); `M8.2B` Critical RLS & Production Identity Remediation (`0017_rls_default_deny_api_role`) implemented on `feature/m8-2b-rls-remediation` (PR #21, awaiting CI & user merge approval).
 - **Commercial Production Readiness:** **NOT YET PRODUCTION-READY** — pending:
   1. Merge of **M8.2B** (PR #20 — 12-table PostgreSQL `FORCE ROW LEVEL SECURITY` + DB-enforced audit immutability) and production deployment with non-superuser `aegis_app` / `aegis_migrator` DB roles.
   2. Implementation & verification of **M8.3** (registration policy, legacy auth removal, security headers, API key rotation, secret redaction, CI vulnerability scanning).

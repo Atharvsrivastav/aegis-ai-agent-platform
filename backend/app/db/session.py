@@ -74,6 +74,7 @@ def get_db(request: Request) -> Iterator[Session]:
         session.rollback()
         raise
     finally:
+        session.info.pop("organization_id", None)
         session.close()
 
 

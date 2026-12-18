@@ -112,7 +112,15 @@ jobs:
           docker run --rm -v /tmp/aegis-backend-ci.tar:/scan/image.tar:ro \
             ghcr.io/aquasecurity/trivy:0.59.1 image \
             --input /scan/image.tar \
-            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0
+            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
+            | tee /tmp/trivy-backend-report.txt
+
+      - name: Upload Trivy scan report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-backend-report
+          path: /tmp/trivy-backend-report.txt
+          retention-days: 14
 
       - name: Container startup, health checks, and PostgreSQL backup/restore drill
         run: |

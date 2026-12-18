@@ -5,6 +5,7 @@ function (not yet automatically scheduled in the worker loop) so operators can i
 from a controlled job or cron with an explicit database session.
 """
 
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -13,6 +14,8 @@ from sqlalchemy.orm import Session
 
 from app.models.console_auth import ConsoleSession, LoginRateLimit
 from app.models.rate_limit import ApiRateLimit
+
+logger = logging.getLogger(__name__)
 
 
 def purge_expired_auth_and_rate_limit_records(
@@ -45,11 +48,14 @@ def purge_expired_auth_and_rate_limit_records(
         if commit:
             db.commit()
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise
 
-    return {
+    counts = {
         "console_sessions_deleted": int(sessions_res.rowcount or 0),
         "login_rate_limits_deleted": int(login_res.rowcount or 0),
         "api_rate_limits_deleted": int(api_res.rowcount or 0),
     }
+    logger.info("maintenance.purge_completed counts=%s", counts)
+    return counts

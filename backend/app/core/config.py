@@ -100,7 +100,7 @@ class Settings(BaseSettings):
                     "DATABASE_URL must be explicitly configured for staging and "
                     "production environments."
                 )
-            if self.api_key is None or not self.api_key.get_secret_value():
+            if self.api_key is None or not self.api_key.get_secret_value().strip():
                 raise ValueError(
                     "API_KEY must be explicitly configured for staging and "
                     "production environments."

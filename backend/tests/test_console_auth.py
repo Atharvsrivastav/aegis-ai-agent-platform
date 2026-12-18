@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -79,9 +80,11 @@ def test_security_headers_and_api_cache_control(client: TestClient) -> None:
     assert health.headers.get("X-Content-Type-Options") == "nosniff"
     assert health.headers.get("X-Frame-Options") == "DENY"
     assert health.headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
+    assert "Cache-Control" not in health.headers
 
     api_res = client.get("/api/v1/agents")
     assert api_res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert api_res.headers.get("X-Frame-Options") == "DENY"
     assert api_res.headers.get("Cache-Control") == "no-store"
 
 
@@ -102,7 +105,55 @@ def test_api_key_rotation_accepts_current_and_previous(tmp_path: Path) -> None:
         assert r_old.status_code == 422
         r_bad = tc.post("/api/v1/auth/login", headers={"X-API-Key": "wrong-key"}, json={})
         assert r_bad.status_code == 401
+        assert r_bad.headers.get("WWW-Authenticate") == "ApiKey"
+        r_empty = tc.post("/api/v1/auth/login", headers={"X-API-Key": ""}, json={})
+        assert r_empty.status_code == 401
+        from app.core.security import require_api_key
+
+        with pytest.raises(HTTPException) as exc_info:
+            require_api_key(provided_key="clé", settings=settings)
+        assert exc_info.value.status_code == 401
         assert tc.post("/api/v1/auth/login", json={}).status_code == 401
+
+
+def test_dict_key_secret_redaction_and_persisted_run_redaction(client: TestClient) -> None:
+    """AEGIS-SEC-09: Dict-keyed secrets are redacted in redact_sensitive_data & AgentRun."""
+    from tests.auth_helpers import authenticate_test_client
+
+    nested = {"api_key": "raw-secret-123", "password": "hunter2", "nested": {"safe": "ok"}}
+    scrubbed = redact_sensitive_data(nested)
+    assert scrubbed["api_key"] == "[REDACTED]"
+    assert scrubbed["password"] == "[REDACTED]"
+    assert scrubbed["nested"]["safe"] == "ok"
+    assert nested["api_key"] == "raw-secret-123"
+
+    authenticate_test_client(client, api_key=str(client.headers["X-API-Key"]))
+    ag = client.post(
+        "/api/v1/agents",
+        json={
+            "name": "redact-agent",
+            "description": "d",
+            "model_provider": "test",
+            "model_name": "test-model-v1",
+            "system_prompt": "p",
+        },
+    )
+    assert ag.status_code == 201
+    run_res = client.post(
+        "/api/v1/agents/runs",
+        json={
+            "agent_id": ag.json()["id"],
+            "input": {
+                "prompt": "token sk-proj-abc1234567890xyz",
+                "context": {"api_key": "raw-secret-999"},
+            },
+        },
+    )
+    assert run_res.status_code == 201
+    body = run_res.json()
+    assert body["input"]["context"]["api_key"] == "[REDACTED]"
+    assert "sk-proj-abc1234567890xyz" not in json.dumps(body["input"])
+    assert "sk-proj-abc1234567890xyz" not in json.dumps(body["output"])
 
 
 @pytest.mark.parametrize(

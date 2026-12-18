@@ -59,14 +59,42 @@ def redact_sensitive_text(value: str) -> str:
     return redacted
 
 
+_SENSITIVE_KEY_NAMES: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "access_token",
+        "session_token",
+        "token",
+        "authorization",
+        "x-api-key",
+        "x-session-token",
+        "x-session-hash",
+        "cookie",
+        "set-cookie",
+    }
+)
+
+
 def redact_sensitive_data(value: Any) -> Any:
-    """Recursively scrub secrets from strings, lists, and dicts without mutating inputs."""
+    """Recursively scrub secrets from strings, lists, tuples, and dicts without mutation."""
     if isinstance(value, str):
         return redact_sensitive_text(value)
     if isinstance(value, list):
         return [redact_sensitive_data(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_sensitive_data(item) for item in value)
     if isinstance(value, dict):
-        return {k: redact_sensitive_data(v) for k, v in value.items()}
+        redacted_dict: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower() in _SENSITIVE_KEY_NAMES and v is not None:
+                redacted_dict[k] = "[REDACTED]"
+            else:
+                redacted_dict[k] = redact_sensitive_data(v)
+        return redacted_dict
     return value
 
 

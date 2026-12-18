@@ -274,6 +274,28 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
             raise UnsafePostgresRoleError(
                 f"Existing queue role '{ident}' has EXECUTE privilege on reaper recovery."
             )
+    elif role_kind == "api":
+        api_fn_rows = db.execute(
+            text(
+                "SELECT p.oid::regprocedure::text "
+                "FROM pg_proc p "
+                "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                "WHERE ns.nspname = 'public' "
+                "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
+                "       OR p.proname = '_aegis_resolve_active_worker') "
+                "ORDER BY 1"
+            )
+        ).all()
+        for (fn_sig,) in api_fn_rows:
+            if bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
+                    {"rname": ident, "fn": str(fn_sig)},
+                )
+            ):
+                raise UnsafePostgresRoleError(
+                    f"Existing api role '{ident}' has EXECUTE privilege on {fn_sig}."
+                )
     elif role_kind == "execution":
         for tbl_short in (
             "execution_jobs",

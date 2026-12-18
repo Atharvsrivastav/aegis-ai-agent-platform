@@ -6140,6 +6140,8 @@ def test_postgres_m8_2b_default_deny_and_api_identity_remediation(
             db.commit()
 
             provision_api_identity(db, db_role=r_api, password=pw)
+            # Idempotent re-provisioning / rotation of existing valid API role
+            provision_api_identity(db, db_role=r_api, password=pw)
 
             db.execute(
                 text(
@@ -6188,6 +6190,8 @@ def test_postgres_m8_2b_default_deny_and_api_identity_remediation(
             api_key="prod-key",
         )
         verify_runtime_db_role_least_privilege(api_eng, prod_api_settings)
+        staging_api_settings = prod_api_settings.model_copy(update={"environment": "staging"})
+        verify_runtime_db_role_least_privilege(api_eng, staging_api_settings)
 
         prod_admin_settings = Settings(
             environment="production",
@@ -6222,6 +6226,8 @@ def test_postgres_m8_2b_default_deny_and_api_identity_remediation(
             )
             with pytest.raises(ProgrammingError):
                 conn.execute(text("DELETE FROM public.security_audit_logs"))
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("UPDATE public.security_audit_logs SET event_type = 'x'"))
 
         # 4. Verify MIGRATION_DATABASE_URL separation
         monkeypatch.setenv("DATABASE_URL", api_dsn)

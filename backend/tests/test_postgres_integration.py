@@ -5550,18 +5550,21 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
 
                 now_ts = datetime.now(UTC)
                 tr_key = f"tr-{tag}-{suffix}"
+                db.add(
+                    AgentDefinition(
+                        id=ag_id,
+                        organization_id=oid,
+                        name=f"ag-{tag}-{suffix}",
+                        description="rls",
+                        model_provider="test",
+                        model_name="deterministic-test",
+                        system_prompt="hi",
+                        configuration={},
+                    )
+                )
+                db.flush()
                 db.add_all(
                     [
-                        AgentDefinition(
-                            id=ag_id,
-                            organization_id=oid,
-                            name=f"ag-{tag}-{suffix}",
-                            description="rls",
-                            model_provider="test",
-                            model_name="deterministic-test",
-                            system_prompt="hi",
-                            configuration={},
-                        ),
                         AgentRun(
                             id=run_id,
                             organization_id=oid,
@@ -5569,6 +5572,24 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             status="completed",
                             input={"prompt": "hi"},
                         ),
+                        ToolPolicy(
+                            id=tp_id,
+                            organization_id=oid,
+                            agent_id=ag_id,
+                            tool_name=f"tool-{tag}-{suffix}",
+                            effect="allow",
+                        ),
+                        EvaluationDataset(
+                            id=ds_id,
+                            organization_id=oid,
+                            name=f"ds-{tag}-{suffix}",
+                            version=1,
+                        ),
+                    ]
+                )
+                db.flush()
+                db.add_all(
+                    [
                         ExecutionTrace(
                             id=tr_id,
                             organization_id=oid,
@@ -5580,22 +5601,6 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             status="completed",
                             started_at=now_ts,
                         ),
-                        ExecutionSpan(
-                            id=sp_id,
-                            trace_id=tr_key,
-                            span_id=f"sp-{tag}-{suffix}",
-                            operation_name="agent_run",
-                            started_at=now_ts,
-                            ended_at=now_ts,
-                            status="completed",
-                        ),
-                        ToolPolicy(
-                            id=tp_id,
-                            organization_id=oid,
-                            agent_id=ag_id,
-                            tool_name=f"tool-{tag}-{suffix}",
-                            effect="allow",
-                        ),
                         ToolAuditLog(
                             id=ta_id,
                             organization_id=oid,
@@ -5605,12 +5610,6 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             decision="allowed",
                             reason="policy match",
                             execution_status="completed",
-                        ),
-                        EvaluationDataset(
-                            id=ds_id,
-                            organization_id=oid,
-                            name=f"ds-{tag}-{suffix}",
-                            version=1,
                         ),
                         EvaluationCase(
                             id=cs_id,
@@ -5625,6 +5624,20 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             dataset_version=1,
                             agent_id=ag_id,
                             agent_snapshot={"name": f"ag-{tag}-{suffix}"},
+                            status="completed",
+                        ),
+                    ]
+                )
+                db.flush()
+                db.add_all(
+                    [
+                        ExecutionSpan(
+                            id=sp_id,
+                            trace_id=tr_key,
+                            span_id=f"sp-{tag}-{suffix}",
+                            operation_name="agent_run",
+                            started_at=now_ts,
+                            ended_at=now_ts,
                             status="completed",
                         ),
                         EvaluationResult(

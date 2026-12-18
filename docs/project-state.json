@@ -2,19 +2,19 @@
   "project": "AEGIS",
   "full_name": "AI Agent Reliability, Security & Observability Platform",
   "repository": "Atharvsrivastav/aegis-ai-agent-platform",
-  "main_sha": "b8006b0cbe5d3a257dfa7097da4d1c2e60c60cea",
-  "current_branch": "feature/m8-2a-worker-identity",
-  "latest_pr_head": "78c1ed6143a01886966f92847de7c98dac7caff2",
-  "alembic_head": "0015_worker_identity_leases",
+  "main_sha": "253a4d3572d08b39e3a9437f4098b8857c91a657",
+  "current_branch": "feature/m8-2b-postgres-rls",
+  "latest_pr_head": "5da8c92",
+  "alembic_head": "0016_postgres_rls_and_queue",
   "open_prs": [
     {
-      "number": 19,
-      "title": "M8.2A: Secure Worker Identity & Queue Authorization",
-      "branch": "feature/m8-2a-worker-identity",
+      "number": 20,
+      "title": "M8.2B: PostgreSQL FORCE RLS & Database-Level Tenant Isolation",
+      "branch": "feature/m8-2b-postgres-rls",
       "base": "main",
-      "head_sha": "78c1ed6143a01886966f92847de7c98dac7caff2",
+      "head_sha": "5da8c92",
       "state": "OPEN",
-      "url": "https://github.com/Atharvsrivastav/aegis-ai-agent-platform/pull/19"
+      "url": "https://github.com/Atharvsrivastav/aegis-ai-agent-platform/pull/20"
     }
   ],
   "completed_milestones": [
@@ -37,27 +37,22 @@
     "M7.4",
     "M7.5",
     "M8-Phase-0",
-    "M8.1"
+    "M8.1",
+    "M8.2A"
   ],
-  "current_milestone": "M8.2A",
+  "current_milestone": "M8.2B",
   "active_tasks": [
-    "Await user merge approval for PR #19 (M8.2A verified and reviewed)"
+    "Await user merge approval for PR #20 (M8.2B verified and CI-passing)"
   ],
-  "blocked_tasks": [
-    {
-      "task": "M8.2B PostgreSQL FORCE RLS & Database-Level Tenant Isolation",
-      "blocked_by": "PR #19 merge approval"
-    }
-  ],
+  "blocked_tasks": [],
   "security_findings": {
     "m8_2a_audit_verdict": "PASS",
-    "m8_2a_non_blocking_observations": [
-      "OBS-M82A-01: _ensure_pg_role password interpolation rejects quote/NUL but not ':word' bind syntax or backslash under non-default standard_conforming_strings=off",
-      "OBS-M82A-02: _validate_existing_pg_role checks 3 tables for queue and 2 functions for execution (mitigated by membership & PUBLIC function revocations)",
-      "OBS-M82A-03: _find_pg_role_ownership omits standalone pg_class relkind='c' and pg_database.datdba (mitigated by NOCREATEDB and no schema CREATE)"
-    ],
-    "deferred_to_m8_2b": [
-      "AEGIS-SEC-01: 12-table FORCE ROW LEVEL SECURITY and DB-enforced security_audit_logs immutability (0016)"
+    "m8_2b_audit_verdict": "PASS_WITH_REMEDIATIONS_APPLIED",
+    "m8_2b_notes": [
+      "12-table FORCE ROW LEVEL SECURITY + _aegis_rls_org_allowed(uuid) + DB-level security_audit_logs append-only enforcement (0016_postgres_rls_and_queue)",
+      "Fixed CISO High finding: organizations & model_pricings granted SELECT-only (no INSERT/UPDATE) to execution worker roles in provision.py",
+      "Fixed CISO Low finding: _validate_existing_pg_role rejects pre-existing grants on users, console_sessions, organization_memberships, security_audit_logs, api_rate_limits, login_rate_limits",
+      "docker-compose.prod.yml API service still connects as POSTGRES_USER unless configured with a NOBYPASSRLS aegis_app login DSN"
     ],
     "deferred_to_m8_3": [
       "AEGIS-SEC-04: ALLOW_PUBLIC_REGISTRATION policy",
@@ -69,15 +64,15 @@
     ]
   },
   "ci_runs": {
-    "head_sha": "78c1ed6143a01886966f92847de7c98dac7caff2",
-    "backend_ci_run_id": 50157492764,
+    "head_sha": "5da8c92",
+    "backend_ci_run_id": 50261574175,
     "backend_ci_conclusion": "success",
-    "frontend_ci_run_id": 50157492522,
+    "frontend_ci_run_id": 50261574026,
     "frontend_ci_conclusion": "success",
-    "postgres_16_tests": "31 passed, 92 deselected, 0 skipped",
-    "backend_unit_tests": "92 passed, 31 deselected"
+    "postgres_16_tests": "32 passed, 92 deselected, 0 skipped",
+    "backend_unit_tests": "92 passed, 32 deselected"
   },
   "pending_approvals": [
-    "Merge PR #19 (feature/m8-2a-worker-identity -> main) before starting M8.2B"
+    "Merge PR #20 (feature/m8-2b-postgres-rls -> main) before starting M8.3"
   ]
 }

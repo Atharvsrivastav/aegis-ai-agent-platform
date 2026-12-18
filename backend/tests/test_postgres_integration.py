@@ -143,10 +143,12 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0015_worker_identity_leases"
+            assert version == "0016_postgres_rls_and_queue"
         finally:
             engine.dispose()
 
+        command.downgrade(cfg, "0015_worker_identity_leases")
+        command.upgrade(cfg, "head")
         command.downgrade(cfg, "base")
         command.upgrade(cfg, "head")
     finally:
@@ -2201,6 +2203,20 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
             conn.execute(
                 text(f"GRANT SELECT, INSERT ON security_audit_logs TO {role_name}")
             )
+            has_rls_fn = conn.execute(
+                text(
+                    "SELECT 1 FROM pg_proc p "
+                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                    "WHERE ns.nspname = 'public' AND p.proname = '_aegis_rls_org_allowed'"
+                )
+            ).scalar()
+            if has_rls_fn:
+                conn.execute(
+                    text(
+                        "GRANT EXECUTE ON FUNCTION "
+                        f"public._aegis_rls_org_allowed(uuid) TO {role_name}"
+                    )
+                )
             if not had_rls:
                 conn.execute(text("ALTER TABLE security_audit_logs ENABLE ROW LEVEL SECURITY"))
             if not had_force_rls:
@@ -2398,6 +2414,7 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
                 if ddl_committed:
                     conn.execute(text(f"REVOKE ALL ON api_rate_limits FROM {role_name}"))
                     conn.execute(text(f"REVOKE ALL ON security_audit_logs FROM {role_name}"))
+                    conn.execute(text(f"DROP OWNED BY {role_name}"))
                     conn.execute(text(f"DROP ROLE IF EXISTS {role_name}"))
         finally:
             admin_engine.dispose()
@@ -2833,8 +2850,8 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
             eng.dispose()
         try:
             with admin_engine.begin() as conn:
-                for oid in (org_a_id, org_b_id):
-                    if oid is not None:
+                cleanup_orgs = [o for o in (org_a_id, org_b_id) if o is not None]
+                for oid in cleanup_orgs:
                         conn.execute(
                             text(
                                 "DELETE FROM execution_spans WHERE trace_id IN ("
@@ -2879,8 +2896,8 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                         {"wn": wname},
                     )
                     conn.execute(text("DELETE FROM workers WHERE name = :wn"), {"wn": wname})
-                for oid in (org_a_id, org_b_id):
-                    if oid is not None:
+                cleanup_orgs = [o for o in (org_a_id, org_b_id) if o is not None]
+                for oid in cleanup_orgs:
                         conn.execute(
                             text("DELETE FROM organizations WHERE id = :oid"),
                             {"oid": oid},
@@ -2904,6 +2921,7 @@ def test_postgres_m8_2a_worker_identity_lease_and_tenant_isolation() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rname}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rname}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rname}"))
         finally:
             admin_engine.dispose()
@@ -3255,6 +3273,7 @@ def test_postgres_m8_2a_role_hardening_and_concurrent_revocation() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -3557,6 +3576,7 @@ def test_postgres_m8_2a_comprehensive_revocation_matrix() -> None:
                                 f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {rn}"
                             )
                         )
+                        conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
         finally:
             admin_engine.dispose()
@@ -4556,6 +4576,14 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
         uq_factory = create_session_factory(uq_eng)
 
         # Verify legitimate execution permissions BEFORE revocation (SELECT, INSERT, UPDATE)
+        te_conn.execute(
+            text("SELECT set_config('app.current_organization_id', :oid, false)"),
+            {"oid": str(org_t_id)},
+        )
+        ue_conn.execute(
+            text("SELECT set_config('app.current_organization_id', :oid, false)"),
+            {"oid": str(org_u_id)},
+        )
         assert (
             te_conn.execute(
                 text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_t_id}
@@ -4580,6 +4608,10 @@ def test_postgres_m8_2a_existing_exec_session_blocked_at_stage_a() -> None:
 
         # Open an explicit transaction on te_tx_conn BEFORE revocation starts (Scenario D)
         te_tx_conn.begin()
+        te_tx_conn.execute(
+            text("SELECT set_config('app.current_organization_id', :oid, true)"),
+            {"oid": str(org_t_id)},
+        )
         assert (
             te_tx_conn.execute(
                 text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_t_id}
@@ -4888,6 +4920,10 @@ def test_postgres_m8_2a_exec_rotation_existing_session_blocked() -> None:
         e1_eng = create_engine(e1_url, pool_size=1)
         engines.append(e1_eng)
         e1_conn = e1_eng.connect()
+        e1_conn.execute(
+            text("SELECT set_config('app.current_organization_id', :oid, false)"),
+            {"oid": str(org_id)},
+        )
         assert (
             e1_conn.execute(
                 text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_id}
@@ -4967,6 +5003,10 @@ def test_postgres_m8_2a_exec_rotation_existing_session_blocked() -> None:
         e2_eng = create_engine(e2_url, pool_size=1)
         engines.append(e2_eng)
         with e2_eng.connect() as e2_conn:
+            e2_conn.execute(
+                text("SELECT set_config('app.current_organization_id', :oid, true)"),
+                {"oid": str(org_id)},
+            )
             assert (
                 e2_conn.execute(
                     text("SELECT name FROM agent_definitions WHERE id = :aid"), {"aid": agent_id}
@@ -5399,6 +5439,643 @@ def test_postgres_m8_2a_ownership_and_effective_privilege_audit() -> None:
                     if exists:
                         conn.execute(text(f"DROP OWNED BY {rn}"))
                         conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
+    """Adversarial PG16 suite for M8.2B 12-table FORCE RLS, audit immutability & pool reuse."""
+    from contextlib import suppress
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.auth.dependencies import require_active_organization
+    from app.auth.passwords import hash_password
+    from app.db.session import create_session_factory, get_db
+    from app.models.agent import AgentDefinition, AgentRun
+    from app.models.audit_log import SecurityAuditLog
+    from app.models.console_auth import ConsoleSession
+    from app.models.evaluation import (
+        EvaluationCase,
+        EvaluationDataset,
+        EvaluationResult,
+        EvaluationRun,
+    )
+    from app.models.identity import Organization, OrganizationMembership, User
+    from app.models.observability import ExecutionSpan, ExecutionTrace
+    from app.models.tool import ToolAuditLog, ToolPolicy
+    from app.orchestration.models import ExecutionJob
+    from app.orchestration.provision import provision_worker_identity, revoke_worker_identity
+    from app.services.auth_service import verify_user_session
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    r_app_login = f"aegis_rls_app_{suffix}"
+    r_wq = f"aegis_rls_wq_{suffix}"
+    r_we = f"aegis_rls_we_{suffix}"
+    w_name = f"worker-rls-{suffix}"
+    pw = "RlsAuditPass!123"
+    org_a_id: uuid.UUID | None = None
+    org_b_id: uuid.UUID | None = None
+    user_id: uuid.UUID | None = None
+    engines: list[Engine] = []
+
+    try:
+        with admin_factory() as db:
+            # Verify runtime roles are NOBYPASSRLS and not table owners
+            for role_name in ("aegis_app", "aegis_queue", "aegis_reaper"):
+                bypass = db.scalar(
+                    text("SELECT rolbypassrls FROM pg_roles WHERE rolname = :rn"),
+                    {"rn": role_name},
+                )
+                assert bypass is False
+
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_app_login} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+                    "NOBYPASSRLS IN ROLE aegis_app"
+                )
+            )
+            org_a = Organization(name="RLS Org A", slug=f"rls-a-{suffix}", status="active")
+            org_b = Organization(name="RLS Org B", slug=f"rls-b-{suffix}", status="active")
+            user = User(
+                email=f"rls-{suffix}@aegis.test",
+                password_hash=hash_password(pw),
+                full_name="RLS User",
+                status="active",
+            )
+            db.add_all([org_a, org_b, user])
+            db.flush()
+            org_a_id = org_a.id
+            org_b_id = org_b.id
+            user_id = user.id
+            db.add_all(
+                [
+                    OrganizationMembership(
+                        user_id=user.id, organization_id=org_a.id, role="admin", status="active"
+                    ),
+                    OrganizationMembership(
+                        user_id=user.id, organization_id=org_b.id, role="developer", status="active"
+                    ),
+                ]
+            )
+            db.commit()
+
+            # Seed rows in all 12 RLS-protected tables for both Org A and Org B
+            ids_by_org: dict[uuid.UUID, dict[str, uuid.UUID]] = {}
+            for oid, tag in ((org_a_id, "a"), (org_b_id, "b")):
+                ag_id = uuid.uuid4()
+                run_id = uuid.uuid4()
+                tr_id = uuid.uuid4()
+                sp_id = uuid.uuid4()
+                tp_id = uuid.uuid4()
+                ta_id = uuid.uuid4()
+                ds_id = uuid.uuid4()
+                cs_id = uuid.uuid4()
+                er_id = uuid.uuid4()
+                res_id = uuid.uuid4()
+                job_id = uuid.uuid4()
+                aud_id = uuid.uuid4()
+
+                now_ts = datetime.now(UTC)
+                tr_key = f"tr-{tag}-{suffix}"
+                db.add(
+                    AgentDefinition(
+                        id=ag_id,
+                        organization_id=oid,
+                        name=f"ag-{tag}-{suffix}",
+                        description="rls",
+                        model_provider="test",
+                        model_name="deterministic-test",
+                        system_prompt="hi",
+                        configuration={},
+                    )
+                )
+                db.flush()
+                db.add_all(
+                    [
+                        AgentRun(
+                            id=run_id,
+                            organization_id=oid,
+                            agent_id=ag_id,
+                            status="completed",
+                            input={"prompt": "hi"},
+                        ),
+                        ToolPolicy(
+                            id=tp_id,
+                            organization_id=oid,
+                            agent_id=ag_id,
+                            tool_name=f"tool-{tag}-{suffix}",
+                            effect="allow",
+                        ),
+                        EvaluationDataset(
+                            id=ds_id,
+                            organization_id=oid,
+                            name=f"ds-{tag}-{suffix}",
+                            version=1,
+                        ),
+                    ]
+                )
+                db.flush()
+                db.add_all(
+                    [
+                        ExecutionTrace(
+                            id=tr_id,
+                            organization_id=oid,
+                            trace_id=tr_key,
+                            run_id=run_id,
+                            agent_id=ag_id,
+                            provider="test",
+                            model="deterministic-test",
+                            status="completed",
+                            started_at=now_ts,
+                        ),
+                        ToolAuditLog(
+                            id=ta_id,
+                            organization_id=oid,
+                            agent_id=ag_id,
+                            run_id=run_id,
+                            tool_name=f"tool-{tag}-{suffix}",
+                            decision="allowed",
+                            reason="policy match",
+                            execution_status="completed",
+                        ),
+                        EvaluationCase(
+                            id=cs_id,
+                            dataset_id=ds_id,
+                            case_key=f"case-{tag}",
+                            input_prompt="q",
+                        ),
+                        EvaluationRun(
+                            id=er_id,
+                            organization_id=oid,
+                            dataset_id=ds_id,
+                            dataset_version=1,
+                            agent_id=ag_id,
+                            agent_snapshot={"name": f"ag-{tag}-{suffix}"},
+                            status="completed",
+                        ),
+                    ]
+                )
+                db.flush()
+                db.add_all(
+                    [
+                        ExecutionSpan(
+                            id=sp_id,
+                            trace_id=tr_key,
+                            span_id=f"sp-{tag}-{suffix}",
+                            operation_name="agent_run",
+                            started_at=now_ts,
+                            ended_at=now_ts,
+                            status="completed",
+                        ),
+                        EvaluationResult(
+                            id=res_id,
+                            evaluation_run_id=er_id,
+                            case_id=cs_id,
+                            passed=True,
+                        ),
+                        ExecutionJob(
+                            id=job_id,
+                            organization_id=oid,
+                            job_type="agent_execution",
+                            status="queued",
+                            payload={"agent_id": str(ag_id)},
+                        ),
+                        SecurityAuditLog(
+                            id=aud_id,
+                            organization_id=oid,
+                            actor_user_id=user_id,
+                            event_type="auth.login.succeeded",
+                            resource_type="session",
+                        ),
+                    ]
+                )
+                ids_by_org[oid] = {
+                    "agent_definitions": ag_id,
+                    "agent_runs": run_id,
+                    "execution_traces": tr_id,
+                    "execution_spans": sp_id,
+                    "tool_policies": tp_id,
+                    "tool_audit_logs": ta_id,
+                    "evaluation_datasets": ds_id,
+                    "evaluation_cases": cs_id,
+                    "evaluation_runs": er_id,
+                    "evaluation_results": res_id,
+                    "execution_jobs": job_id,
+                    "security_audit_logs": aud_id,
+                }
+            db.commit()
+
+            # Provision worker scoped ONLY to Org A
+            provision_worker_identity(
+                db,
+                worker_name=w_name,
+                queue_db_role=r_wq,
+                exec_db_role=r_we,
+                organization_ids=[org_a_id],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+
+        app_url = (
+            make_url(POSTGRES_URL)
+            .set(username=r_app_login, password=pw)
+            .render_as_string(hide_password=False)
+        )
+        app_eng = create_engine(app_url, pool_size=1, max_overflow=0)
+        engines.append(app_eng)
+        app_factory = create_session_factory(app_eng)
+
+        rls_tables = (
+            "agent_definitions",
+            "agent_runs",
+            "execution_traces",
+            "execution_spans",
+            "tool_policies",
+            "tool_audit_logs",
+            "evaluation_datasets",
+            "evaluation_cases",
+            "evaluation_runs",
+            "evaluation_results",
+            "execution_jobs",
+            "security_audit_logs",
+        )
+
+        # Gate 1: Unset, empty, and malformed GUC must return 0 rows across all 12 tables
+        with app_factory() as app_db:
+            for bad_ctx in (None, "", "not-a-uuid"):
+                if bad_ctx is not None:
+                    app_db.execute(
+                        text("SELECT set_config('app.current_organization_id', :v, true)"),
+                        {"v": bad_ctx},
+                    )
+                for tbl in rls_tables:
+                    cnt = int(
+                        app_db.scalar(
+                            text(f"SELECT COUNT(*) FROM public.{tbl} WHERE id IN (:ida, :idb)"),
+                            {
+                                "ida": ids_by_org[org_a_id][tbl],
+                                "idb": ids_by_org[org_b_id][tbl],
+                            },
+                        )
+                        or 0
+                    )
+                    assert cnt == 0, f"{tbl} leaked {cnt} rows under bad_ctx={bad_ctx!r}"
+                # INSERT without valid context must fail WITH CHECK (42501)
+                with pytest.raises(ProgrammingError):
+                    app_db.execute(
+                        text(
+                            "INSERT INTO public.agent_definitions "
+                            "(id, organization_id, name, description, model_provider, model_name, "
+                            "system_prompt, configuration, created_at, updated_at) "
+                            "VALUES (:id, :oid, :name, 'd', 'test', 'm', 'p', '{}', now(), now())"
+                        ),
+                        {"id": uuid.uuid4(), "oid": org_a_id, "name": f"bad-{suffix}"},
+                    )
+                app_db.rollback()
+
+            # Under Org A context, only Org A rows are visible across all 12 tables
+            app_db.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            for tbl in rls_tables:
+                assert (
+                    app_db.scalar(
+                        text(f"SELECT COUNT(*) FROM public.{tbl} WHERE id = :ida"),
+                        {"ida": ids_by_org[org_a_id][tbl]},
+                    )
+                    == 1
+                )
+                assert (
+                    app_db.scalar(
+                        text(f"SELECT COUNT(*) FROM public.{tbl} WHERE id = :idb"),
+                        {"idb": ids_by_org[org_b_id][tbl]},
+                    )
+                    == 0
+                )
+
+            # Cross-tenant INSERT / UPDATE / DELETE into Org B must fail
+            with pytest.raises(ProgrammingError):
+                app_db.execute(
+                    text(
+                        "INSERT INTO public.agent_definitions "
+                        "(id, organization_id, name, description, model_provider, model_name, "
+                        "system_prompt, configuration, created_at, updated_at) "
+                        "VALUES (:id, :oid, :name, 'd', 'test', 'm', 'p', '{}', now(), now())"
+                    ),
+                    {"id": uuid.uuid4(), "oid": org_b_id, "name": f"cross-{suffix}"},
+                )
+            app_db.rollback()
+            # Child table cross-tenant INSERT (Org B parent under Org A context) must fail
+            app_db.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            with pytest.raises(ProgrammingError):
+                app_db.execute(
+                    text(
+                        "INSERT INTO public.evaluation_cases "
+                        "(id, dataset_id, case_key, input_prompt, created_at, updated_at) "
+                        "VALUES (:id, :dsid, 'cross-case', 'p', now(), now())"
+                    ),
+                    {"id": uuid.uuid4(), "dsid": ids_by_org[org_b_id]["evaluation_datasets"]},
+                )
+            app_db.rollback()
+            # Cross-tenant UPDATE/DELETE under Org A context affects 0 Org B rows
+            app_db.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            upd_res = app_db.scalar(
+                text(
+                    "UPDATE public.agent_definitions SET description = 'x' "
+                    "WHERE id = :id RETURNING id"
+                ),
+                {"id": ids_by_org[org_b_id]["agent_definitions"]},
+            )
+            assert upd_res is None
+            del_res = app_db.scalar(
+                text("DELETE FROM public.agent_definitions WHERE id = :id RETURNING id"),
+                {"id": ids_by_org[org_b_id]["agent_definitions"]},
+            )
+            assert del_res is None
+            app_db.rollback()
+
+            # Verify pg_class relrowsecurity & relforcerowsecurity are true on all 12 tables
+            with admin_factory() as cat_db:
+                rls_flags = cat_db.execute(
+                    text(
+                        "SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity "
+                        "FROM pg_class c "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'public' AND c.relname = ANY(:tbls)"
+                    ),
+                    {"tbls": list(rls_tables)},
+                ).all()
+                assert len(rls_flags) == 12
+                for relname, relrow, relforce in rls_flags:
+                    assert relrow is True and relforce is True, relname
+
+            # Gate 2: Append-only security_audit_logs rejects UPDATE and DELETE
+            app_db.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            with pytest.raises(ProgrammingError):
+                app_db.execute(
+                    text(
+                        "UPDATE public.security_audit_logs "
+                        "SET event_type = 'tamper' WHERE id = :id"
+                    ),
+                    {"id": ids_by_org[org_a_id]["security_audit_logs"]},
+                )
+            app_db.rollback()
+            app_db.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            with pytest.raises(ProgrammingError):
+                app_db.execute(
+                    text("DELETE FROM public.security_audit_logs WHERE id = :id"),
+                    {"id": ids_by_org[org_a_id]["security_audit_logs"]},
+                )
+            app_db.rollback()
+
+            # Gate 5: Commit, rollback, and SAVEPOINT preservation via Session.info
+            app_db.info["organization_id"] = str(org_a_id)
+            app_db.commit()
+            assert (
+                app_db.scalar(text("SELECT current_setting('app.current_organization_id', true)"))
+                == str(org_a_id)
+            )
+            try:
+                with app_db.begin_nested():
+                    app_db.execute(text("SELECT 1"))
+                    raise RuntimeError("force savepoint rollback")
+            except RuntimeError:
+                pass
+            assert (
+                app_db.scalar(text("SELECT current_setting('app.current_organization_id', true)"))
+                == str(org_a_id)
+            )
+            assert (
+                app_db.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ids_by_org[org_a_id]["agent_definitions"]},
+                )
+                == 1
+            )
+            app_db.rollback()
+            assert (
+                app_db.scalar(text("SELECT current_setting('app.current_organization_id', true)"))
+                == str(org_a_id)
+            )
+            app_db.info.pop("organization_id", None)
+
+        # Gate 3 & 4: API first-query protection + pool_size=1 connection reuse
+        sess_hash_a = f"rls-sess-a-{suffix}"
+        sess_hash_b = f"rls-sess-b-{suffix}"
+        with admin_factory() as db:
+            db.add(
+                ConsoleSession(
+                    session_id_hash=sess_hash_a,
+                    user_id=user_id,
+                    active_organization_id=org_a_id,
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+            )
+            db.add(
+                ConsoleSession(
+                    session_id_hash=sess_hash_b,
+                    user_id=user_id,
+                    active_organization_id=org_b_id,
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+            )
+            db.commit()
+
+        fake_req = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(session_factory=app_factory))
+        )
+        for shash, expected_oid, other_oid in (
+            (sess_hash_a, org_a_id, org_b_id),
+            (sess_hash_b, org_b_id, org_a_id),
+        ):
+            gen = get_db(fake_req)  # type: ignore[arg-type]
+            req_db = next(gen)
+            try:
+                vctx = verify_user_session(req_db, session_id_hash=shash)
+                assert vctx is not None
+                org_ctx = require_active_organization(vctx, req_db)
+                assert org_ctx.organization.id == expected_oid
+                # First domain query immediately after require_active_organization (no commit!)
+                assert (
+                    req_db.scalar(
+                        text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                        {"id": ids_by_org[expected_oid]["agent_definitions"]},
+                    )
+                    == 1
+                )
+                assert (
+                    req_db.scalar(
+                        text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                        {"id": ids_by_org[other_oid]["agent_definitions"]},
+                    )
+                    == 0
+                )
+            finally:
+                with suppress(StopIteration):
+                    next(gen)
+
+        # Pooled connection reuse without context must see 0 rows
+        with app_factory() as clean_db:
+            assert (
+                clean_db.scalar(
+                    text("SELECT NULLIF(current_setting('app.current_organization_id', true), '')")
+                )
+                is None
+            )
+            assert clean_db.scalar(text("SELECT COUNT(*) FROM public.agent_definitions")) == 0
+
+        # Gate 6: Worker exec_db set_config tampering cannot escape worker_organization_scopes
+        we_url = make_url(POSTGRES_URL).set(username=r_we, password=pw).render_as_string(
+            hide_password=False
+        )
+        wq_url = make_url(POSTGRES_URL).set(username=r_wq, password=pw).render_as_string(
+            hide_password=False
+        )
+        we_eng = create_engine(we_url, pool_size=1)
+        wq_eng = create_engine(wq_url, pool_size=1)
+        engines.extend([we_eng, wq_eng])
+
+        with we_eng.connect() as we_conn:
+            we_conn.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_a_id)},
+            )
+            assert (
+                we_conn.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ids_by_org[org_a_id]["agent_definitions"]},
+                )
+                == 1
+            )
+            # Tamper set_config to Org B (not in worker_organization_scopes) -> 0 rows!
+            we_conn.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_b_id)},
+            )
+            assert (
+                we_conn.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ids_by_org[org_b_id]["agent_definitions"]},
+                )
+                == 0
+            )
+            we_conn.rollback()
+
+        with wq_eng.connect() as wq_conn:
+            with pytest.raises(ProgrammingError):
+                wq_conn.execute(text("SELECT COUNT(*) FROM public.execution_jobs"))
+            wq_conn.rollback()
+            with pytest.raises(ProgrammingError):
+                wq_conn.execute(text("SELECT * FROM public.aegis_recover_expired_leases(1, 0, 0)"))
+            wq_conn.rollback()
+
+        # Verify require_active_organization fails closed if set_config fails
+        with app_factory() as fail_db:
+            with admin_factory() as adm_db:
+                vctx = verify_user_session(adm_db, session_id_hash=sess_hash_a)
+                assert vctx is not None
+            fail_db.begin()
+            from unittest.mock import patch
+
+            with (
+                patch.object(fail_db, "execute", side_effect=RuntimeError("guc fail")),
+                pytest.raises(HTTPException) as exc_info,
+            ):
+                require_active_organization(vctx, fail_db)
+            assert exc_info.value.status_code == 403
+            assert "organization_id" not in fail_db.info
+            fail_db.rollback()
+
+        with admin_factory() as db:
+            revoke_worker_identity(db, worker_name=w_name)
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            from sqlalchemy.exc import InternalError as SaInternalError
+
+            cleanup_orgs = [o for o in (org_a_id, org_b_id) if o is not None]
+            for oid in cleanup_orgs:
+                for stmt in (
+                    "DELETE FROM security_audit_logs WHERE organization_id = :oid",
+                    "DELETE FROM execution_jobs WHERE organization_id = :oid",
+                    "DELETE FROM evaluation_results WHERE evaluation_run_id IN "
+                    "(SELECT id FROM evaluation_runs WHERE organization_id = :oid)",
+                    "DELETE FROM evaluation_runs WHERE organization_id = :oid",
+                    "DELETE FROM evaluation_cases WHERE dataset_id IN "
+                    "(SELECT id FROM evaluation_datasets WHERE organization_id = :oid)",
+                    "DELETE FROM evaluation_datasets WHERE organization_id = :oid",
+                    "DELETE FROM tool_audit_logs WHERE organization_id = :oid",
+                    "DELETE FROM tool_policies WHERE organization_id = :oid",
+                    "DELETE FROM execution_spans WHERE trace_id IN "
+                    "(SELECT trace_id FROM execution_traces WHERE organization_id = :oid)",
+                    "DELETE FROM execution_traces WHERE organization_id = :oid",
+                    "DELETE FROM agent_runs WHERE organization_id = :oid",
+                    "DELETE FROM agent_definitions WHERE organization_id = :oid",
+                    "DELETE FROM worker_organization_scopes WHERE organization_id = :oid",
+                    "DELETE FROM organizations WHERE id = :oid",
+                ):
+                    with suppress(Exception):
+                        with admin_engine.begin() as conn:
+                            conn.execute(text(stmt), {"oid": oid})
+            if user_id is not None:
+                for stmt in (
+                    "DELETE FROM console_sessions WHERE user_id = :uid",
+                    "DELETE FROM organization_memberships WHERE user_id = :uid",
+                    "DELETE FROM users WHERE id = :uid",
+                ):
+                    with suppress(Exception):
+                        with admin_engine.begin() as conn:
+                            conn.execute(text(stmt), {"uid": user_id})
+            for stmt in (
+                "DELETE FROM worker_principals WHERE worker_id IN "
+                "(SELECT id FROM workers WHERE name = :wn)",
+                "DELETE FROM workers WHERE name = :wn",
+            ):
+                with suppress(Exception):
+                    with admin_engine.begin() as conn:
+                        conn.execute(text(stmt), {"wn": w_name})
+            for rn in (r_app_login, r_wq, r_we):
+                for _attempt in range(3):
+                    try:
+                        with admin_engine.begin() as conn:
+                            exists = conn.execute(
+                                text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                                {"rn": rn},
+                            ).scalar()
+                            if exists:
+                                conn.execute(text(f"DROP OWNED BY {rn}"))
+                                conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+                        break
+                    except SaInternalError:
+                        continue
         finally:
             admin_engine.dispose()
             get_settings.cache_clear()

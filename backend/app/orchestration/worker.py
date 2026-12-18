@@ -10,6 +10,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -245,6 +246,16 @@ class DurableWorker:
 
             cancel_flag = {"cancelled": False, "lease_lost": False}
             with self._exec_session_factory() as exec_db:
+                exec_db.info["organization_id"] = str(job.organization_id)
+                if (
+                    exec_db.in_transaction()
+                    and exec_db.bind is not None
+                    and exec_db.bind.dialect.name == "postgresql"
+                ):
+                    exec_db.execute(
+                        text("SELECT set_config('app.current_organization_id', :org_id, true)"),
+                        {"org_id": str(job.organization_id)},
+                    )
                 handler_task = asyncio.create_task(
                     handler(exec_db, self._settings, job)
                 )
@@ -254,6 +265,7 @@ class DurableWorker:
                 try:
                     outcome = await handler_task
                 except asyncio.CancelledError:
+                    exec_db.info.pop("organization_id", None)
                     with self._session_factory() as cancel_db:
                         if cancel_flag["lease_lost"]:
                             return
@@ -299,6 +311,7 @@ class DurableWorker:
                         )
                     return
                 finally:
+                    exec_db.info.pop("organization_id", None)
                     hb_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await hb_task

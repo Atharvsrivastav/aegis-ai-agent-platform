@@ -23,8 +23,7 @@ logger = logging.getLogger(__name__)
 
 _VALID_PG_IDENT = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$")
 
-_EXEC_DOMAIN_TABLES: tuple[str, ...] = (
-    "organizations",
+_EXEC_DOMAIN_RW_TABLES: tuple[str, ...] = (
     "agent_definitions",
     "agent_runs",
     "execution_traces",
@@ -35,6 +34,10 @@ _EXEC_DOMAIN_TABLES: tuple[str, ...] = (
     "evaluation_cases",
     "evaluation_runs",
     "evaluation_results",
+)
+
+_EXEC_DOMAIN_RO_TABLES: tuple[str, ...] = (
+    "organizations",
     "model_pricings",
 )
 
@@ -223,7 +226,8 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
     if role_kind == "queue":
         forbidden_queue_tables = (
             "execution_jobs",
-            *_EXEC_DOMAIN_TABLES,
+            *_EXEC_DOMAIN_RW_TABLES,
+            *_EXEC_DOMAIN_RO_TABLES,
             "workers",
             "worker_principals",
             "worker_organization_scopes",
@@ -272,6 +276,12 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
             "worker_principals",
             "worker_organization_scopes",
             "tenant_db_principals",
+            "users",
+            "console_sessions",
+            "organization_memberships",
+            "security_audit_logs",
+            "api_rate_limits",
+            "login_rate_limits",
         ):
             tbl = f"public.{tbl_short}"
             has_forbidden_tbl = bool(
@@ -294,7 +304,7 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
                 "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
                 "WHERE ns.nspname = 'public' "
                 "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
-                "       OR p.proname LIKE '\\_aegis\\_%' ESCAPE '\\') "
+                "       OR p.proname = '_aegis_resolve_active_worker') "
                 "ORDER BY 1"
             )
         ).all()
@@ -342,11 +352,27 @@ def _ensure_pg_role(
         )
 
     if role_kind == "queue":
-        db.execute(text(f"GRANT aegis_queue TO {ident}"))
+        db.execute(text(f"GRANT aegis_queue TO {q_ident}"))
     else:
-        db.execute(text(f"REVOKE ALL ON public.execution_jobs FROM {ident}"))
-        for table_name in _EXEC_DOMAIN_TABLES:
-            db.execute(text(f"GRANT SELECT, INSERT, UPDATE ON public.{table_name} TO {ident}"))
+        db.execute(text(f"REVOKE ALL ON public.execution_jobs FROM {q_ident}"))
+        for table_name in _EXEC_DOMAIN_RW_TABLES:
+            db.execute(text(f"GRANT SELECT, INSERT, UPDATE ON public.{table_name} TO {q_ident}"))
+        for table_name in _EXEC_DOMAIN_RO_TABLES:
+            db.execute(text(f"REVOKE INSERT, UPDATE, DELETE ON public.{table_name} FROM {q_ident}"))
+            db.execute(text(f"GRANT SELECT ON public.{table_name} TO {q_ident}"))
+        has_rls_fn = bool(
+            db.scalar(
+                text(
+                    "SELECT 1 FROM pg_proc p "
+                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                    "WHERE ns.nspname = 'public' AND p.proname = '_aegis_rls_org_allowed'"
+                )
+            )
+        )
+        if has_rls_fn:
+            db.execute(
+                text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(uuid) TO {q_ident}")
+            )
 
 
 def _quote_pg_ident(ident: str) -> str:

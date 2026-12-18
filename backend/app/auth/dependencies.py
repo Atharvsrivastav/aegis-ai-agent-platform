@@ -6,9 +6,12 @@ from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app.api.routes.auth import require_verified_user_session
 from app.auth.permissions import Permission, has_permission, permissions_for_role
+from app.db.session import get_db
 from app.models.console_auth import ConsoleSession
 from app.models.identity import Organization, OrganizationMembership, User
 from app.services.auth_service import VerifiedSessionContext
@@ -47,6 +50,7 @@ def require_authenticated_user(
 
 def require_active_organization(
     ctx: Annotated[VerifiedSessionContext, Depends(require_authenticated_user)],
+    db: Annotated[Session, Depends(get_db)],
 ) -> OrganizationContext:
     """Require a verified active non-legacy Organization and active membership."""
     if (
@@ -60,6 +64,26 @@ def require_active_organization(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No active organization membership selected.",
         )
+
+    org_id_str = str(ctx.active_organization.id)
+    db.info["organization_id"] = org_id_str
+    if (
+        db.in_transaction()
+        and db.bind is not None
+        and db.bind.dialect.name == "postgresql"
+    ):
+        try:
+            db.execute(
+                text("SELECT set_config('app.current_organization_id', :org_id, true)"),
+                {"org_id": org_id_str},
+            )
+        except Exception as exc:
+            db.info.pop("organization_id", None)
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Failed to establish tenant database context.",
+            ) from exc
+
     return OrganizationContext(
         session=ctx.session,
         user=ctx.user,

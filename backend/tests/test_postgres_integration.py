@@ -6226,6 +6226,7 @@ def test_postgres_m8_2b_default_deny_and_api_identity_remediation(
             )
             with pytest.raises(ProgrammingError):
                 conn.execute(text("DELETE FROM public.security_audit_logs"))
+        with api_eng.begin() as conn:
             with pytest.raises(ProgrammingError):
                 conn.execute(text("UPDATE public.security_audit_logs SET event_type = 'x'"))
 

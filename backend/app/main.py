@@ -10,7 +10,6 @@ from fastapi import FastAPI, Request, Response
 
 from app.api.routes.agents import router as agents_router
 from app.api.routes.auth import router as auth_router
-from app.api.routes.console_auth import router as console_auth_router
 from app.api.routes.evaluations import router as evaluations_router
 from app.api.routes.health import router as health_router
 from app.api.routes.jobs import router as jobs_router
@@ -87,6 +86,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise
         duration_ms = round((time.perf_counter() - start) * 1000.0, 2)
         response.headers["X-Request-ID"] = req_id
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if request.url.path.startswith("/api/v1/"):
+            response.headers["Cache-Control"] = "no-store"
         _http_logger.info(
             "HTTP request completed",
             extra={
@@ -102,7 +106,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router)
     application.include_router(agents_router)
     application.include_router(auth_router)
-    application.include_router(console_auth_router)
     application.include_router(evaluations_router)
     application.include_router(jobs_router)
     application.include_router(observability_router)

@@ -60,7 +60,10 @@ export function verifyOperatorPassphrase(candidate: string): boolean {
 }
 
 export function hashClientIp(rawIp: string): string {
-  const secret = getAccessSecret() ?? "aegis-fallback-salt";
+  const secret = getAccessSecret();
+  if (!secret) {
+    throw new Error("Console access secret is not configured.");
+  }
   return crypto.createHmac("sha256", secret).update(rawIp, "utf8").digest("hex");
 }
 

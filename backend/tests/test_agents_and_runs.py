@@ -334,6 +334,7 @@ def test_test_provider_restricted_by_environment(
         environment=env_name,
         database_url=f"sqlite:///{db_path.as_posix()}",
         api_key=SecretStr("env-test-api-key"),
+        allow_public_registration=True,
     )
     app = create_app(settings)
     with TestClient(app) as env_client:

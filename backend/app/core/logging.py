@@ -37,6 +37,14 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED_KEY]",
     ),
     (
+        re.compile(r"\b(ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})"),
+        "[REDACTED_KEY]",
+    ),
+    (
+        re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
+        "Bearer [REDACTED]",
+    ),
+    (
         re.compile(r"(postgresql(?:\+\w+)?://[^:/\s]+:)[^@\s]+(@)"),
         r"\1[REDACTED]\2",
     ),
@@ -49,6 +57,17 @@ def redact_sensitive_text(value: str) -> str:
     for pattern, replacement in _REDACTION_PATTERNS:
         redacted = pattern.sub(replacement, redacted)
     return redacted
+
+
+def redact_sensitive_data(value: Any) -> Any:
+    """Recursively scrub secrets from strings, lists, and dicts without mutating inputs."""
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, list):
+        return [redact_sensitive_data(item) for item in value]
+    if isinstance(value, dict):
+        return {k: redact_sensitive_data(v) for k, v in value.items()}
+    return value
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -76,7 +95,7 @@ class JsonLogFormatter(logging.Formatter):
         }
         for key, val in ctx_fields.items():
             if val is not None:
-                payload[key] = val
+                payload[key] = redact_sensitive_data(val)
 
         if record.exc_info:
             payload["exception"] = redact_sensitive_text(

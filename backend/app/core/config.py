@@ -39,6 +39,18 @@ class Settings(BaseSettings):
 
     # API authentication (environment-only, fail-closed when unset)
     api_key: SecretStr | None = None
+    api_key_previous: SecretStr | None = None
+
+    # Public registration & output secret redaction (M8.3)
+    allow_public_registration: bool | None = None
+    redact_persisted_secrets: bool = True
+
+    @property
+    def is_public_registration_allowed(self) -> bool:
+        """Default public registration to False in staging/production unless explicitly set."""
+        if self.allow_public_registration is not None:
+            return self.allow_public_registration
+        return self.environment in {"development", "test"}
 
     # LLM provider credentials (environment-only, never stored in DB)
     openai_api_key: SecretStr | None = None

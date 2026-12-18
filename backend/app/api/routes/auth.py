@@ -90,6 +90,11 @@ def register(
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> UserProfileResponse | JSONResponse:
+    if not settings.is_public_registration_allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled.",
+        )
     try:
         user, _, _ = register_user_and_organization(
             db,

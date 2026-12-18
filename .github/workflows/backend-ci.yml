@@ -106,13 +106,11 @@ jobs:
           test "$(docker run --rm --entrypoint id aegis-frontend:ci -u)" != "0"
 
       - name: Scan backend container image with Trivy (HIGH/CRITICAL report)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: aegis-backend:ci
-          format: table
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "0"
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            ghcr.io/aquasecurity/trivy:latest image \
+            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
+            aegis-backend:ci
 
       - name: Container startup, health checks, and PostgreSQL backup/restore drill
         run: |

@@ -5530,6 +5530,8 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                 job_id = uuid.uuid4()
                 aud_id = uuid.uuid4()
 
+                now_ts = datetime.now(UTC)
+                tr_key = f"tr-{tag}-{suffix}"
                 db.add_all(
                     [
                         AgentDefinition(
@@ -5547,22 +5549,26 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             organization_id=oid,
                             agent_id=ag_id,
                             status="completed",
-                            input_payload={"prompt": "hi"},
+                            input={"prompt": "hi"},
                         ),
                         ExecutionTrace(
                             id=tr_id,
                             organization_id=oid,
-                            trace_id=f"tr-{tag}-{suffix}",
+                            trace_id=tr_key,
                             run_id=run_id,
                             agent_id=ag_id,
+                            provider="test",
+                            model="deterministic-test",
                             status="completed",
+                            started_at=now_ts,
                         ),
                         ExecutionSpan(
                             id=sp_id,
-                            trace_id=tr_id,
+                            trace_id=tr_key,
                             span_id=f"sp-{tag}-{suffix}",
-                            name="span",
-                            span_type="agent",
+                            operation_name="agent_run",
+                            started_at=now_ts,
+                            ended_at=now_ts,
                             status="completed",
                         ),
                         ToolPolicy(
@@ -5579,7 +5585,8 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             run_id=run_id,
                             tool_name=f"tool-{tag}-{suffix}",
                             decision="allowed",
-                            status="completed",
+                            reason="policy match",
+                            execution_status="completed",
                         ),
                         EvaluationDataset(
                             id=ds_id,
@@ -5591,20 +5598,22 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             id=cs_id,
                             dataset_id=ds_id,
                             case_key=f"case-{tag}",
-                            input_payload={"prompt": "q"},
+                            input_prompt="q",
                         ),
                         EvaluationRun(
                             id=er_id,
                             organization_id=oid,
                             dataset_id=ds_id,
+                            dataset_version=1,
                             agent_id=ag_id,
+                            agent_snapshot={"name": f"ag-{tag}-{suffix}"},
                             status="completed",
                         ),
                         EvaluationResult(
                             id=res_id,
                             evaluation_run_id=er_id,
                             case_id=cs_id,
-                            status="completed",
+                            passed=True,
                         ),
                         ExecutionJob(
                             id=job_id,
@@ -5617,7 +5626,7 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             id=aud_id,
                             organization_id=oid,
                             actor_user_id=user_id,
-                            action="auth.login.succeeded",
+                            event_type="auth.login.succeeded",
                             resource_type="session",
                             outcome="succeeded",
                         ),
@@ -5750,9 +5759,8 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                 app_db.execute(
                     text(
                         "INSERT INTO public.evaluation_cases "
-                        "(id, dataset_id, case_key, input_prompt, expected_output, "
-                        "metadata_json, created_at) "
-                        "VALUES (:id, :dsid, 'cross-case', 'p', NULL, '{}', now())"
+                        "(id, dataset_id, case_key, input_prompt, created_at, updated_at) "
+                        "VALUES (:id, :dsid, 'cross-case', 'p', now(), now())"
                     ),
                     {"id": uuid.uuid4(), "dsid": ids_by_org[org_b_id]["evaluation_datasets"]},
                 )
@@ -5799,7 +5807,10 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
             )
             with pytest.raises(ProgrammingError):
                 app_db.execute(
-                    text("UPDATE public.security_audit_logs SET action = 'tamper' WHERE id = :id"),
+                    text(
+                        "UPDATE public.security_audit_logs "
+                        "SET event_type = 'tamper' WHERE id = :id"
+                    ),
                     {"id": ids_by_org[org_a_id]["security_audit_logs"]},
                 )
             app_db.rollback()
@@ -5994,7 +6005,7 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                     "DELETE FROM tool_audit_logs WHERE organization_id = :oid",
                     "DELETE FROM tool_policies WHERE organization_id = :oid",
                     "DELETE FROM execution_spans WHERE trace_id IN "
-                    "(SELECT id FROM execution_traces WHERE organization_id = :oid)",
+                    "(SELECT trace_id FROM execution_traces WHERE organization_id = :oid)",
                     "DELETE FROM execution_traces WHERE organization_id = :oid",
                     "DELETE FROM agent_runs WHERE organization_id = :oid",
                     "DELETE FROM agent_definitions WHERE organization_id = :oid",

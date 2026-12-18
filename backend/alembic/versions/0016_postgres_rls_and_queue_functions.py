@@ -186,14 +186,14 @@ def upgrade() -> None:
         USING (
             EXISTS (
                 SELECT 1 FROM public.execution_traces t
-                WHERE t.id = execution_spans.trace_id
+                WHERE t.trace_id = execution_spans.trace_id
                   AND public._aegis_rls_org_allowed(t.organization_id)
             )
         )
         WITH CHECK (
             EXISTS (
                 SELECT 1 FROM public.execution_traces t
-                WHERE t.id = execution_spans.trace_id
+                WHERE t.trace_id = execution_spans.trace_id
                   AND public._aegis_rls_org_allowed(t.organization_id)
             )
         )

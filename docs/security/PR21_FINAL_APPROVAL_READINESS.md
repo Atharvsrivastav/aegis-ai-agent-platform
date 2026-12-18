@@ -12,7 +12,7 @@
   - Exact Head SHA: `ec6785e3b64199ef7fa98a5047b4335384080a86`
 - **PR #22 (`OPEN`, `MERGEABLE`, unmerged, stacked on PR #21):** https://github.com/Atharvsrivastav/aegis-ai-agent-platform/pull/22
   - Branch: `feature/m8-3-security-hardening` → `main`
-  - Exact Head SHA: `fa54a855da7ba51ff11a6c096d0350cdea21c4cc`
+  - Verified Head SHA prior to validator-test commit: `476bfb23cb2f97b373baeb3a2b79bb958fb2b619`
   - **Dependency rule:** PR #22 must **NOT** be merged or rebased until PR #21 is merged with explicit owner approval.
 
 ---
@@ -44,10 +44,22 @@
 
 ---
 
-## 5. CI Run IDs & Results (PR #21, HEAD `ec6785e`)
+## 5. CI Run IDs & Results
+### PR #21 (`ec6785e3b64199ef7fa98a5047b4335384080a86`)
 - `Backend Lint, Typecheck, Migrations & Tests` (Run `50344318673`): **SUCCESS** (`2m23s`)
 - `Docker Build, Compose Validation, Health & PG Restore Drill` (Run `50344318673`): **SUCCESS** (`2m2s`)
 - `Frontend Typecheck, Lint, Test, Build & Playwright E2E` (Run `50344318632`): **SUCCESS** (`2m34s`)
+
+### PR #22 (`476bfb23cb2f97b373baeb3a2b79bb958fb2b619` — strict scanners enforced)
+- `Backend Lint, Typecheck, Migrations & Tests` (Run `50367426657`): **SUCCESS** (`2m5s`) — includes `uvx pip-audit --strict --progress-spinner off`
+- `Docker Build, Compose Validation, Health & PG Restore Drill` (Run `50367426657`): **SUCCESS** (`1m49s`)
+- `Frontend Typecheck, Lint, Test, Build & Playwright E2E` (Run `50367426667`): **SUCCESS** (`2m34s`) — includes `node scripts/check-npm-audit.mjs`
+
+---
+
+## 5b. Remaining Operational Risks
+- Production worker queue (`WORKER_QUEUE_DATABASE_URL`), execution (`WORKER_EXEC_DATABASE_URL`), and reaper (`REAPER_DATABASE_URL`) DB credentials must be provisioned and rotated outside Git prior to production launch.
+- `tinypool@1.1.1` (critical dev-only), `postcss@8.4.31` (high build-time via `next@15.5.31`), and `zod@3.25.76` (high runtime, mitigated by `parseBoundedJson`) remain under temporary exceptions expiring `2027-01-31`.
 
 ---
 

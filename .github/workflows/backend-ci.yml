@@ -88,6 +88,7 @@ jobs:
       - name: Validate Docker Compose configurations
         env:
           POSTGRES_PASSWORD: ci_compose_password
+          AEGIS_API_DB_PASSWORD: ci_compose_api_db_password
           API_KEY: ci_compose_api_key
           AEGIS_CONSOLE_ACCESS_SECRET: ci_compose_console_secret
         run: |

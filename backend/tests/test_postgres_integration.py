@@ -5646,7 +5646,6 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                             actor_user_id=user_id,
                             event_type="auth.login.succeeded",
                             resource_type="session",
-                            outcome="succeeded",
                         ),
                     ]
                 )

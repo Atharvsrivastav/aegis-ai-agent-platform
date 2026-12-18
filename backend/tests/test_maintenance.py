@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.models.console_auth import ConsoleSession, LoginRateLimit
@@ -9,8 +10,8 @@ from app.models.rate_limit import ApiRateLimit
 from app.services.maintenance_service import purge_expired_auth_and_rate_limit_records
 
 
-def test_purge_expired_auth_and_rate_limit_records(client: TestClient) -> None:
-    """Only expired sessions and stale rate-limit rows are removed; active rows remain."""
+def test_purge_expired_auth_and_rate_limit_records_and_idempotency(client: TestClient) -> None:
+    """Only expired/stale rows are removed; active rows remain; repeated calls are idempotent."""
     now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
     session_factory = client.app.state.session_factory  # type: ignore[attr-defined]
     with session_factory() as db_session:
@@ -66,3 +67,26 @@ def test_purge_expired_auth_and_rate_limit_records(client: TestClient) -> None:
         assert db_session.get(LoginRateLimit, "d" * 64) is not None
         assert db_session.get(ApiRateLimit, "org:old:jobs") is None
         assert db_session.get(ApiRateLimit, "org:new:jobs") is not None
+
+        second_counts = purge_expired_auth_and_rate_limit_records(
+            db_session,
+            now=now,
+            rate_limit_retention_hours=24,
+        )
+        assert second_counts == {
+            "console_sessions_deleted": 0,
+            "login_rate_limits_deleted": 0,
+            "api_rate_limits_deleted": 0,
+        }
+
+
+@pytest.mark.parametrize("bad_hours", [0, -1, 8761])
+def test_purge_rejects_invalid_retention_hours(client: TestClient, bad_hours: int) -> None:
+    """Invalid rate_limit_retention_hours must fail closed without deleting rows."""
+    session_factory = client.app.state.session_factory  # type: ignore[attr-defined]
+    with session_factory() as db_session:
+        with pytest.raises(ValueError, match="rate_limit_retention_hours"):
+            purge_expired_auth_and_rate_limit_records(
+                db_session,
+                rate_limit_retention_hours=bad_hours,
+            )

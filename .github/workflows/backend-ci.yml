@@ -105,12 +105,14 @@ jobs:
           test "$(docker run --rm --entrypoint id aegis-backend:ci -u)" != "0"
           test "$(docker run --rm --entrypoint id aegis-frontend:ci -u)" != "0"
 
-      - name: Scan backend container image with Trivy (HIGH/CRITICAL report)
+      - name: Scan backend container image with Trivy (pinned version, archive input, report-only)
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
-            ghcr.io/aquasecurity/trivy:latest image \
-            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
-            aegis-backend:ci
+          docker save -o /tmp/aegis-backend-ci.tar aegis-backend:ci
+          trap 'rm -f /tmp/aegis-backend-ci.tar' EXIT
+          docker run --rm -v /tmp/aegis-backend-ci.tar:/scan/image.tar:ro \
+            ghcr.io/aquasecurity/trivy:0.59.1 image \
+            --input /scan/image.tar \
+            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0
 
       - name: Container startup, health checks, and PostgreSQL backup/restore drill
         run: |

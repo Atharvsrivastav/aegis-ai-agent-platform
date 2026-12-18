@@ -76,7 +76,7 @@ jobs:
         run: uv run --no-sync mypy app tests
 
       - name: Run dependency vulnerability audit (pip-audit)
-        run: uvx pip-audit --strict --progress-spinner off || true
+        run: uvx pip-audit --strict --progress-spinner off
 
       - name: Run unit tests
         run: uv run --no-sync pytest -v -m "not postgres"

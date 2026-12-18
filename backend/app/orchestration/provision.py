@@ -215,7 +215,12 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
         ).all()
     }
 
-    allowed_memberships = {"aegis_queue"} if role_kind == "queue" else set()
+    if role_kind == "queue":
+        allowed_memberships = {"aegis_queue"}
+    elif role_kind == "api":
+        allowed_memberships = {"aegis_app"}
+    else:
+        allowed_memberships = set()
     unexpected = memberships - allowed_memberships
     if unexpected:
         raise UnsafePostgresRoleError(
@@ -269,6 +274,28 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
             raise UnsafePostgresRoleError(
                 f"Existing queue role '{ident}' has EXECUTE privilege on reaper recovery."
             )
+    elif role_kind == "api":
+        api_fn_rows = db.execute(
+            text(
+                "SELECT p.oid::regprocedure::text "
+                "FROM pg_proc p "
+                "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                "WHERE ns.nspname = 'public' "
+                "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
+                "       OR p.proname = '_aegis_resolve_active_worker') "
+                "ORDER BY 1"
+            )
+        ).all()
+        for (fn_sig,) in api_fn_rows:
+            if bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
+                    {"rname": ident, "fn": str(fn_sig)},
+                )
+            ):
+                raise UnsafePostgresRoleError(
+                    f"Existing api role '{ident}' has EXECUTE privilege on {fn_sig}."
+                )
     elif role_kind == "execution":
         for tbl_short in (
             "execution_jobs",
@@ -332,7 +359,7 @@ def _ensure_pg_role(
     ident = _validate_pg_identifier(db_role)
     if "'" in password or "\\" in password or "\x00" in password or not password:
         raise ValueError("Invalid role password.")
-    if role_kind not in {"queue", "execution"}:
+    if role_kind not in {"queue", "execution", "api"}:
         raise ValueError(f"Unsupported role_kind '{role_kind}'.")
 
     q_ident = _quote_pg_ident(ident)
@@ -353,6 +380,8 @@ def _ensure_pg_role(
 
     if role_kind == "queue":
         db.execute(text(f"GRANT aegis_queue TO {q_ident}"))
+    elif role_kind == "api":
+        db.execute(text(f"GRANT aegis_app TO {q_ident}"))
     else:
         db.execute(text(f"REVOKE ALL ON public.execution_jobs FROM {q_ident}"))
         for table_name in _EXEC_DOMAIN_RW_TABLES:
@@ -1116,34 +1145,71 @@ def revoke_worker_org_scope(
     db.commit()
 
 
+def provision_api_identity(
+    db: Session,
+    *,
+    db_role: str = "aegis_api",
+    password: str,
+) -> str:
+    """Create or validate a least-privilege NOBYPASSRLS login role in aegis_app for API."""
+    ident = _validate_pg_identifier(db_role)
+    _ensure_pg_role(db, db_role=ident, password=password, role_kind="api")
+    db.commit()
+    return ident
+
+
 def main() -> None:
-    """CLI entrypoint for worker identity provisioning."""
-    parser = argparse.ArgumentParser(description="Provision AEGIS worker database identity.")
-    parser.add_argument("--worker-name", required=True)
-    parser.add_argument("--queue-role", required=True)
-    parser.add_argument("--exec-role", required=True)
+    """CLI entrypoint for worker and API database identity provisioning."""
+    parser = argparse.ArgumentParser(
+        description="Provision AEGIS worker and/or API database identities."
+    )
+    parser.add_argument("--worker-name", default=None)
+    parser.add_argument("--queue-role", default=None)
+    parser.add_argument("--exec-role", default=None)
     parser.add_argument("--org-id", action="append", default=[], dest="org_ids")
     parser.add_argument("--queue-password", default=None)
     parser.add_argument("--exec-password", default=None)
     parser.add_argument("--create-pg-roles", action="store_true")
+    parser.add_argument("--api-role", default=None)
+    parser.add_argument("--api-password", default=None)
     args = parser.parse_args()
+
+    if args.api_role is None and (
+        args.worker_name is None or args.queue_role is None or args.exec_role is None
+    ):
+        parser.error(
+            "Provide --api-role (with --api-password) and/or "
+            "--worker-name, --queue-role, and --exec-role."
+        )
 
     settings = get_settings()
     engine = create_db_engine(settings)
     factory = create_session_factory(engine)
     try:
         with factory() as db:
-            worker = provision_worker_identity(
-                db,
-                worker_name=args.worker_name,
-                queue_db_role=args.queue_role,
-                exec_db_role=args.exec_role,
-                organization_ids=[uuid.UUID(oid) for oid in args.org_ids],
-                queue_password=args.queue_password,
-                exec_password=args.exec_password,
-                create_pg_roles=args.create_pg_roles,
-            )
-            print(f"Provisioned worker '{worker.name}' (id={worker.id}, status={worker.status}).")
+            if args.api_role is not None:
+                if not args.api_password:
+                    parser.error("--api-password is required when --api-role is set.")
+                api_ident = provision_api_identity(
+                    db,
+                    db_role=args.api_role,
+                    password=args.api_password,
+                )
+                print(f"Provisioned API role '{api_ident}' (NOBYPASSRLS, IN ROLE aegis_app).")
+            if args.worker_name is not None:
+                worker = provision_worker_identity(
+                    db,
+                    worker_name=args.worker_name,
+                    queue_db_role=args.queue_role,
+                    exec_db_role=args.exec_role,
+                    organization_ids=[uuid.UUID(oid) for oid in args.org_ids],
+                    queue_password=args.queue_password,
+                    exec_password=args.exec_password,
+                    create_pg_roles=args.create_pg_roles,
+                )
+                print(
+                    f"Provisioned worker '{worker.name}' (id={worker.id}, status={worker.status})."
+                )
     finally:
         engine.dispose()
 

@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
+from app.core.logging import redact_sensitive_data
 from app.models.agent import AgentRun
 from app.models.observability import ExecutionSpan, ExecutionTrace
 from app.runtime.executor import AgentExecutor
@@ -44,11 +45,15 @@ async def execute_agent_run(
     agent = get_agent(db, payload.agent_id, organization_id=organization_id)
     config = AgentConfiguration.model_validate(agent.configuration)
 
+    raw_input = payload.input.model_dump(mode="json")
+    persisted_input = (
+        redact_sensitive_data(raw_input) if settings.redact_persisted_secrets else raw_input
+    )
     run = AgentRun(
         organization_id=organization_id,
         agent_id=agent.id,
         status="pending",
-        input=payload.input.model_dump(mode="json"),
+        input=persisted_input,
     )
     db.add(run)
     db.commit()
@@ -122,9 +127,19 @@ async def execute_agent_run(
             cost_meta["cost_available"] = cost_breakdown.total_estimated_cost is not None
 
     with tracer.span("database_persistence"):
+        raw_output = result.output.model_dump(mode="json") if result.output else None
+        raw_error = result.error.model_dump(mode="json") if result.error else None
         run.status = result.status
-        run.output = result.output.model_dump(mode="json") if result.output else None
-        run.error = result.error.model_dump(mode="json") if result.error else None
+        run.output = (
+            redact_sensitive_data(raw_output)
+            if settings.redact_persisted_secrets and raw_output is not None
+            else raw_output
+        )
+        run.error = (
+            redact_sensitive_data(raw_error)
+            if settings.redact_persisted_secrets and raw_error is not None
+            else raw_error
+        )
         run.token_usage = (
             result.token_usage.model_dump(mode="json") if result.token_usage else None
         )

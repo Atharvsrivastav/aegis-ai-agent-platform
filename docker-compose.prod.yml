@@ -32,10 +32,16 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    command: ["alembic", "upgrade", "head"]
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && python -m app.orchestration.provision --api-role "$$AEGIS_API_DB_USER" --api-password "$$AEGIS_API_DB_PASSWORD"
     environment:
       ENVIRONMENT: production
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      AEGIS_API_DB_USER: ${AEGIS_API_DB_USER:-aegis_api}
+      AEGIS_API_DB_PASSWORD: ${AEGIS_API_DB_PASSWORD:?AEGIS_API_DB_PASSWORD must be set}
       API_KEY: ${API_KEY:?API_KEY must be set}
     networks:
       - aegis_internal
@@ -52,7 +58,7 @@ services:
     environment:
       ENVIRONMENT: production
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      DATABASE_URL: postgresql+psycopg://${AEGIS_API_DB_USER:-aegis_api}:${AEGIS_API_DB_PASSWORD:?AEGIS_API_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-20}
       API_KEY: ${API_KEY:?API_KEY must be set}
@@ -84,7 +90,7 @@ services:
     environment:
       ENVIRONMENT: production
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
+      DATABASE_URL: postgresql+psycopg://${AEGIS_API_DB_USER:-aegis_api}:${AEGIS_API_DB_PASSWORD:?AEGIS_API_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
       WORKER_ID: ${WORKER_ID:-}
       WORKER_QUEUE_DATABASE_URL: ${WORKER_QUEUE_DATABASE_URL:-}
       WORKER_EXEC_DATABASE_URL: ${WORKER_EXEC_DATABASE_URL:-}

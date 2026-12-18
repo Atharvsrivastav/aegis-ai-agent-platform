@@ -22,8 +22,26 @@ def require_api_key(
             detail="API authentication is not configured.",
         )
 
-    expected_key = settings.api_key.get_secret_value()
-    if provided_key is None or not secrets.compare_digest(provided_key, expected_key):
+    if provided_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing API key.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+    provided_bytes = provided_key.encode("utf-8")
+    expected_bytes = settings.api_key.get_secret_value().encode("utf-8")
+    previous_bytes = (
+        settings.api_key_previous.get_secret_value().encode("utf-8")
+        if settings.api_key_previous is not None
+        else b""
+    )
+
+    matches_current = secrets.compare_digest(provided_bytes, expected_bytes)
+    matches_previous = bool(previous_bytes) and secrets.compare_digest(
+        provided_bytes, previous_bytes
+    )
+    if not (matches_current or matches_previous):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",

@@ -143,10 +143,12 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0016_postgres_rls_and_queue"
+            assert version == "0017_rls_default_deny_api_role"
         finally:
             engine.dispose()
 
+        command.downgrade(cfg, "0016_postgres_rls_and_queue")
+        command.upgrade(cfg, "head")
         command.downgrade(cfg, "0015_worker_identity_leases")
         command.upgrade(cfg, "head")
         command.downgrade(cfg, "base")
@@ -2194,7 +2196,7 @@ def test_postgres_isolated_audit_session_rls_simulation_and_pool_cleanup(
             conn.execute(
                 text(
                     f"CREATE ROLE {role_name} LOGIN PASSWORD '{role_pw}' "
-                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS IN ROLE aegis_app"
                 )
             )
             conn.execute(
@@ -6063,6 +6065,191 @@ def test_postgres_m8_2b_force_rls_and_context_isolation() -> None:
                     with admin_engine.begin() as conn:
                         conn.execute(text(stmt), {"wn": w_name})
             for rn in (r_app_login, r_wq, r_we):
+                for _attempt in range(3):
+                    try:
+                        with admin_engine.begin() as conn:
+                            exists = conn.execute(
+                                text("SELECT 1 FROM pg_roles WHERE rolname = :rn"),
+                                {"rn": rn},
+                            ).scalar()
+                            if exists:
+                                conn.execute(text(f"DROP OWNED BY {rn}"))
+                                conn.execute(text(f"DROP ROLE IF EXISTS {rn}"))
+                        break
+                    except SaInternalError:
+                        continue
+        finally:
+            admin_engine.dispose()
+            get_settings.cache_clear()
+
+
+def test_postgres_m8_2b_default_deny_and_api_identity_remediation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify default-deny _aegis_rls_org_allowed, provision_api_identity, and prod role guard."""
+    from contextlib import suppress
+
+    from sqlalchemy import Engine, create_engine
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import InternalError as SaInternalError
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.db.session import create_session_factory, verify_runtime_db_role_least_privilege
+    from app.models.agent import AgentDefinition
+    from app.models.identity import Organization
+    from app.orchestration.provision import provision_api_identity
+
+    assert POSTGRES_URL is not None
+    admin_settings = Settings(environment="test", database_url=POSTGRES_URL, api_key="pg-int-key")
+    admin_engine = create_db_engine(admin_settings)
+    admin_factory = create_session_factory(admin_engine)
+
+    suffix = uuid.uuid4().hex[:8]
+    r_api = f"aegis_rem_api_{suffix}"
+    r_unreg = f"aegis_rem_unreg_{suffix}"
+    pw = "RemApiPass!123"
+    org_id: uuid.UUID | None = None
+    ag_id = uuid.uuid4()
+    engines: list[Engine] = []
+
+    def _dsn(user: str) -> str:
+        return (
+            make_url(POSTGRES_URL)
+            .set(username=user, password=pw)
+            .render_as_string(hide_password=False)
+        )
+
+    try:
+        with admin_factory() as db:
+            org = Organization(name="Rem Org", slug=f"rem-org-{suffix}", status="active")
+            db.add(org)
+            db.flush()
+            org_id = org.id
+            db.add(
+                AgentDefinition(
+                    id=ag_id,
+                    organization_id=org_id,
+                    name=f"rem-ag-{suffix}",
+                    description="rem",
+                    model_provider="test",
+                    model_name="deterministic-test",
+                    system_prompt="hi",
+                    configuration={},
+                )
+            )
+            db.commit()
+
+            provision_api_identity(db, db_role=r_api, password=pw)
+            # Idempotent re-provisioning / rotation of existing valid API role
+            provision_api_identity(db, db_role=r_api, password=pw)
+
+            db.execute(
+                text(
+                    f"CREATE ROLE {r_unreg} LOGIN PASSWORD '{pw}' "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                )
+            )
+            db.execute(text(f"GRANT SELECT ON public.agent_definitions TO {r_unreg}"))
+            db.execute(
+                text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(uuid) TO {r_unreg}")
+            )
+            db.commit()
+
+        api_dsn = _dsn(r_api)
+        unreg_dsn = _dsn(r_unreg)
+        api_eng = create_engine(api_dsn, pool_size=1, max_overflow=0)
+        unreg_eng = create_engine(unreg_dsn, pool_size=1, max_overflow=0)
+        engines.extend([api_eng, unreg_eng])
+
+        # 1. Unregistered NOBYPASSRLS role is denied by _aegis_rls_org_allowed despite matching GUC
+        with unreg_eng.begin() as conn:
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_id)},
+            )
+            assert (
+                conn.scalar(
+                    text("SELECT public._aegis_rls_org_allowed(:oid)"),
+                    {"oid": org_id},
+                )
+                is False
+            )
+            assert (
+                conn.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ag_id},
+                )
+                == 0
+            )
+
+        # 2. verify_runtime_db_role_least_privilege enforces NOBYPASSRLS + aegis_app in production
+        prod_api_settings = Settings(
+            environment="production",
+            database_url=api_dsn,
+            migration_database_url=POSTGRES_URL,
+            api_key="prod-key",
+        )
+        verify_runtime_db_role_least_privilege(api_eng, prod_api_settings)
+        staging_api_settings = prod_api_settings.model_copy(update={"environment": "staging"})
+        verify_runtime_db_role_least_privilege(api_eng, staging_api_settings)
+
+        prod_admin_settings = Settings(
+            environment="production",
+            database_url=POSTGRES_URL,
+            api_key="prod-key",
+        )
+        with pytest.raises(RuntimeError, match="SUPERUSER or BYPASSRLS"):
+            verify_runtime_db_role_least_privilege(admin_engine, prod_admin_settings)
+
+        with pytest.raises(RuntimeError, match="member of aegis_app"):
+            verify_runtime_db_role_least_privilege(unreg_eng, prod_api_settings)
+
+        # 3. API role enforces FORCE RLS and blocks audit mutation
+        with api_eng.begin() as conn:
+            assert (
+                conn.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ag_id},
+                )
+                == 0
+            )
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :v, true)"),
+                {"v": str(org_id)},
+            )
+            assert (
+                conn.scalar(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": ag_id},
+                )
+                == 1
+            )
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("DELETE FROM public.security_audit_logs"))
+        with api_eng.begin() as conn:
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("UPDATE public.security_audit_logs SET event_type = 'x'"))
+
+        # 4. Verify MIGRATION_DATABASE_URL separation
+        monkeypatch.setenv("DATABASE_URL", api_dsn)
+        monkeypatch.setenv("MIGRATION_DATABASE_URL", POSTGRES_URL)
+        get_settings.cache_clear()
+        resolved = get_settings()
+        assert (resolved.migration_database_url or resolved.database_url) == POSTGRES_URL
+        assert resolved.database_url == api_dsn
+    finally:
+        for eng in engines:
+            eng.dispose()
+        try:
+            if org_id is not None:
+                for stmt in (
+                    "DELETE FROM agent_definitions WHERE organization_id = :oid",
+                    "DELETE FROM organizations WHERE id = :oid",
+                ):
+                    with suppress(Exception):
+                        with admin_engine.begin() as conn:
+                            conn.execute(text(stmt), {"oid": org_id})
+            for rn in (r_api, r_unreg):
                 for _attempt in range(3):
                     try:
                         with admin_engine.begin() as conn:

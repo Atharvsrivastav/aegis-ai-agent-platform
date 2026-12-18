@@ -31,6 +31,7 @@ class Settings(BaseSettings):
         default=_DEFAULT_DEV_DATABASE_URL,
         min_length=1,
     )
+    migration_database_url: str | None = Field(default=None, min_length=1)
     db_pool_size: int = Field(default=5, ge=1, le=100)
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_connect_timeout: int = Field(default=5, ge=1, le=60)
@@ -38,6 +39,18 @@ class Settings(BaseSettings):
 
     # API authentication (environment-only, fail-closed when unset)
     api_key: SecretStr | None = None
+    api_key_previous: SecretStr | None = None
+
+    # Public registration & output secret redaction (M8.3)
+    allow_public_registration: bool | None = None
+    redact_persisted_secrets: bool = True
+
+    @property
+    def is_public_registration_allowed(self) -> bool:
+        """Default public registration to False in staging/production unless explicitly set."""
+        if self.allow_public_registration is not None:
+            return self.allow_public_registration
+        return self.environment in {"development", "test"}
 
     # LLM provider credentials (environment-only, never stored in DB)
     openai_api_key: SecretStr | None = None
@@ -87,7 +100,7 @@ class Settings(BaseSettings):
                     "DATABASE_URL must be explicitly configured for staging and "
                     "production environments."
                 )
-            if self.api_key is None or not self.api_key.get_secret_value():
+            if self.api_key is None or not self.api_key.get_secret_value().strip():
                 raise ValueError(
                     "API_KEY must be explicitly configured for staging and "
                     "production environments."

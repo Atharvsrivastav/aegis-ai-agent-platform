@@ -1,5 +1,8 @@
 name: Frontend CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main, master]
@@ -59,6 +62,9 @@ jobs:
 
       - name: Run Vitest unit & security tests
         run: npm test
+
+      - name: Run npm dependency audit gate (high/critical with validated exceptions)
+        run: node scripts/check-npm-audit.mjs
 
       - name: Run Next.js production build
         run: npm run build

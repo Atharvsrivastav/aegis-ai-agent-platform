@@ -78,6 +78,42 @@ def get_db(request: Request) -> Iterator[Session]:
         session.close()
 
 
+def verify_runtime_db_role_least_privilege(engine: Engine, settings: Settings) -> None:
+    """Fail closed in staging/production if API connects as a superuser or BYPASSRLS role."""
+    if settings.environment not in {"staging", "production"}:
+        return
+    if engine.dialect.name != "postgresql":
+        return
+
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT current_user, r.rolsuper, r.rolbypassrls, "
+                "pg_has_role(current_user, 'aegis_app', 'MEMBER'), "
+                "pg_has_role(current_user, 'aegis_queue', 'MEMBER'), "
+                "pg_has_role(current_user, 'aegis_reaper', 'MEMBER') "
+                "FROM pg_roles r WHERE r.rolname = current_user"
+            )
+        ).one()
+
+    role_name, is_super, has_bypass, is_app, is_queue, is_reaper = row
+    if is_super or has_bypass:
+        raise RuntimeError(
+            f"Unsafe runtime database role '{role_name}' in {settings.environment}: "
+            "API must not connect as a SUPERUSER or BYPASSRLS role."
+        )
+    if is_queue or is_reaper:
+        raise RuntimeError(
+            f"Unsafe runtime database role '{role_name}' in {settings.environment}: "
+            "API must not connect with queue or reaper role privileges."
+        )
+    if not is_app:
+        raise RuntimeError(
+            f"Unsafe runtime database role '{role_name}' in {settings.environment}: "
+            "API role must be a member of aegis_app."
+        )
+
+
 def check_database_connection(engine: Engine) -> bool:
     """Verify database connectivity by executing a lightweight SELECT 1 query."""
     try:

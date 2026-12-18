@@ -1,0 +1,83 @@
+{
+  "project": "AEGIS",
+  "full_name": "AI Agent Reliability, Security & Observability Platform",
+  "repository": "Atharvsrivastav/aegis-ai-agent-platform",
+  "main_sha": "b8006b0cbe5d3a257dfa7097da4d1c2e60c60cea",
+  "current_branch": "feature/m8-2a-worker-identity",
+  "latest_pr_head": "78c1ed6143a01886966f92847de7c98dac7caff2",
+  "alembic_head": "0015_worker_identity_leases",
+  "open_prs": [
+    {
+      "number": 19,
+      "title": "M8.2A: Secure Worker Identity & Queue Authorization",
+      "branch": "feature/m8-2a-worker-identity",
+      "base": "main",
+      "head_sha": "78c1ed6143a01886966f92847de7c98dac7caff2",
+      "state": "OPEN",
+      "url": "https://github.com/Atharvsrivastav/aegis-ai-agent-platform/pull/19"
+    }
+  ],
+  "completed_milestones": [
+    "M0",
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M4.1",
+    "M5",
+    "M5.1",
+    "M5.2",
+    "M6",
+    "M6.1",
+    "M7",
+    "M7.1",
+    "M7.2",
+    "M7.3",
+    "M7.3.1",
+    "M7.4",
+    "M7.5",
+    "M8-Phase-0",
+    "M8.1"
+  ],
+  "current_milestone": "M8.2A",
+  "active_tasks": [
+    "Await user merge approval for PR #19 (M8.2A verified and reviewed)"
+  ],
+  "blocked_tasks": [
+    {
+      "task": "M8.2B PostgreSQL FORCE RLS & Database-Level Tenant Isolation",
+      "blocked_by": "PR #19 merge approval"
+    }
+  ],
+  "security_findings": {
+    "m8_2a_audit_verdict": "PASS",
+    "m8_2a_non_blocking_observations": [
+      "OBS-M82A-01: _ensure_pg_role password interpolation rejects quote/NUL but not ':word' bind syntax or backslash under non-default standard_conforming_strings=off",
+      "OBS-M82A-02: _validate_existing_pg_role checks 3 tables for queue and 2 functions for execution (mitigated by membership & PUBLIC function revocations)",
+      "OBS-M82A-03: _find_pg_role_ownership omits standalone pg_class relkind='c' and pg_database.datdba (mitigated by NOCREATEDB and no schema CREATE)"
+    ],
+    "deferred_to_m8_2b": [
+      "AEGIS-SEC-01: 12-table FORCE ROW LEVEL SECURITY and DB-enforced security_audit_logs immutability (0016)"
+    ],
+    "deferred_to_m8_3": [
+      "AEGIS-SEC-04: ALLOW_PUBLIC_REGISTRATION policy",
+      "AEGIS-SEC-05: Legacy /api/v1/console-auth removal",
+      "AEGIS-SEC-06: HTTP security headers / CSP",
+      "AEGIS-SEC-07: API key rotation (API_KEY_PREVIOUS)",
+      "AEGIS-SEC-09: Output secret redaction",
+      "AEGIS-SEC-10..14: CI scanning & hygiene"
+    ]
+  },
+  "ci_runs": {
+    "head_sha": "78c1ed6143a01886966f92847de7c98dac7caff2",
+    "backend_ci_run_id": 50157492764,
+    "backend_ci_conclusion": "success",
+    "frontend_ci_run_id": 50157492522,
+    "frontend_ci_conclusion": "success",
+    "postgres_16_tests": "31 passed, 92 deselected, 0 skipped",
+    "backend_unit_tests": "92 passed, 31 deselected"
+  },
+  "pending_approvals": [
+    "Merge PR #19 (feature/m8-2a-worker-identity -> main) before starting M8.2B"
+  ]
+}

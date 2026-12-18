@@ -15,7 +15,7 @@ from app.models.evaluation import EvaluationDataset, EvaluationRun
 from app.models.identity import Organization
 from app.models.observability import ExecutionTrace
 from app.orchestration.models import ExecutionJob
-from app.orchestration.queue import update_job_result_reference
+from app.orchestration.queue import get_job_lease_token, update_job_result_reference
 from app.orchestration.retry import classify_runtime_error_category
 from app.orchestration.schemas import (
     AgentExecutionJobPayload,
@@ -100,12 +100,26 @@ async def handle_agent_execution(
             pass
 
     def _on_agent_run_created(run_id: uuid.UUID) -> None:
-        update_job_result_reference(
-            db,
-            job_id=job.id,
-            worker_id=job.worker_id,
-            result_reference={"agent_run_id": str(run_id)},
-        )
+        q_factory = getattr(job, "_queue_session_factory", None)
+        lease_token = get_job_lease_token(job)
+        if q_factory is not None:
+            with q_factory() as q_db:
+                update_job_result_reference(
+                    q_db,
+                    job_id=job.id,
+                    worker_id=job.worker_id,
+                    lease_token=lease_token,
+                    use_db_principal=True,
+                    result_reference={"agent_run_id": str(run_id)},
+                )
+        else:
+            update_job_result_reference(
+                db,
+                job_id=job.id,
+                worker_id=job.worker_id,
+                lease_token=lease_token,
+                result_reference={"agent_run_id": str(run_id)},
+            )
 
     try:
         parsed = AgentExecutionJobPayload.model_validate(job.payload)
@@ -204,12 +218,26 @@ async def handle_evaluation_execution(
             )
 
     def _on_eval_run_created(eval_run_id: uuid.UUID) -> None:
-        update_job_result_reference(
-            db,
-            job_id=job.id,
-            worker_id=job.worker_id,
-            result_reference={"evaluation_run_id": str(eval_run_id)},
-        )
+        q_factory = getattr(job, "_queue_session_factory", None)
+        lease_token = get_job_lease_token(job)
+        if q_factory is not None:
+            with q_factory() as q_db:
+                update_job_result_reference(
+                    q_db,
+                    job_id=job.id,
+                    worker_id=job.worker_id,
+                    lease_token=lease_token,
+                    use_db_principal=True,
+                    result_reference={"evaluation_run_id": str(eval_run_id)},
+                )
+        else:
+            update_job_result_reference(
+                db,
+                job_id=job.id,
+                worker_id=job.worker_id,
+                lease_token=lease_token,
+                result_reference={"evaluation_run_id": str(eval_run_id)},
+            )
 
     try:
         parsed = EvaluationExecutionJobPayload.model_validate(job.payload)

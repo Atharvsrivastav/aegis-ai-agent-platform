@@ -31,6 +31,7 @@ from app.orchestration.queue import (
     claim_next_jobs,
     complete_job,
     fail_or_retry_job,
+    get_job_lease_token,
     mark_worker_stopped,
     renew_lease,
     upsert_worker_heartbeat,
@@ -78,8 +79,15 @@ class DurableWorker:
         session_factory: sessionmaker[Session],
         settings: Settings,
         config: WorkerConfig | None = None,
+        *,
+        exec_session_factory: sessionmaker[Session] | None = None,
+        reaper_session_factory: sessionmaker[Session] | None = None,
+        use_db_principal: bool = False,
     ) -> None:
         self._session_factory = session_factory
+        self._exec_session_factory = exec_session_factory or session_factory
+        self._reaper_session_factory = reaper_session_factory
+        self._use_db_principal = use_db_principal
         self._settings = settings
         self.config = config or WorkerConfig()
         self._semaphore = asyncio.Semaphore(self.config.max_concurrent_jobs)
@@ -100,16 +108,29 @@ class DurableWorker:
             >= self.config.lease_recovery_interval_seconds
         ):
             self._last_recovery_mono = now_mono
-            with self._session_factory() as rec_db:
-                recovered = recover_expired_leases(
-                    rec_db,
-                    retry_policy=self.config.retry_policy,
-                )
-                if recovered:
-                    logger.warning(
-                        "Recovered %d expired job lease(s).",
-                        len(recovered),
+            if self._reaper_session_factory is not None:
+                with self._reaper_session_factory() as rec_db:
+                    recovered = recover_expired_leases(
+                        rec_db,
+                        retry_policy=self.config.retry_policy,
+                        use_db_principal=self._use_db_principal,
                     )
+                    if recovered:
+                        logger.warning(
+                            "Recovered %d expired job lease(s).",
+                            len(recovered),
+                        )
+            elif not self._use_db_principal:
+                with self._session_factory() as rec_db:
+                    recovered = recover_expired_leases(
+                        rec_db,
+                        retry_policy=self.config.retry_policy,
+                    )
+                    if recovered:
+                        logger.warning(
+                            "Recovered %d expired job lease(s).",
+                            len(recovered),
+                        )
 
         if self._shutdown_event.is_set():
             return 0
@@ -121,6 +142,7 @@ class DurableWorker:
                 active_jobs=len(self._active_tasks),
                 max_concurrent_jobs=self.config.max_concurrent_jobs,
                 status="running",
+                use_db_principal=self._use_db_principal,
             )
 
         available = self.config.max_concurrent_jobs - len(self._active_tasks)
@@ -134,6 +156,7 @@ class DurableWorker:
                 limit=available,
                 lease_duration_seconds=self.config.lease_duration_seconds,
                 max_concurrent_jobs_per_org=self.config.max_concurrent_jobs_per_org,
+                use_db_principal=self._use_db_principal,
             )
 
         for job in claimed:
@@ -150,6 +173,7 @@ class DurableWorker:
     async def _heartbeat_loop(
         self,
         job_id: uuid.UUID,
+        lease_token: str | None,
         target_task: asyncio.Task[HandlerOutcome],
         cancel_flag: dict[str, bool],
     ) -> None:
@@ -164,6 +188,8 @@ class DurableWorker:
                     job_id=job_id,
                     worker_id=self.config.worker_id,
                     lease_duration_seconds=self.config.lease_duration_seconds,
+                    lease_token=lease_token,
+                    use_db_principal=self._use_db_principal,
                 )
             if not lease_valid:
                 logger.warning(
@@ -196,6 +222,9 @@ class DurableWorker:
             worker_id_var.reset(w_tok)
 
     async def _execute_claimed_job_inner(self, job: ExecutionJob) -> None:
+        lease_token = get_job_lease_token(job)
+        if self._use_db_principal:
+            job._queue_session_factory = self._session_factory  # type: ignore[attr-defined]
         async with self._semaphore:
             handler = get_registered_handler(job.job_type)
             if handler is None:
@@ -207,16 +236,20 @@ class DurableWorker:
                         error_category="permanent_failure",
                         error_message=f"Unsupported job_type '{job.job_type}'.",
                         retry_policy=self.config.retry_policy,
+                        lease_token=lease_token,
+                        use_db_principal=self._use_db_principal,
+                        attempts=job.attempts,
+                        max_attempts=job.max_attempts,
                     )
                 return
 
             cancel_flag = {"cancelled": False, "lease_lost": False}
-            with self._session_factory() as exec_db:
+            with self._exec_session_factory() as exec_db:
                 handler_task = asyncio.create_task(
                     handler(exec_db, self._settings, job)
                 )
                 hb_task = asyncio.create_task(
-                    self._heartbeat_loop(job.id, handler_task, cancel_flag)
+                    self._heartbeat_loop(job.id, lease_token, handler_task, cancel_flag)
                 )
                 try:
                     outcome = await handler_task
@@ -229,6 +262,8 @@ class DurableWorker:
                                 cancel_db,
                                 job_id=job.id,
                                 worker_id=self.config.worker_id,
+                                lease_token=lease_token,
+                                use_db_principal=self._use_db_principal,
                             )
                             return
                         # Worker shutdown interrupted execution before completion
@@ -239,6 +274,10 @@ class DurableWorker:
                             error_category="worker_interrupted",
                             error_message="Worker shutdown interrupted active job.",
                             retry_policy=self.config.retry_policy,
+                            lease_token=lease_token,
+                            use_db_principal=self._use_db_principal,
+                            attempts=job.attempts,
+                            max_attempts=job.max_attempts,
                         )
                         return
                 except Exception as exc:
@@ -253,6 +292,10 @@ class DurableWorker:
                                 f"Job execution failed unexpectedly ({type(exc).__name__})."
                             ),
                             retry_policy=self.config.retry_policy,
+                            lease_token=lease_token,
+                            use_db_principal=self._use_db_principal,
+                            attempts=job.attempts,
+                            max_attempts=job.max_attempts,
                         )
                     return
                 finally:
@@ -269,6 +312,8 @@ class DurableWorker:
                         finish_db,
                         job_id=job.id,
                         worker_id=self.config.worker_id,
+                        lease_token=lease_token,
+                        use_db_principal=self._use_db_principal,
                         result_reference=outcome.result_reference,
                     )
                     return
@@ -278,6 +323,8 @@ class DurableWorker:
                         finish_db,
                         job_id=job.id,
                         worker_id=self.config.worker_id,
+                        lease_token=lease_token,
+                        use_db_principal=self._use_db_principal,
                         result_reference=outcome.result_reference,
                     )
                     if saved:
@@ -302,6 +349,10 @@ class DurableWorker:
                         error_category=outcome.error_category or "permanent_failure",
                         error_message=outcome.error_message or "Job execution failed.",
                         retry_policy=self.config.retry_policy,
+                        lease_token=lease_token,
+                        use_db_principal=self._use_db_principal,
+                        attempts=job.attempts,
+                        max_attempts=job.max_attempts,
                         result_reference=outcome.result_reference,
                     )
                     logger.warning(
@@ -362,7 +413,11 @@ class DurableWorker:
                 await asyncio.gather(*still_running, return_exceptions=True)
 
         with self._session_factory() as hb_db:
-            mark_worker_stopped(hb_db, worker_id=self.config.worker_id)
+            mark_worker_stopped(
+                hb_db,
+                worker_id=self.config.worker_id,
+                use_db_principal=self._use_db_principal,
+            )
 
 
 def _install_signal_handlers(worker: DurableWorker) -> None:
@@ -380,11 +435,67 @@ def main() -> None:
     """CLI entrypoint: `uv run python -m app.orchestration.worker`."""
     settings = get_settings()
     configure_logging(settings)
-    engine = create_db_engine(settings)
-    if not check_database_connection(engine):
-        engine.dispose()
+
+    require_db_id = settings.worker_require_db_identity or settings.environment in {
+        "staging",
+        "production",
+    }
+    if require_db_id:
+        if not settings.worker_queue_database_url or not settings.worker_exec_database_url:
+            raise SystemExit(
+                "DurableWorker startup failed: WORKER_QUEUE_DATABASE_URL and "
+                "WORKER_EXEC_DATABASE_URL must be explicitly configured."
+            )
+        if (
+            settings.worker_queue_database_url == settings.database_url
+            or settings.worker_exec_database_url == settings.database_url
+            or settings.worker_queue_database_url == settings.worker_exec_database_url
+        ):
+            raise SystemExit(
+                "DurableWorker startup failed: worker queue and execution database URLs "
+                "must be distinct from DATABASE_URL and from each other."
+            )
+
+    use_db_principal = bool(settings.worker_queue_database_url)
+    queue_settings = (
+        settings.model_copy(update={"database_url": settings.worker_queue_database_url})
+        if settings.worker_queue_database_url
+        else settings
+    )
+    exec_settings = (
+        settings.model_copy(update={"database_url": settings.worker_exec_database_url})
+        if settings.worker_exec_database_url
+        else settings
+    )
+    queue_engine = create_db_engine(queue_settings)
+    exec_engine = (
+        create_db_engine(exec_settings)
+        if settings.worker_exec_database_url
+        else queue_engine
+    )
+    reaper_engine = (
+        create_db_engine(
+            settings.model_copy(update={"database_url": settings.reaper_database_url})
+        )
+        if settings.reaper_database_url
+        else None
+    )
+
+    if not check_database_connection(queue_engine) or not check_database_connection(exec_engine):
+        queue_engine.dispose()
+        if exec_engine is not queue_engine:
+            exec_engine.dispose()
+        if reaper_engine is not None:
+            reaper_engine.dispose()
         raise SystemExit("DurableWorker startup failed: PostgreSQL database is unreachable.")
-    session_factory = create_session_factory(engine)
+
+    queue_factory = create_session_factory(queue_engine)
+    exec_factory = (
+        create_session_factory(exec_engine) if exec_engine is not queue_engine else queue_factory
+    )
+    reaper_factory = (
+        create_session_factory(reaper_engine) if reaper_engine is not None else None
+    )
     config = WorkerConfig(
         worker_id=settings.worker_id or _default_worker_id(),
         poll_interval_seconds=settings.worker_poll_interval_seconds,
@@ -398,12 +509,23 @@ def main() -> None:
             max_delay_seconds=settings.job_retry_max_delay_seconds,
         ),
     )
-    worker = DurableWorker(session_factory, settings, config=config)
+    worker = DurableWorker(
+        queue_factory,
+        settings,
+        config=config,
+        exec_session_factory=exec_factory,
+        reaper_session_factory=reaper_factory,
+        use_db_principal=use_db_principal,
+    )
     _install_signal_handlers(worker)
     try:
         asyncio.run(worker.run())
     finally:
-        engine.dispose()
+        queue_engine.dispose()
+        if exec_engine is not queue_engine:
+            exec_engine.dispose()
+        if reaper_engine is not None:
+            reaper_engine.dispose()
 
 
 if __name__ == "__main__":

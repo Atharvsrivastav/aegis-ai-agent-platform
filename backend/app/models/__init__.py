@@ -13,6 +13,12 @@ from app.models.identity import Organization, OrganizationMembership, User
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
 from app.models.rate_limit import ApiRateLimit
 from app.models.tool import ToolAuditLog, ToolPolicy
+from app.orchestration.identity_models import (
+    TenantDbPrincipal,
+    Worker,
+    WorkerOrganizationScope,
+    WorkerPrincipal,
+)
 from app.orchestration.models import ExecutionJob, WorkerHeartbeat
 
 __all__ = [
@@ -32,8 +38,12 @@ __all__ = [
     "Organization",
     "OrganizationMembership",
     "SecurityAuditLog",
+    "TenantDbPrincipal",
     "ToolAuditLog",
     "ToolPolicy",
     "User",
+    "Worker",
     "WorkerHeartbeat",
+    "WorkerOrganizationScope",
+    "WorkerPrincipal",
 ]

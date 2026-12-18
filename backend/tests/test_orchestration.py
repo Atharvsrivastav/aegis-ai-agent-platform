@@ -17,6 +17,7 @@ from app.orchestration.queue import (
     complete_job,
     enqueue_job,
     fail_or_retry_job,
+    get_job_lease_token,
     renew_lease,
 )
 from app.orchestration.recovery import recover_expired_leases
@@ -200,8 +201,14 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
         assert complete_job(db, job_id=high.id, worker_id="w-stale", now=now) is False
 
         # Owning worker renews lease
+        tok1 = get_job_lease_token(claimed1[0])
         ok_own, cancel_req = renew_lease(
-            db, job_id=high.id, worker_id="w-1", lease_duration_seconds=30, now=now
+            db,
+            job_id=high.id,
+            worker_id="w-1",
+            lease_duration_seconds=30,
+            lease_token=tok1,
+            now=now,
         )
         assert ok_own is True
         assert cancel_req is False
@@ -220,13 +227,17 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
         assert recovered[0].last_error_category == "worker_interrupted"
 
         # Stale worker w-1 cannot complete recovered job
-        assert complete_job(db, job_id=high.id, worker_id="w-1", now=later) is False
+        assert (
+            complete_job(db, job_id=high.id, worker_id="w-1", lease_token=tok1, now=later)
+            is False
+        )
 
         # Exhaust max_attempts on low job -> dead_letter
         claimed_low = claim_next_jobs(db, worker_id="w-2", limit=1, now=now)
         assert [j.id for j in claimed_low] == [low.id]
+        tok_low = get_job_lease_token(claimed_low[0])
         policy = RetryPolicy(base_delay_seconds=1.0, max_delay_seconds=5.0, jitter_ratio=0.0)
-        for _ in range(2):
+        for attempt_idx in range(2):
             fail_or_retry_job(
                 db,
                 job_id=low.id,
@@ -234,9 +245,13 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
                 error_category="transient_provider_error",
                 error_message="upstream 503",
                 retry_policy=policy,
-                now=now,
+                lease_token=tok_low,
+                now=now + timedelta(seconds=attempt_idx * 10),
             )
-            claim_next_jobs(db, worker_id="w-2", limit=1, now=now + timedelta(seconds=10))
+            next_claimed = claim_next_jobs(
+                db, worker_id="w-2", limit=1, now=now + timedelta(seconds=(attempt_idx + 1) * 10)
+            )
+            tok_low = get_job_lease_token(next_claimed[0])
         final_status = fail_or_retry_job(
             db,
             job_id=low.id,
@@ -244,6 +259,7 @@ def test_scheduling_priority_lease_recovery_and_dead_letter(client: TestClient) 
             error_category="transient_provider_error",
             error_message="upstream 503",
             retry_policy=policy,
+            lease_token=tok_low,
             now=now + timedelta(seconds=20),
         )
         assert final_status == "dead_letter"
@@ -304,12 +320,17 @@ def test_cancellation_immediate_cooperative_and_idempotent(client: TestClient) -
             organization_id=org_id,
             validate_resources=False,
         )
-        claim_next_jobs(db, worker_id="w-cancel", limit=1)
+        claimed_cancel = claim_next_jobs(db, worker_id="w-cancel", limit=1)
+        tok_cancel = get_job_lease_token(claimed_cancel[0])
         cancelled = request_job_cancellation(db, j.id, organization_id=org_id)
         assert cancelled.status == "running"
         assert cancelled.cancel_requested is True
         valid, cancel_req = renew_lease(
-            db, job_id=j.id, worker_id="w-cancel", lease_duration_seconds=60
+            db,
+            job_id=j.id,
+            worker_id="w-cancel",
+            lease_duration_seconds=60,
+            lease_token=tok_cancel,
         )
         assert valid is True
         assert cancel_req is True
@@ -324,8 +345,13 @@ def test_cancellation_immediate_cooperative_and_idempotent(client: TestClient) -
             organization_id=org_id,
             validate_resources=False,
         )
-        claim_next_jobs(db, worker_id="w-done", limit=1)
-        complete_job(db, job_id=j_done.id, worker_id="w-done")
+        claimed_done = claim_next_jobs(db, worker_id="w-done", limit=1)
+        complete_job(
+            db,
+            job_id=j_done.id,
+            worker_id="w-done",
+            lease_token=get_job_lease_token(claimed_done[0]),
+        )
 
     c_done = client.post(f"/api/v1/jobs/{j_done.id}/cancel")
     assert c_done.status_code == 409

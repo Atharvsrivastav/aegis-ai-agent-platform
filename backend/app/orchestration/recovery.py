@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
 
 from app.orchestration.models import ExecutionJob
@@ -16,6 +16,7 @@ def recover_expired_leases(
     retry_policy: RetryPolicy | None = None,
     now: datetime | None = None,
     limit: int = 50,
+    use_db_principal: bool = False,
 ) -> list[ExecutionJob]:
     """Detect running jobs with expired leases and transition them safely.
 
@@ -24,6 +25,25 @@ def recover_expired_leases(
     """
     policy = retry_policy or RetryPolicy()
     ref_now = now if now is not None else datetime.now(UTC)
+
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        rows = db.execute(
+            text(
+                "SELECT job_id, resulting_status "
+                "FROM public.aegis_recover_expired_leases(:limit, :base_delay, :max_delay)"
+            ),
+            {
+                "limit": limit,
+                "base_delay": policy.base_delay_seconds,
+                "max_delay": policy.max_delay_seconds,
+            },
+        ).all()
+        db.commit()
+        return [
+            ExecutionJob(id=row.job_id, status=row.resulting_status)
+            for row in rows
+        ]
 
     expired_candidates = list(
         db.scalars(
@@ -86,6 +106,7 @@ def recover_expired_leases(
                 failed_at=failed_at,
                 cancelled_at=cancelled_at,
                 worker_id=None,
+                lease_token_hash=None,
                 lease_expires_at=None,
                 last_error_category=err_cat,
                 last_error_message=err_msg,

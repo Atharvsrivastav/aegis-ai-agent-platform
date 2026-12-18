@@ -1,10 +1,14 @@
 """PostgreSQL-backed durable job queue operations with SKIP LOCKED claiming."""
 
+import hashlib
+import hmac
+import json
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -27,6 +31,29 @@ def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _generate_lease_token() -> str:
+    """Generate a 256-bit cryptographically random opaque lease token."""
+    return secrets.token_hex(32)
+
+
+def _hash_lease_token(token: str) -> bytes:
+    """Compute SHA-256 digest of a plaintext lease token."""
+    return hashlib.sha256(token.encode("utf-8")).digest()
+
+
+def _verify_lease_token(expected_hash: bytes | None, token: str | None) -> bool:
+    """Constant-time verification of a plaintext lease token against its stored SHA-256 hash."""
+    if expected_hash is None or not token:
+        return False
+    return hmac.compare_digest(expected_hash, _hash_lease_token(token))
+
+
+def get_job_lease_token(job: ExecutionJob) -> str | None:
+    """Return the transient in-memory lease token attached to a claimed ExecutionJob."""
+    token = getattr(job, "_lease_token", None)
+    return str(token) if token is not None else None
 
 
 def enqueue_job(
@@ -140,14 +167,13 @@ def claim_next_jobs(
     lease_duration_seconds: int = 60,
     max_concurrent_jobs_per_org: int | None = None,
     now: datetime | None = None,
+    use_db_principal: bool = False,
 ) -> list[ExecutionJob]:
     """Atomically claim eligible jobs with per-org concurrency caps and fair scheduling.
 
-    When ``max_concurrent_jobs_per_org`` is set, candidate ``Organization`` rows are
-    locked in deterministic ``Organization.id`` order (``FOR UPDATE`` on PostgreSQL)
-    before re-checking active ``running`` counts and claiming per-org slots with
-    ``FOR UPDATE SKIP LOCKED``. This guarantees ``running_jobs <= max_concurrent_jobs_per_org``
-    across concurrent workers and application instances without reservation-counter leaks.
+    When ``use_db_principal=True`` on PostgreSQL, identity, organization scopes,
+    and opaque lease tokens are enforced inside ``public.aegis_claim_next_jobs(...)``
+    using ``session_user`` (ignoring caller-supplied ``worker_id``).
     """
     if limit <= 0:
         return []
@@ -156,6 +182,45 @@ def claim_next_jobs(
 
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
     is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+
+    if use_db_principal and is_pg:
+        rows = db.execute(
+            text(
+                "SELECT job_id, organization_id, job_type, status, priority, payload, "
+                "result_reference, attempts, max_attempts, scheduled_at, started_at, "
+                "heartbeat_at, lease_expires_at, worker_id, lease_token, created_at, updated_at "
+                "FROM public.aegis_claim_next_jobs(:limit, :lease_secs, :max_per_org)"
+            ),
+            {
+                "limit": limit,
+                "lease_secs": lease_duration_seconds,
+                "max_per_org": max_concurrent_jobs_per_org,
+            },
+        ).all()
+        db.commit()
+        claimed_jobs: list[ExecutionJob] = []
+        for row in rows:
+            job = ExecutionJob(
+                id=row.job_id,
+                organization_id=row.organization_id,
+                job_type=row.job_type,
+                status=row.status,
+                priority=row.priority,
+                payload=row.payload,
+                result_reference=row.result_reference,
+                attempts=row.attempts,
+                max_attempts=row.max_attempts,
+                scheduled_at=row.scheduled_at,
+                started_at=row.started_at,
+                heartbeat_at=row.heartbeat_at,
+                lease_expires_at=row.lease_expires_at,
+                worker_id=row.worker_id,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            job._lease_token = row.lease_token  # type: ignore[attr-defined]
+            claimed_jobs.append(job)
+        return claimed_jobs
 
     if max_concurrent_jobs_per_org is None:
         stmt = (
@@ -293,11 +358,15 @@ def claim_next_jobs(
             return []
 
     lease_expires = ref_now + timedelta(seconds=lease_duration_seconds)
+    issued_tokens: dict[uuid.UUID, str] = {}
     for job in selected:
         validate_job_transition(job.status, "running")
+        token = _generate_lease_token()
+        issued_tokens[job.id] = token
         job.status = "running"
         job.attempts += 1
         job.worker_id = worker_id
+        job.lease_token_hash = _hash_lease_token(token)
         if job.started_at is None:
             job.started_at = ref_now
         job.heartbeat_at = ref_now
@@ -306,6 +375,7 @@ def claim_next_jobs(
     db.commit()
     for job in selected:
         db.refresh(job)
+        job._lease_token = issued_tokens[job.id]  # type: ignore[attr-defined]
     return selected
 
 
@@ -315,13 +385,47 @@ def renew_lease(
     job_id: uuid.UUID,
     worker_id: str,
     lease_duration_seconds: int,
+    lease_token: str | None = None,
+    use_db_principal: bool = False,
     now: datetime | None = None,
 ) -> tuple[bool, bool]:
-    """Extend a running job's lease iff worker_id still owns it.
+    """Extend a running job's lease iff worker_id and lease_token still own it.
 
     Returns (lease_valid, cancel_requested).
     """
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        if not lease_token:
+            return False, False
+        row = db.execute(
+            text(
+                "SELECT lease_valid, cancel_requested "
+                "FROM public.aegis_renew_lease(:job_id, :lease_token, :lease_secs)"
+            ),
+            {
+                "job_id": job_id,
+                "lease_token": lease_token,
+                "lease_secs": lease_duration_seconds,
+            },
+        ).one()
+        db.commit()
+        return bool(row.lease_valid), bool(row.cancel_requested)
+
+    job = db.get(ExecutionJob, job_id)
+    if (
+        job is None
+        or job.status != "running"
+        or job.worker_id != worker_id
+        or job.lease_expires_at is None
+        or _ensure_utc(job.lease_expires_at) < ref_now
+    ):
+        return False, False
+    if job.lease_token_hash is not None and not _verify_lease_token(
+        job.lease_token_hash, lease_token
+    ):
+        return False, False
+
     new_expiry = ref_now + timedelta(seconds=lease_duration_seconds)
     res = db.execute(
         update(ExecutionJob)
@@ -351,11 +455,49 @@ def complete_job(
     *,
     job_id: uuid.UUID,
     worker_id: str,
+    lease_token: str | None = None,
+    use_db_principal: bool = False,
     result_reference: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Atomically mark a job succeeded iff worker_id still owns the active lease."""
+    """Atomically mark a job succeeded iff worker_id and lease_token still own it."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        if not lease_token:
+            return False
+        saved = bool(
+            db.execute(
+                text(
+                    "SELECT public.aegis_complete_job("
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb))"
+                ),
+                {
+                    "job_id": job_id,
+                    "lease_token": lease_token,
+                    "result_reference": json.dumps(result_reference)
+                    if result_reference is not None
+                    else None,
+                },
+            ).scalar_one()
+        )
+        db.commit()
+        return saved
+
+    job = db.get(ExecutionJob, job_id)
+    if (
+        job is None
+        or job.status != "running"
+        or job.worker_id != worker_id
+        or job.lease_expires_at is None
+        or _ensure_utc(job.lease_expires_at) < ref_now
+    ):
+        return False
+    if job.lease_token_hash is not None and not _verify_lease_token(
+        job.lease_token_hash, lease_token
+    ):
+        return False
+
     res = db.execute(
         update(ExecutionJob)
         .where(
@@ -367,6 +509,7 @@ def complete_job(
             status="succeeded",
             result_reference=result_reference,
             completed_at=ref_now,
+            lease_token_hash=None,
             lease_expires_at=None,
             updated_at=ref_now,
         )
@@ -381,12 +524,48 @@ def update_job_result_reference(
     job_id: uuid.UUID,
     worker_id: str | None,
     result_reference: dict[str, Any],
+    lease_token: str | None = None,
+    use_db_principal: bool = False,
     now: datetime | None = None,
 ) -> bool:
     """Persist intermediate result_reference (e.g. run ID) with ownership fencing."""
+    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        if not lease_token:
+            return False
+        saved = bool(
+            db.execute(
+                text(
+                    "SELECT public.aegis_update_job_result_reference("
+                    ":job_id, :lease_token, CAST(:result_reference AS jsonb))"
+                ),
+                {
+                    "job_id": job_id,
+                    "lease_token": lease_token,
+                    "result_reference": json.dumps(result_reference),
+                },
+            ).scalar_one()
+        )
+        db.commit()
+        return saved
+
     if worker_id is None:
         return False
-    ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    job = db.get(ExecutionJob, job_id)
+    if (
+        job is None
+        or job.status != "running"
+        or job.worker_id != worker_id
+        or job.lease_expires_at is None
+        or _ensure_utc(job.lease_expires_at) < ref_now
+    ):
+        return False
+    if job.lease_token_hash is not None and not _verify_lease_token(
+        job.lease_token_hash, lease_token
+    ):
+        return False
+
     res = db.execute(
         update(ExecutionJob)
         .where(
@@ -410,10 +589,36 @@ def upsert_worker_heartbeat(
     active_jobs: int,
     max_concurrent_jobs: int,
     status: str = "running",
+    use_db_principal: bool = False,
     now: datetime | None = None,
 ) -> WorkerHeartbeat:
     """Insert or update a DurableWorker's liveness heartbeat record."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        resolved_worker = str(
+            db.execute(
+                text(
+                    "SELECT public.aegis_upsert_worker_heartbeat("
+                    ":active_jobs, :max_concurrent, :status)"
+                ),
+                {
+                    "active_jobs": active_jobs,
+                    "max_concurrent": max_concurrent_jobs,
+                    "status": status,
+                },
+            ).scalar_one()
+        )
+        db.commit()
+        return WorkerHeartbeat(
+            worker_id=resolved_worker,
+            status=status,
+            active_jobs=active_jobs,
+            max_concurrent_jobs=max_concurrent_jobs,
+            started_at=ref_now,
+            last_heartbeat_at=ref_now,
+            updated_at=ref_now,
+        )
     hb = db.get(WorkerHeartbeat, worker_id)
     if hb is None:
         hb = WorkerHeartbeat(
@@ -441,10 +646,18 @@ def mark_worker_stopped(
     db: Session,
     *,
     worker_id: str,
+    use_db_principal: bool = False,
     now: datetime | None = None,
 ) -> None:
     """Mark a DurableWorker as stopped during graceful shutdown."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        db.execute(
+            text("SELECT public.aegis_upsert_worker_heartbeat(0, 1, 'stopped')")
+        )
+        db.commit()
+        return
     db.execute(
         update(WorkerHeartbeat)
         .where(WorkerHeartbeat.worker_id == worker_id)
@@ -488,21 +701,76 @@ def fail_or_retry_job(
     error_category: str,
     error_message: str,
     retry_policy: RetryPolicy,
+    lease_token: str | None = None,
+    use_db_principal: bool = False,
+    attempts: int | None = None,
+    max_attempts: int | None = None,
     result_reference: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> str | None:
     """Transition a running job to retrying, dead_letter, or failed with ownership fencing."""
     ref_now = _ensure_utc(now) if now is not None else datetime.now(UTC)
+    is_pg = db.bind is not None and db.bind.dialect.name == "postgresql"
+    if use_db_principal and is_pg:
+        if not lease_token:
+            return None
+        eff_attempts = attempts if attempts is not None else 1
+        eff_max_attempts = max_attempts if max_attempts is not None else 1
+        retryable = is_retryable_category(error_category)
+        if retryable and eff_attempts < eff_max_attempts:
+            delay_seconds = compute_backoff_seconds(
+                eff_attempts,
+                base_delay=retry_policy.base_delay_seconds,
+                max_delay=retry_policy.max_delay_seconds,
+                jitter_ratio=retry_policy.jitter_ratio,
+            )
+            next_status = "retrying"
+        elif retryable:
+            delay_seconds = 0.0
+            next_status = "dead_letter"
+        else:
+            delay_seconds = 0.0
+            next_status = "failed"
+
+        resulting: str | None = db.execute(
+            text(
+                "SELECT public.aegis_fail_or_retry_job("
+                ":job_id, :lease_token, :error_category, :error_message, "
+                ":next_status, :retry_delay, CAST(:result_reference AS jsonb))"
+            ),
+            {
+                "job_id": job_id,
+                "lease_token": lease_token,
+                "error_category": error_category,
+                "error_message": error_message[:2000],
+                "next_status": next_status,
+                "retry_delay": float(delay_seconds),
+                "result_reference": json.dumps(result_reference)
+                if result_reference is not None
+                else None,
+            },
+        ).scalar_one()
+        db.commit()
+        return str(resulting) if resulting is not None else None
+
     stmt = select(ExecutionJob).where(
         ExecutionJob.id == job_id,
         ExecutionJob.worker_id == worker_id,
         ExecutionJob.status == "running",
     )
-    if db.bind is not None and db.bind.dialect.name == "postgresql":
+    if is_pg:
         stmt = stmt.with_for_update()
 
     job = db.scalar(stmt)
-    if job is None:
+    if (
+        job is None
+        or job.lease_expires_at is None
+        or _ensure_utc(job.lease_expires_at) < ref_now
+    ):
+        return None
+    if job.lease_token_hash is not None and not _verify_lease_token(
+        job.lease_token_hash, lease_token
+    ):
         return None
 
     retryable = is_retryable_category(error_category)
@@ -530,6 +798,7 @@ def fail_or_retry_job(
     if result_reference is not None:
         job.result_reference = result_reference
     job.worker_id = None
+    job.lease_token_hash = None
     job.lease_expires_at = None
     db.commit()
     return job.status
@@ -624,6 +893,7 @@ def retry_job(
     job.failed_at = None
     job.completed_at = None
     job.worker_id = None
+    job.lease_token_hash = None
     job.lease_expires_at = None
     db.commit()
     db.refresh(job)

@@ -67,7 +67,7 @@ def upgrade() -> None:
         sa.CheckConstraint("cooldown_minutes >= 0", name="ck_alert_rules_cooldown_non_negative"),
         sa.CheckConstraint("min_sample_size >= 1", name="ck_alert_rules_min_sample_positive"),
     )
-    op.create_index("ix_alert_rules_org_id", "alert_rules", ["organization_id"])
+    op.create_index("ix_alert_rules_organization_id", "alert_rules", ["organization_id"])
     op.create_index("ix_alert_rules_org_active", "alert_rules", ["organization_id", "is_active"])
     op.create_index("ix_alert_rules_due", "alert_rules", ["is_active", "next_eval_at"])
 
@@ -97,7 +97,7 @@ def upgrade() -> None:
         sa.Column("last_delivery_succeeded_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("status IN ('firing', 'resolved')", name="ck_alert_events_status"),
     )
-    op.create_index("ix_alert_events_org_id", "alert_events", ["organization_id"])
+    op.create_index("ix_alert_events_organization_id", "alert_events", ["organization_id"])
     op.create_index("ix_alert_events_rule_id", "alert_events", ["rule_id"])
     op.create_index(
         "ix_alert_events_org_status", "alert_events", ["organization_id", "status", "triggered_at"]
@@ -144,7 +144,9 @@ def upgrade() -> None:
         sa.CheckConstraint("attempt_count >= 0", name="ck_webhook_deliveries_attempt_non_negative"),
         sa.UniqueConstraint("idempotency_key", name="uq_webhook_deliveries_idempotency_key"),
     )
-    op.create_index("ix_webhook_deliveries_org_id", "webhook_deliveries", ["organization_id"])
+    op.create_index(
+        "ix_webhook_deliveries_organization_id", "webhook_deliveries", ["organization_id"]
+    )
     op.create_index("ix_webhook_deliveries_event_id", "webhook_deliveries", ["event_id"])
     op.create_index(
         "ix_webhook_deliveries_org_status", "webhook_deliveries", ["organization_id", "status"]
@@ -178,7 +180,9 @@ def upgrade() -> None:
         ),
     )
     op.create_index(
-        "ix_webhook_delivery_attempts_org_id", "webhook_delivery_attempts", ["organization_id"]
+        "ix_webhook_delivery_attempts_organization_id",
+        "webhook_delivery_attempts",
+        ["organization_id"],
     )
     op.create_index(
         "ix_webhook_delivery_attempts_delivery_id", "webhook_delivery_attempts", ["delivery_id"]

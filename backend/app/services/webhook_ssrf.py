@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import socket
 import ssl
@@ -9,8 +10,6 @@ import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
-
-import http.client
 
 _CONNECT_TIMEOUT_SECONDS = 3.0
 _READ_TIMEOUT_SECONDS = 5.0
@@ -214,7 +213,7 @@ def send_webhook_post(
             duration_ms=elapsed_ms,
             retryable=False,
         )
-    except (TimeoutError, socket.timeout) as exc:
+    except TimeoutError as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)
         return WebhookHttpResult(
             http_status=None,

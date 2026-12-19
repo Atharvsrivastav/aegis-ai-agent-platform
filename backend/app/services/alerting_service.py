@@ -188,7 +188,10 @@ def evaluate_rule_and_persist_outbox(
     ).scalar_one_or_none()
     if rule is None or not rule.is_active:
         return EvaluationResultSummary(
-            rule_id=rule_id, status="skipped", observed_value=None, reason="rule_inactive_or_missing"
+            rule_id=rule_id,
+            status="skipped",
+            observed_value=None,
+            reason="rule_inactive_or_missing",
         )
 
     observed, skip_reason = _compute_observed(db, organization_id, rule, current)

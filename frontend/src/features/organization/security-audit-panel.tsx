@@ -96,6 +96,7 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
             id="audit-event-filter"
             value={eventType}
             onChange={(e) => {
+              setLoading(true);
               setOffset(0);
               setEventType(e.target.value);
             }}
@@ -119,6 +120,7 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
             type="datetime-local"
             value={startAt}
             onChange={(e) => {
+              setLoading(true);
               setOffset(0);
               setStartAt(e.target.value);
             }}
@@ -135,6 +137,7 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
             type="datetime-local"
             value={endAt}
             onChange={(e) => {
+              setLoading(true);
               setOffset(0);
               setEndAt(e.target.value);
             }}
@@ -202,7 +205,10 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
           <button
             type="button"
             disabled={offset === 0 || loading}
-            onClick={() => setOffset((prev) => Math.max(0, prev - limit))}
+            onClick={() => {
+              setLoading(true);
+              setOffset((prev) => Math.max(0, prev - limit));
+            }}
             className="rounded border border-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
           >
             Previous
@@ -210,7 +216,10 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
           <button
             type="button"
             disabled={offset + limit >= total || loading}
-            onClick={() => setOffset((prev) => prev + limit)}
+            onClick={() => {
+              setLoading(true);
+              setOffset((prev) => prev + limit);
+            }}
             className="rounded border border-zinc-800 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-40"
           >
             Next

@@ -96,6 +96,7 @@ class AlertEvent(Base):
         Index("ix_alert_events_org_status", "organization_id", "status", "triggered_at"),
         Index(
             "uq_alert_events_active_dedup",
+            "organization_id",
             "dedup_key",
             unique=True,
             postgresql_where=text("status = 'firing'"),

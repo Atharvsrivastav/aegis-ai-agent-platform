@@ -19,6 +19,7 @@ from app.core.webhook_crypto import (
     compute_webhook_signature,
     decrypt_webhook_secret,
     encrypt_webhook_secret,
+    verify_webhook_signature,
 )
 from app.db.base import Base
 from app.models.alerting import (
@@ -110,6 +111,32 @@ def test_compute_webhook_signature_matches_hmac_sha256() -> None:
     sig = compute_webhook_signature("my-secret", ts, body)
     expected = hmac.new(b"my-secret", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
     assert sig == f"t={ts},v1={expected}"
+    assert verify_webhook_signature("my-secret", ts, body, sig) is True
+    assert verify_webhook_signature("wrong-secret", ts, body, sig) is False
+
+
+def test_webhook_secret_associated_data_and_invalid_utf8() -> None:
+    key = _gen_key_b64()
+    aad = b"org:acme:rule:1"
+    env = encrypt_webhook_secret("whsec_aad", key_b64=key, key_id="v1", associated_data=aad)
+    assert (
+        decrypt_webhook_secret(
+            env.ciphertext,
+            key_id="v1",
+            current_key_b64=key,
+            current_key_id="v1",
+            associated_data=aad,
+        )
+        == "whsec_aad"
+    )
+    with pytest.raises(WebhookCryptoError, match="authentication failed"):
+        decrypt_webhook_secret(
+            env.ciphertext,
+            key_id="v1",
+            current_key_b64=key,
+            current_key_id="v1",
+            associated_data=b"org:other:rule:1",
+        )
 
 
 def test_alerting_models_constraints_and_deduplication() -> None:

@@ -88,8 +88,13 @@ def decrypt_webhook_secret(
     try:
         plaintext = aesgcm.decrypt(nonce, payload, associated_data)
     except InvalidTag as exc:
-        raise WebhookCryptoError("Webhook secret authentication failed (invalid ciphertext).") from exc
-    return plaintext.decode("utf-8")
+        raise WebhookCryptoError(
+            "Webhook secret authentication failed (invalid ciphertext)."
+        ) from exc
+    try:
+        return plaintext.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise WebhookCryptoError("Decrypted webhook secret is not valid UTF-8.") from exc
 
 
 def compute_webhook_signature(secret: str, timestamp: int, raw_body: bytes) -> str:
@@ -97,3 +102,14 @@ def compute_webhook_signature(secret: str, timestamp: int, raw_body: bytes) -> s
     signed_payload = f"{timestamp}.".encode("ascii") + raw_body
     digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return f"t={timestamp},v1={digest}"
+
+
+def verify_webhook_signature(
+    secret: str,
+    timestamp: int,
+    raw_body: bytes,
+    header_value: str,
+) -> bool:
+    """Verify an X-AEGIS-Signature-256 header using constant-time comparison."""
+    expected = compute_webhook_signature(secret, timestamp, raw_body)
+    return hmac.compare_digest(expected, header_value)

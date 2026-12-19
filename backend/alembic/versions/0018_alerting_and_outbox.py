@@ -105,7 +105,7 @@ def upgrade() -> None:
     op.create_index(
         "uq_alert_events_active_dedup",
         "alert_events",
-        ["dedup_key"],
+        ["organization_id", "dedup_key"],
         unique=True,
         postgresql_where=sa.text("status = 'firing'"),
         sqlite_where=sa.text("status = 'firing'"),

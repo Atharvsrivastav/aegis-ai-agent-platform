@@ -8,7 +8,7 @@ import {
 } from "@/lib/auth/bff";
 
 const runSchema = z.object({
-  agent_id: z.string().uuid(),
+  agent_id: z.guid(),
   input: z.object({
     prompt: z.string().min(1).max(32000),
     context: z.record(z.string(), z.unknown()).default({}),

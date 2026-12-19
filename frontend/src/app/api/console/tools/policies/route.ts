@@ -8,7 +8,7 @@ import {
 } from "@/lib/auth/bff";
 
 const upsertSchema = z.object({
-  agent_id: z.string().uuid(),
+  agent_id: z.guid(),
   tool_name: z.string().min(1).max(64),
   effect: z.enum(["allow", "deny"]),
   is_active: z.boolean().default(true),
@@ -22,7 +22,7 @@ const upsertSchema = z.object({
 });
 
 const deleteSchema = z.object({
-  agent_id: z.string().uuid(),
+  agent_id: z.guid(),
   tool_name: z.string().min(1).max(64),
 });
 

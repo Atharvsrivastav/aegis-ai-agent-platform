@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from alembic.config import Config
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 
 from alembic import command
@@ -177,25 +178,62 @@ def test_alerting_rls_isolation_and_composite_fk_enforcement() -> None:
                     {"e": uuid.uuid4(), "a": org_a, "r": rule_a, "v": Decimal("15")},
                 )
 
-        # RLS check as aegis_app (NOBYPASSRLS): default-deny & tenant isolation
+        # RLS check via SET LOCAL ROLE: session_user is still superuser, so _aegis_rls_org_allowed
+        # denies by default (even with app.current_organization_id set).
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL ROLE aegis_app"))
-            # Unset context -> 0 rows
             cnt_unset: int = conn.execute(text("SELECT COUNT(*) FROM alert_rules")).scalar_one()
             assert cnt_unset == 0
-            # Org B context -> cannot see Org A rule or event
             conn.execute(
                 text("SELECT set_config('app.current_organization_id', :org, true)"),
                 {"org": str(org_b)},
             )
-            visible_rules: int = conn.execute(
-                text("SELECT COUNT(*) FROM alert_rules WHERE id = :r"), {"r": rule_a}
-            ).scalar_one()
-            assert visible_rules == 0
-            visible_ev_b: int = conn.execute(
+            visible_ev_b_denied: int = conn.execute(
                 text("SELECT COUNT(*) FROM alert_events WHERE id = :e"), {"e": ev_b}
             ).scalar_one()
-            assert visible_ev_b == 1
+            assert visible_ev_b_denied == 0
+
+        # RLS check via a real LOGIN NOBYPASSRLS role that is a member of aegis_app.
+        test_role = f"m9_rls_test_{uuid.uuid4().hex[:10]}"
+        test_pw = f"pw_{uuid.uuid4().hex}"
+        base_url = make_url(POSTGRES_URL)
+        role_url = base_url.set(username=test_role, password=test_pw)
+        role_engine = None
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"CREATE ROLE {test_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        f"NOBYPASSRLS PASSWORD '{test_pw}'"
+                    )
+                )
+                conn.execute(text(f"GRANT aegis_app TO {test_role}"))
+
+            role_engine = create_engine(role_url)
+            with role_engine.begin() as rconn:
+                # Unset tenant context -> 0 rows (default-deny)
+                cnt_role_unset: int = rconn.execute(
+                    text("SELECT COUNT(*) FROM alert_rules")
+                ).scalar_one()
+                assert cnt_role_unset == 0
+                # Org B context -> cannot see Org A rule, CAN see Org B event
+                rconn.execute(
+                    text("SELECT set_config('app.current_organization_id', :org, true)"),
+                    {"org": str(org_b)},
+                )
+                visible_rules: int = rconn.execute(
+                    text("SELECT COUNT(*) FROM alert_rules WHERE id = :r"), {"r": rule_a}
+                ).scalar_one()
+                assert visible_rules == 0
+                visible_ev_b: int = rconn.execute(
+                    text("SELECT COUNT(*) FROM alert_events WHERE id = :e"), {"e": ev_b}
+                ).scalar_one()
+                assert visible_ev_b == 1
+        finally:
+            if role_engine is not None:
+                role_engine.dispose()
+            with engine.begin() as conn:
+                conn.execute(text(f"DROP ROLE IF EXISTS {test_role}"))
     finally:
         with engine.begin() as conn:
             conn.execute(

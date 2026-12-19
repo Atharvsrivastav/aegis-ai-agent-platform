@@ -81,7 +81,12 @@ def test_alerting_rls_isolation_and_composite_fk_enforcement() -> None:
                     "VALUES (:a, 'M9 Org A', :sa, 'active', now(), now()), "
                     "(:b, 'M9 Org B', :sb, 'active', now(), now())"
                 ),
-                {"a": org_a, "b": org_b, "sa": f"m9a-{org_a.hex[:8]}", "sb": f"m9b-{org_b.hex[:8]}"},
+                {
+                    "a": org_a,
+                    "b": org_b,
+                    "sa": f"m9a-{org_a.hex[:8]}",
+                    "sb": f"m9b-{org_b.hex[:8]}",
+                },
             )
             conn.execute(
                 text(

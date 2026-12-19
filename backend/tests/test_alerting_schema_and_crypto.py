@@ -9,9 +9,11 @@ import os
 import uuid
 from decimal import Decimal
 
+from typing import Any
+
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from sqlalchemy import create_engine, event
+from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -36,11 +38,11 @@ def _gen_key_b64() -> str:
     return base64.b64encode(os.urandom(32)).decode("ascii")
 
 
-def _sqlite_engine():
+def _sqlite_engine() -> Engine:
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")
-    def _enable_fks(dbapi_conn, _record) -> None:
+    def _enable_fks(dbapi_conn: Any, _record: Any) -> None:
         cursor = dbapi_conn.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

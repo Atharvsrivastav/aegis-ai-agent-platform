@@ -259,6 +259,8 @@ def evaluate_rule_and_persist_outbox(
             last_sent = active_event.last_delivery_succeeded_at
             last_enq = active_event.last_delivery_enqueued_at
             ref_time = last_sent if last_sent is not None else last_enq
+            if ref_time is not None and ref_time.tzinfo is None:
+                ref_time = ref_time.replace(tzinfo=UTC)
             if rule.webhook_url and (ref_time is None or current >= ref_time + cooldown):
                 bucket = int(current.timestamp() // max(rule.cooldown_minutes * 60, 60))
                 idem_key = f"{active_event.id}:reminder:{bucket}"

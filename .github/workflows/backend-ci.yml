@@ -194,5 +194,5 @@ jobs:
           docker exec aegis_ci_pg createdb -U aegis aegis_restore_drill
           docker exec -i aegis_ci_pg pg_restore -U aegis -d aegis_restore_drill --no-owner --no-privileges < /tmp/aegis_drill.dump
           REV=$(docker exec aegis_ci_pg psql -U aegis -d aegis_restore_drill -tAc "SELECT version_num FROM alembic_version;")
-          test "$REV" = "0017_rls_default_deny_api_role"
+          test "$REV" = "0018_alerting_and_outbox"
           docker exec aegis_ci_pg dropdb -U aegis aegis_restore_drill

@@ -139,7 +139,7 @@ def evaluate_eval_score_drop(
             EvaluationResult.created_at < start,
         )
     ).one()
-    if int(cur_count) < rule.min_sample_size or int(prev_count) < rule.min_sample_size:
+    if int(str(cur_count)) < rule.min_sample_size or int(str(prev_count)) < rule.min_sample_size:
         return None, "insufficient_sample"
     drop = Decimal(str(prev_avg)) - Decimal(str(cur_avg))
     return drop.quantize(Decimal("0.000001")), None

@@ -58,6 +58,10 @@
 - [x] **M8.2A** (`PR #19`): Canonical worker registry, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals`, `lease_token_hash`, `aegis_queue`/`aegis_reaper` separation (`0015_worker_identity_leases`)
 - [x] **M8.2B** (`PR #20`, remediated in `PR #21`): 12-table PostgreSQL `FORCE ROW LEVEL SECURITY` (`0016_postgres_rls_and_queue`), default-deny `_aegis_rls_org_allowed(UUID)` (`0017_rls_default_deny_api_role`), least-privilege `aegis_api` (`NOBYPASSRLS`) runtime identity & startup guard, `MIGRATION_DATABASE_URL` separation
 - [x] **M8.3** (`PR #22`, `PR #25`): `ALLOW_PUBLIC_REGISTRATION` policy, legacy `/api/v1/console-auth/*` removal, CSP & security headers, `API_KEY_PREVIOUS` rotation, secret redaction, strict `pip-audit`, validated `npm audit` exception gate, and unconditional PR CI triggers
-- [ ] **M8.4** (`PR #26` open, awaiting approval): `.github/CODEOWNERS` & security posture / remediation assessment
-- [ ] **M8.5** (`PR #27` open, awaiting approval): Expired auth/rate-limit retention cleanup & pinned Trivy `0.59.1` archive scan with artifact upload
-- [ ] **M8.6 (Upcoming):** Dedicated compatibility-tested major dependency upgrades (`zod@4.6.7`, `vitest@5.1.2`, `next@16.5.3`) prior to `2027-01-31` exception expiry
+- [x] **M8.4** (`PR #26`): `.github/CODEOWNERS` & security posture / remediation assessment (`docs/security/M8_4_SECURITY_POSTURE_AND_REMEDIATION.md`)
+- [x] **M8.5** (`PR #27`): Callable expired auth/rate-limit retention cleanup (`purge_expired_auth_and_rate_limit_records()`; automatic scheduling **NOT IMPLEMENTED**) & pinned Trivy `0.59.1` archive scan with artifact upload (report-only, exit code `0`)
+- [x] **M8.6** (`PR #29`, `PR #30`, `PR #31`): Compatibility-tested major dependency upgrades (`zod@4.6.7`, `vitest@5.1.2`, `next@16.5.3`, `eslint-config-next@16.5.3`), removing all 5 high/critical advisories (`docs/security/vulnerability-exceptions.json` now `exceptions: []`)
+- [ ] **Operational Follow-ups**:
+  - Schedule `purge_expired_auth_and_rate_limit_records()` via a controlled operational job/cron
+  - Re-enable `Require approvals` in `main` branch protection once a second trusted collaborator joins
+  - Review `trivy-backend-report` CI artifacts periodically and define an enforcement policy before promoting Trivy to a blocking gate

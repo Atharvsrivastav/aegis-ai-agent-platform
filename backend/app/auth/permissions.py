@@ -17,6 +17,8 @@ class Permission(StrEnum):
     EVALUATIONS_WRITE = "evaluations:write"
     JOBS_READ = "jobs:read"
     JOBS_MANAGE = "jobs:manage"
+    ALERTS_READ = "alerts:read"
+    ALERTS_WRITE = "alerts:write"
     MEMBERS_MANAGE = "members:manage"
     ORG_ADMIN = "org:admin"
 
@@ -29,6 +31,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
         Permission.TOOLS_READ,
         Permission.EVALUATIONS_READ,
         Permission.JOBS_READ,
+        Permission.ALERTS_READ,
     }),
     "developer": frozenset({
         Permission.AGENTS_READ,
@@ -41,6 +44,8 @@ ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
         Permission.EVALUATIONS_WRITE,
         Permission.JOBS_READ,
         Permission.JOBS_MANAGE,
+        Permission.ALERTS_READ,
+        Permission.ALERTS_WRITE,
     }),
     "admin": frozenset({
         Permission.AGENTS_READ,
@@ -54,6 +59,8 @@ ROLE_PERMISSIONS: dict[str, frozenset[Permission]] = {
         Permission.EVALUATIONS_WRITE,
         Permission.JOBS_READ,
         Permission.JOBS_MANAGE,
+        Permission.ALERTS_READ,
+        Permission.ALERTS_WRITE,
         Permission.MEMBERS_MANAGE,
     }),
     "owner": frozenset(Permission),

@@ -21,7 +21,7 @@ from app.models.alerting import (
     WebhookDelivery,
     WebhookDeliveryAttempt,
 )
-from app.models.evaluation import EvaluationResult
+from app.models.evaluation import EvaluationResult, EvaluationRun
 from app.models.observability import ExecutionTrace
 from app.orchestration.models import WorkerHeartbeat
 from app.services.webhook_ssrf import WebhookHttpResult, send_webhook_post
@@ -120,22 +120,26 @@ def evaluate_eval_score_drop(
     prev_start = start - span
 
     cur_count, cur_avg = db.execute(
-        select(func.count(EvaluationResult.id), func.avg(EvaluationResult.score)).where(
-            EvaluationResult.organization_id == organization_id,
+        select(func.count(EvaluationResult.id), func.avg(EvaluationResult.score))
+        .join(EvaluationRun, EvaluationResult.evaluation_run_id == EvaluationRun.id)
+        .where(
+            EvaluationRun.organization_id == organization_id,
             EvaluationResult.score.is_not(None),
             EvaluationResult.created_at >= start,
             EvaluationResult.created_at < end,
         )
     ).one()
     prev_count, prev_avg = db.execute(
-        select(func.count(EvaluationResult.id), func.avg(EvaluationResult.score)).where(
-            EvaluationResult.organization_id == organization_id,
+        select(func.count(EvaluationResult.id), func.avg(EvaluationResult.score))
+        .join(EvaluationRun, EvaluationResult.evaluation_run_id == EvaluationRun.id)
+        .where(
+            EvaluationRun.organization_id == organization_id,
             EvaluationResult.score.is_not(None),
             EvaluationResult.created_at >= prev_start,
             EvaluationResult.created_at < start,
         )
     ).one()
-    if cur_count < rule.min_sample_size or prev_count < rule.min_sample_size:
+    if int(cur_count) < rule.min_sample_size or int(prev_count) < rule.min_sample_size:
         return None, "insufficient_sample"
     drop = Decimal(str(prev_avg)) - Decimal(str(cur_avg))
     return drop.quantize(Decimal("0.000001")), None

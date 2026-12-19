@@ -213,8 +213,8 @@ def upgrade() -> None:
                 f"""
                 DO $$
                 BEGIN
-                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aegis_api') THEN
-                        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {table} TO aegis_api;
+                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aegis_app') THEN
+                        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {table} TO aegis_app;
                     END IF;
                 END $$;
                 """

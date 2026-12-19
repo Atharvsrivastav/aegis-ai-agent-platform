@@ -177,9 +177,9 @@ def test_alerting_rls_isolation_and_composite_fk_enforcement() -> None:
                     {"e": uuid.uuid4(), "a": org_a, "r": rule_a, "v": Decimal("15")},
                 )
 
-        # RLS check as aegis_api (NOBYPASSRLS): default-deny & tenant isolation
+        # RLS check as aegis_app (NOBYPASSRLS): default-deny & tenant isolation
         with engine.begin() as conn:
-            conn.execute(text("SET LOCAL ROLE aegis_api"))
+            conn.execute(text("SET LOCAL ROLE aegis_app"))
             # Unset context -> 0 rows
             cnt_unset: int = conn.execute(text("SELECT COUNT(*) FROM alert_rules")).scalar_one()
             assert cnt_unset == 0

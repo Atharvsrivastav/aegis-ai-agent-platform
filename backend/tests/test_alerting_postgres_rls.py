@@ -181,18 +181,18 @@ def test_alerting_rls_isolation_and_composite_fk_enforcement() -> None:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL ROLE aegis_api"))
             # Unset context -> 0 rows
-            cnt_unset = conn.execute(text("SELECT COUNT(*) FROM alert_rules")).scalar_one()
+            cnt_unset: int = conn.execute(text("SELECT COUNT(*) FROM alert_rules")).scalar_one()
             assert cnt_unset == 0
             # Org B context -> cannot see Org A rule or event
             conn.execute(
                 text("SELECT set_config('app.current_organization_id', :org, true)"),
                 {"org": str(org_b)},
             )
-            visible_rules = conn.execute(
+            visible_rules: int = conn.execute(
                 text("SELECT COUNT(*) FROM alert_rules WHERE id = :r"), {"r": rule_a}
             ).scalar_one()
             assert visible_rules == 0
-            visible_ev_b = conn.execute(
+            visible_ev_b: int = conn.execute(
                 text("SELECT COUNT(*) FROM alert_events WHERE id = :e"), {"e": ev_b}
             ).scalar_one()
             assert visible_ev_b == 1

@@ -1,0 +1,33 @@
+# AEGIS Security-Sensitive Code Ownership
+# Only the verified repository owner is assigned. Update as the team grows.
+
+# Authentication, authorization, API keys & tenant context
+/backend/app/auth/ @Atharvsrivastav
+/backend/app/core/security.py @Atharvsrivastav
+/backend/app/core/config.py @Atharvsrivastav
+/backend/app/core/logging.py @Atharvsrivastav
+/backend/app/api/routes/auth.py @Atharvsrivastav
+/backend/app/api/routes/organizations.py @Atharvsrivastav
+/backend/app/api/rate_limit.py @Atharvsrivastav
+/backend/app/services/auth_service.py @Atharvsrivastav
+/backend/app/services/audit_service.py @Atharvsrivastav
+/backend/app/services/organization_service.py @Atharvsrivastav
+/backend/app/services/rate_limit_service.py @Atharvsrivastav
+/backend/app/db/session.py @Atharvsrivastav
+
+# Worker identity, queue authorization & provisioning
+/backend/app/orchestration/ @Atharvsrivastav
+
+# Database migrations & RLS policies
+/backend/alembic/ @Atharvsrivastav
+
+# Frontend auth/BFF & security configuration
+/frontend/src/lib/auth/ @Atharvsrivastav
+/frontend/src/app/api/ @Atharvsrivastav
+/frontend/next.config.ts @Atharvsrivastav
+/frontend/scripts/check-npm-audit.mjs @Atharvsrivastav
+
+# Production deployment, CI workflows & security documentation/policies
+/docker-compose.prod.yml @Atharvsrivastav
+/.github/workflows/ @Atharvsrivastav
+/docs/security/ @Atharvsrivastav

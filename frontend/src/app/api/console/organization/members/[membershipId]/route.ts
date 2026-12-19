@@ -8,7 +8,7 @@ import {
 } from "@/lib/auth/bff";
 import type { OrganizationMember } from "@/types/aegis";
 
-const membershipIdSchema = z.string().uuid();
+const membershipIdSchema = z.guid();
 
 const updateMemberSchema = z
   .object({

@@ -10,9 +10,13 @@ export const metadata: Metadata = {
   title: "Worker Fleet",
 };
 
+function getCurrentTimestampMs(): number {
+  return Date.now();
+}
+
 export default async function WorkersPage() {
   const fleetRes = await getWorkerFleet(45).catch((e: Error) => e);
-  const nowMs = Date.now();
+  const nowMs = getCurrentTimestampMs();
 
   return (
     <div className="space-y-6">

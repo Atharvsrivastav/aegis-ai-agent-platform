@@ -9,7 +9,7 @@ import {
 import { getSessionHashFromCookies, type UserAuthSession } from "@/lib/auth/session";
 
 const switchOrgSchema = z.object({
-  organization_id: z.string().uuid(),
+  organization_id: z.guid(),
 });
 
 export async function POST(request: Request): Promise<NextResponse> {

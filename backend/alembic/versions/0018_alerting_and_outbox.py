@@ -51,6 +51,7 @@ def upgrade() -> None:
         sa.Column("next_eval_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint("organization_id", "id", name="uq_alert_rules_org_id"),
         sa.CheckConstraint(
             "metric_type IN ('cost_budget_usd', 'error_rate', 'eval_score_drop', 'worker_stale')",
             name="ck_alert_rules_metric_type",
@@ -80,12 +81,7 @@ def upgrade() -> None:
             sa.ForeignKey("organizations.id", ondelete="CASCADE"),
             nullable=False,
         ),
-        sa.Column(
-            "rule_id",
-            sa.Uuid(),
-            sa.ForeignKey("alert_rules.id", ondelete="SET NULL"),
-            nullable=True,
-        ),
+        sa.Column("rule_id", sa.Uuid(), nullable=True),
         sa.Column("dedup_key", sa.String(length=255), nullable=False),
         sa.Column("status", sa.String(length=16), nullable=False, server_default="firing"),
         sa.Column("observed_value", sa.Numeric(14, 6), nullable=False),
@@ -95,6 +91,12 @@ def upgrade() -> None:
         sa.Column("resolved_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_delivery_enqueued_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("last_delivery_succeeded_at", sa.DateTime(timezone=True), nullable=True),
+        sa.UniqueConstraint("organization_id", "id", name="uq_alert_events_org_id"),
+        sa.ForeignKeyConstraint(
+            ["organization_id", "rule_id"],
+            ["alert_rules.organization_id", "alert_rules.id"],
+            name="fk_alert_events_org_rule",
+        ),
         sa.CheckConstraint("status IN ('firing', 'resolved')", name="ck_alert_events_status"),
     )
     op.create_index("ix_alert_events_organization_id", "alert_events", ["organization_id"])
@@ -120,12 +122,7 @@ def upgrade() -> None:
             sa.ForeignKey("organizations.id", ondelete="CASCADE"),
             nullable=False,
         ),
-        sa.Column(
-            "event_id",
-            sa.Uuid(),
-            sa.ForeignKey("alert_events.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
+        sa.Column("event_id", sa.Uuid(), nullable=False),
         sa.Column("notification_kind", sa.String(length=16), nullable=False),
         sa.Column("idempotency_key", sa.String(length=255), nullable=False),
         sa.Column("status", sa.String(length=16), nullable=False, server_default="pending"),
@@ -133,6 +130,13 @@ def upgrade() -> None:
         sa.Column("next_attempt_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("delivered_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint("organization_id", "id", name="uq_webhook_deliveries_org_id"),
+        sa.ForeignKeyConstraint(
+            ["organization_id", "event_id"],
+            ["alert_events.organization_id", "alert_events.id"],
+            ondelete="CASCADE",
+            name="fk_webhook_deliveries_org_event",
+        ),
         sa.CheckConstraint(
             "status IN ('pending', 'retrying', 'delivered', 'dead_letter')",
             name="ck_webhook_deliveries_status",
@@ -162,18 +166,19 @@ def upgrade() -> None:
             sa.ForeignKey("organizations.id", ondelete="CASCADE"),
             nullable=False,
         ),
-        sa.Column(
-            "delivery_id",
-            sa.Uuid(),
-            sa.ForeignKey("webhook_deliveries.id", ondelete="CASCADE"),
-            nullable=False,
-        ),
+        sa.Column("delivery_id", sa.Uuid(), nullable=False),
         sa.Column("attempt_number", sa.Integer(), nullable=False),
         sa.Column("http_status", sa.Integer(), nullable=True),
         sa.Column("error_code", sa.String(length=64), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
         sa.Column("duration_ms", sa.Integer(), nullable=True),
         sa.Column("attempted_at", sa.DateTime(timezone=True), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["organization_id", "delivery_id"],
+            ["webhook_deliveries.organization_id", "webhook_deliveries.id"],
+            ondelete="CASCADE",
+            name="fk_webhook_attempts_org_delivery",
+        ),
         sa.CheckConstraint("attempt_number >= 1", name="ck_webhook_attempts_number_positive"),
         sa.UniqueConstraint(
             "delivery_id", "attempt_number", name="uq_webhook_attempts_delivery_number"

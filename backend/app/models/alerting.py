@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -34,6 +35,7 @@ class AlertRule(Base):
 
     __tablename__ = "alert_rules"
     __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_alert_rules_org_id"),
         CheckConstraint(
             "metric_type IN ('cost_budget_usd', 'error_rate', 'eval_score_drop', 'worker_stale')",
             name="ck_alert_rules_metric_type",
@@ -92,6 +94,12 @@ class AlertEvent(Base):
 
     __tablename__ = "alert_events"
     __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_alert_events_org_id"),
+        ForeignKeyConstraint(
+            ["organization_id", "rule_id"],
+            ["alert_rules.organization_id", "alert_rules.id"],
+            name="fk_alert_events_org_rule",
+        ),
         CheckConstraint("status IN ('firing', 'resolved')", name="ck_alert_events_status"),
         Index("ix_alert_events_org_status", "organization_id", "status", "triggered_at"),
         Index(
@@ -108,9 +116,7 @@ class AlertEvent(Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    rule_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, ForeignKey("alert_rules.id", ondelete="SET NULL"), nullable=True, index=True
-    )
+    rule_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     dedup_key: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="firing")
     observed_value: Mapped[Decimal] = mapped_column(Numeric(14, 6), nullable=False)
@@ -133,6 +139,13 @@ class WebhookDelivery(Base):
 
     __tablename__ = "webhook_deliveries"
     __table_args__ = (
+        UniqueConstraint("organization_id", "id", name="uq_webhook_deliveries_org_id"),
+        ForeignKeyConstraint(
+            ["organization_id", "event_id"],
+            ["alert_events.organization_id", "alert_events.id"],
+            ondelete="CASCADE",
+            name="fk_webhook_deliveries_org_event",
+        ),
         CheckConstraint(
             "status IN ('pending', 'retrying', 'delivered', 'dead_letter')",
             name="ck_webhook_deliveries_status",
@@ -151,9 +164,7 @@ class WebhookDelivery(Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    event_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("alert_events.id", ondelete="CASCADE"), nullable=False, index=True
-    )
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     notification_kind: Mapped[str] = mapped_column(String(16), nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
@@ -172,6 +183,12 @@ class WebhookDeliveryAttempt(Base):
 
     __tablename__ = "webhook_delivery_attempts"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id", "delivery_id"],
+            ["webhook_deliveries.organization_id", "webhook_deliveries.id"],
+            ondelete="CASCADE",
+            name="fk_webhook_attempts_org_delivery",
+        ),
         CheckConstraint("attempt_number >= 1", name="ck_webhook_attempts_number_positive"),
         UniqueConstraint(
             "delivery_id", "attempt_number", name="uq_webhook_attempts_delivery_number"
@@ -183,9 +200,7 @@ class WebhookDeliveryAttempt(Base):
     organization_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    delivery_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid, ForeignKey("webhook_deliveries.id", ondelete="CASCADE"), nullable=False, index=True
-    )
+    delivery_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)

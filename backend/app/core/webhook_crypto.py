@@ -1,4 +1,4 @@
-"""AES-256-GCM authenticated encryption for recoverable webhook signing secrets."""
+"""AES-256-GCM authenticated encryption and HMAC-SHA256 signing for webhook secrets."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import base64
 import hashlib
 import hmac
 import os
+import re
+import time
 from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
@@ -13,6 +15,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _NONCE_BYTES = 12
 _KEY_BYTES = 32
+_GCM_TAG_BYTES = 16
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+DEFAULT_SIGNATURE_TOLERANCE_SECONDS = 300
 
 
 class WebhookCryptoError(ValueError):
@@ -28,7 +33,7 @@ class EncryptedWebhookSecret:
 
 
 def _decode_key(raw_key: str) -> bytes:
-    """Decode a 32-byte key from base64 (or derive a 32-byte key if 32 raw bytes aren't passed)."""
+    """Decode and validate a strict 32-byte base64-encoded AES-256-GCM key."""
     try:
         decoded = base64.b64decode(raw_key, validate=True)
     except Exception as exc:
@@ -71,7 +76,7 @@ def decrypt_webhook_secret(
     associated_data: bytes | None = None,
 ) -> str:
     """Decrypt a webhook secret using the current key or optional previous rotation key."""
-    if len(ciphertext) <= _NONCE_BYTES + 16:
+    if len(ciphertext) <= _NONCE_BYTES + _GCM_TAG_BYTES:
         raise WebhookCryptoError("Ciphertext is truncated or invalid.")
 
     if key_id == current_key_id:
@@ -98,18 +103,47 @@ def decrypt_webhook_secret(
 
 
 def compute_webhook_signature(secret: str, timestamp: int, raw_body: bytes) -> str:
-    """Compute the X-AEGIS-Signature-256 header value for an outbound webhook payload."""
+    """Compute the X-AEGIS-Signature-256 header value: ``t=<unix_ts>,v1=<hex_sha256>``."""
     signed_payload = f"{timestamp}.".encode("ascii") + raw_body
     digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
     return f"t={timestamp},v1={digest}"
 
 
+def _parse_signature_header(header_value: str) -> tuple[int, str] | None:
+    """Strictly parse ``t=<unix_ts>,v1=<64 lowercase hex chars>``."""
+    parts = header_value.split(",")
+    if len(parts) != 2:
+        return None
+    t_part, v1_part = parts
+    if not t_part.startswith("t=") or not v1_part.startswith("v1="):
+        return None
+    raw_ts = t_part[2:]
+    raw_sig = v1_part[3:]
+    if not raw_ts.isdigit():
+        return None
+    if not _HEX_SHA256_RE.match(raw_sig):
+        return None
+    return int(raw_ts), raw_sig
+
+
 def verify_webhook_signature(
     secret: str,
-    timestamp: int,
     raw_body: bytes,
     header_value: str,
+    *,
+    now_ts: int | None = None,
+    tolerance_seconds: int = DEFAULT_SIGNATURE_TOLERANCE_SECONDS,
 ) -> bool:
-    """Verify an X-AEGIS-Signature-256 header using constant-time comparison."""
-    expected = compute_webhook_signature(secret, timestamp, raw_body)
-    return hmac.compare_digest(expected, header_value)
+    """Verify an X-AEGIS-Signature-256 header with replay protection and constant-time compare."""
+    if tolerance_seconds < 0:
+        raise WebhookCryptoError("tolerance_seconds must be non-negative.")
+    parsed = _parse_signature_header(header_value)
+    if parsed is None:
+        return False
+    ts, provided_digest = parsed
+    current_ts = int(time.time()) if now_ts is None else now_ts
+    if abs(current_ts - ts) > tolerance_seconds:
+        return False
+    signed_payload = f"{ts}.".encode("ascii") + raw_body
+    expected_digest = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected_digest, provided_digest)

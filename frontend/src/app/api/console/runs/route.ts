@@ -11,7 +11,7 @@ const runSchema = z.object({
   agent_id: z.string().uuid(),
   input: z.object({
     prompt: z.string().min(1).max(32000),
-    context: z.record(z.unknown()).default({}),
+    context: z.record(z.string(), z.unknown()).default({}),
   }),
 });
 

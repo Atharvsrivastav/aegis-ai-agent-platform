@@ -11,9 +11,9 @@ import {
 const caseSchema = z.object({
   case_key: z.string().min(1).max(120),
   input_prompt: z.string().min(1).max(32000),
-  input_context: z.record(z.unknown()).default({}),
-  expected_output: z.record(z.unknown()).nullable().optional(),
-  assertions: z.record(z.unknown()).default({}),
+  input_context: z.record(z.string(), z.unknown()).default({}),
+  expected_output: z.record(z.string(), z.unknown()).nullable().optional(),
+  assertions: z.record(z.string(), z.unknown()).default({}),
 });
 
 export async function POST(

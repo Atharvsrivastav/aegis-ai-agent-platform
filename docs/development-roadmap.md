@@ -52,7 +52,7 @@
 - [x] **M7.4 Frontend Organization Experience** ([Verification Report](m7-4-verification-report.md)): Organization & member management UI (`/organization`, `/api/v1/organizations/current*`), centralized frontend RBAC gating, stale-free organization switcher, and multi-org Playwright E2E against PostgreSQL 16
 - [x] **M7.5 Production Readiness, Deployment & Operational Reliability** ([ADR-0017](adr/0017-concurrent-last-owner-protection.md), [Verification Report](m7-5-verification-report.md)): Concurrent last-Owner PostgreSQL serialization, `frontend/Dockerfile` + `docker-compose.prod.yml`, structured JSON logging with secret redaction, operational runbooks, and CI container + `pg_dump`/`pg_restore` drill verification
 
-## Milestone 8: Enterprise Security & Trust (In Progress)
+## Milestone 8: Enterprise Security & Trust (Completed)
 - [x] **M8 Phase 0** (`PR #17`): Comprehensive security audit, threat model, tenant-isolation & RBAC matrices, and RLS architecture assessment (`docs/security/`)
 - [x] **M8.1** (`PR #18`): PostgreSQL-backed atomic API rate limiting (`0013_api_rate_limits`), tenant-scoped append-only security audit logging (`0014_security_audit_logs`), dynamic `Retry-After` propagation
 - [x] **M8.2A** (`PR #19`): Canonical worker registry, `worker_principals`, `worker_organization_scopes`, `tenant_db_principals`, `lease_token_hash`, `aegis_queue`/`aegis_reaper` separation (`0015_worker_identity_leases`)
@@ -61,7 +61,7 @@
 - [x] **M8.4** (`PR #26`): `.github/CODEOWNERS` & security posture / remediation assessment (`docs/security/M8_4_SECURITY_POSTURE_AND_REMEDIATION.md`)
 - [x] **M8.5** (`PR #27`): Callable expired auth/rate-limit retention cleanup (`purge_expired_auth_and_rate_limit_records()`; automatic scheduling **NOT IMPLEMENTED**) & pinned Trivy `0.59.1` archive scan with artifact upload (report-only, exit code `0`)
 - [x] **M8.6** (`PR #29`, `PR #30`, `PR #31`): Compatibility-tested major dependency upgrades (`zod@4.6.7`, `vitest@5.1.2`, `next@16.5.3`, `eslint-config-next@16.5.3`), removing all 5 high/critical advisories (`docs/security/vulnerability-exceptions.json` now `exceptions: []`)
-- [ ] **Operational Follow-ups**:
+- [ ] **Operational Follow-ups** (tracked separately; do not block formal closure of the approved M8 implementation scope):
   - Schedule `purge_expired_auth_and_rate_limit_records()` via a controlled operational job/cron
   - Re-enable `Require approvals` in `main` branch protection once a second trusted collaborator joins
   - Review `trivy-backend-report` CI artifacts periodically and define an enforcement policy before promoting Trivy to a blocking gate

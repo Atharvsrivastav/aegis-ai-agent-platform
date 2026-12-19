@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import type { SecurityAuditLogItem, SecurityAuditLogList } from "@/types/aegis";
 
@@ -36,36 +36,44 @@ export function SecurityAuditPanel({ organizationId }: SecurityAuditPanelProps) 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadLogs = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const params = new URLSearchParams();
-      params.set("limit", String(limit));
-      params.set("offset", String(offset));
-      if (eventType) params.set("event_type", eventType);
-      if (startAt) params.set("start_at", new Date(startAt).toISOString());
-      if (endAt) params.set("end_at", new Date(endAt).toISOString());
-
-      const res = await fetch(`/api/console/organization/audit-logs?${params.toString()}`, {
-        cache: "no-store",
-      });
-      const body = (await res.json()) as SecurityAuditLogList & { detail?: string };
-      if (!res.ok) {
-        throw new Error(body.detail ?? "Unable to load security audit logs.");
-      }
-      setItems(body.items);
-      setTotal(body.total);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to load security audit logs.");
-    } finally {
-      setLoading(false);
-    }
-  }, [offset, eventType, startAt, endAt]);
-
   useEffect(() => {
-    void loadLogs();
-  }, [loadLogs, organizationId]);
+    let cancelled = false;
+    async function fetchLogs() {
+      try {
+        const params = new URLSearchParams();
+        params.set("limit", String(limit));
+        params.set("offset", String(offset));
+        if (eventType) params.set("event_type", eventType);
+        if (startAt) params.set("start_at", new Date(startAt).toISOString());
+        if (endAt) params.set("end_at", new Date(endAt).toISOString());
+
+        const res = await fetch(`/api/console/organization/audit-logs?${params.toString()}`, {
+          cache: "no-store",
+        });
+        const body = (await res.json()) as SecurityAuditLogList & { detail?: string };
+        if (!res.ok) {
+          throw new Error(body.detail ?? "Unable to load security audit logs.");
+        }
+        if (!cancelled) {
+          setItems(body.items);
+          setTotal(body.total);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Unable to load security audit logs.");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+    void fetchLogs();
+    return () => {
+      cancelled = true;
+    };
+  }, [limit, offset, eventType, startAt, endAt, organizationId]);
 
   return (
     <section className="rounded-lg border border-zinc-800/90 bg-[#111114] p-4">

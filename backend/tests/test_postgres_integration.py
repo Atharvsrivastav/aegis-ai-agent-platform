@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0017_rls_default_deny_api_role"
+            assert version == "0018_alerting_and_outbox"
         finally:
             engine.dispose()
 

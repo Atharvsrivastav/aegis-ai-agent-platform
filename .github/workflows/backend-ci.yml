@@ -105,6 +105,24 @@ jobs:
           test "$(docker run --rm --entrypoint id aegis-backend:ci -u)" != "0"
           test "$(docker run --rm --entrypoint id aegis-frontend:ci -u)" != "0"
 
+      - name: Scan backend container image with Trivy (pinned version, archive input, report-only)
+        run: |
+          set -o pipefail
+          docker save -o /tmp/aegis-backend-ci.tar aegis-backend:ci
+          trap 'rm -f /tmp/aegis-backend-ci.tar' EXIT
+          docker run --rm -v /tmp/aegis-backend-ci.tar:/scan/image.tar:ro \
+            ghcr.io/aquasecurity/trivy:0.59.1 image \
+            --input /scan/image.tar \
+            --format table --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
+            | tee /tmp/trivy-backend-report.txt
+
+      - name: Upload Trivy scan report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-backend-report
+          path: /tmp/trivy-backend-report.txt
+          retention-days: 14
+
       - name: Container startup, health checks, and PostgreSQL backup/restore drill
         run: |
           set -euo pipefail

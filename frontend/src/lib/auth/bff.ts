@@ -5,7 +5,7 @@ import { validateCsrfRequest } from "@/lib/auth/csrf";
 import { isAuthenticatedSession } from "@/lib/auth/session";
 
 const MAX_BFF_BODY_BYTES = 256 * 1024;
-const uuidSchema = z.string().uuid();
+const uuidSchema = z.guid();
 
 export async function requireConsoleApiAuth(
   request?: Request,

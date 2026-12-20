@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useState } from "react";
 import {
   Activity,
+  Bell,
   Bot,
   Building2,
   Coins,
@@ -73,6 +74,12 @@ const PRIMARY_NAV = [
     label: "Cost Intelligence",
     icon: Coins,
     permission: AEGIS_PERMISSIONS.COSTS_READ,
+  },
+  {
+    href: "/alerts",
+    label: "Alerts",
+    icon: Bell,
+    permission: AEGIS_PERMISSIONS.ALERTS_READ,
   },
 ] as const;
 

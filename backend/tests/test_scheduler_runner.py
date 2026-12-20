@@ -6,15 +6,23 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import MagicMock
 
+import pytest
+from pydantic import SecretStr
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
 from app.db.base import Base
 from app.models.alerting import AlertEvent, AlertRule, WebhookDelivery
 from app.models.identity import Organization
 from app.orchestration.models import ExecutionJob
-from app.orchestration.scheduler_runner import ControlPlaneScheduler, run_scheduler_cycle
+from app.orchestration.scheduler_runner import (
+    ControlPlaneScheduler,
+    run_scheduler_cycle,
+    verify_scheduler_db_role_least_privilege,
+)
 
 
 def _sqlite_session_factory() -> sessionmaker[Session]:
@@ -105,3 +113,39 @@ def test_control_plane_scheduler_graceful_shutdown() -> None:
     scheduler = ControlPlaneScheduler(factory, interval_seconds=1.0)
     scheduler.request_shutdown()
     scheduler.run_forever()
+
+
+@pytest.mark.parametrize(
+    ("role_row", "expected_error"),
+    [
+        (("aegis", True, False, False, False), "SUPERUSER"),
+        (("aegis_admin", False, True, False, False), "BYPASSRLS"),
+        (("aegis_creator", False, False, True, False), "CREATEROLE"),
+        (("aegis_db", False, False, False, True), "CREATEDB"),
+        (("aegis_scheduler", False, False, False, False), None),
+    ],
+)
+def test_verify_scheduler_db_role_least_privilege(
+    role_row: tuple[str, bool, bool, bool, bool],
+    expected_error: str | None,
+) -> None:
+    settings = Settings(
+        app_name="AEGIS",
+        app_version="0.1.0",
+        environment="production",
+        debug=False,
+        log_level="WARNING",
+        database_url="postgresql+psycopg://aegis_scheduler:pw@localhost:5432/aegis",
+        api_key=SecretStr("prod-test-key"),
+    )
+    mock_conn = MagicMock()
+    mock_conn.execute.return_value.one_or_none.return_value = role_row
+    mock_engine = MagicMock()
+    mock_engine.dialect.name = "postgresql"
+    mock_engine.connect.return_value.__enter__.return_value = mock_conn
+
+    if expected_error is None:
+        verify_scheduler_db_role_least_privilege(mock_engine, settings)
+    else:
+        with pytest.raises(RuntimeError, match=expected_error):
+            verify_scheduler_db_role_least_privilege(mock_engine, settings)

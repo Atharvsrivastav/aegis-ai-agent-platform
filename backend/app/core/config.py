@@ -41,6 +41,12 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = None
     api_key_previous: SecretStr | None = None
 
+    # Webhook signing secret encryption keys (M9)
+    webhook_encryption_key: SecretStr | None = None
+    webhook_encryption_key_id: str = "v1"
+    webhook_encryption_key_previous: SecretStr | None = None
+    webhook_encryption_key_previous_id: str | None = None
+
     # Public registration & output secret redaction (M8.3)
     allow_public_registration: bool | None = None
     redact_persisted_secrets: bool = True

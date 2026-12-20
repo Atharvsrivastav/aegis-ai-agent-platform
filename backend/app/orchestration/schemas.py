@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.orchestration.states import JobStatus
 from app.schemas.evaluation import EvaluatorConfig
 
-JobType = Literal["agent_execution", "evaluation_execution"]
+JobType = Literal[
+    "agent_execution",
+    "evaluation_execution",
+    "alert_evaluation",
+    "webhook_delivery",
+    "retention_cleanup",
+]
 
 _MAX_JOB_CONTEXT_BYTES = 16_384
 
@@ -70,10 +76,40 @@ class JobSubmitRequest(BaseModel):
         parsed: BaseModel
         if self.job_type == "agent_execution":
             parsed = AgentExecutionJobPayload.model_validate(self.payload)
-        else:
+        elif self.job_type == "evaluation_execution":
             parsed = EvaluationExecutionJobPayload.model_validate(self.payload)
+        elif self.job_type == "alert_evaluation":
+            parsed = AlertEvaluationJobPayload.model_validate(self.payload)
+        elif self.job_type == "webhook_delivery":
+            parsed = WebhookDeliveryJobPayload.model_validate(self.payload)
+        else:
+            parsed = RetentionCleanupJobPayload.model_validate(self.payload)
         self.payload = parsed.model_dump(mode="json")
         return self
+
+
+class AlertEvaluationJobPayload(BaseModel):
+    """Validated payload for an alert_evaluation job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: uuid.UUID
+
+
+class WebhookDeliveryJobPayload(BaseModel):
+    """Validated payload for a webhook_delivery job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_id: uuid.UUID
+
+
+class RetentionCleanupJobPayload(BaseModel):
+    """Validated payload for a retention_cleanup job."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rate_limit_retention_hours: int = Field(default=24, ge=1, le=8760)
 
 
 class JobSubmitResponse(BaseModel):

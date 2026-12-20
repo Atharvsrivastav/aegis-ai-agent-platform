@@ -65,3 +65,8 @@
   - Schedule `purge_expired_auth_and_rate_limit_records()` via a controlled operational job/cron
   - Re-enable `Require approvals` in `main` branch protection once a second trusted collaborator joins
   - Review `trivy-backend-report` CI artifacts periodically and define an enforcement policy before promoting Trivy to a blocking gate
+
+## Milestone 9: Proactive Alerting, Cost-Budget Monitoring & Incident Detection (Completed)
+- [x] **M9.1** (`PR #35`): Migration `0018_alerting_and_outbox`, 4 `FORCE RLS` tables (`alert_rules`, `alert_events`, `webhook_deliveries`, `webhook_delivery_attempts`), composite tenant-aware FKs, `aegis_app` grants, AES-256-GCM encryption + key rotation, replay-safe HMAC-SHA256 verification, and PG16 RLS integration tests
+- [x] **M9.2** (`PR #36`): SSRF-safe HTTPS/443 webhook dispatcher with DNS IP pinning (`webhook_ssrf.py`), currency-safe `cost_budget_usd` / `error_rate` / `eval_score_drop` / `worker_stale` evaluators, incident lifecycle + cooldown, atomic outbox persistence, and 5-attempt exponential-backoff delivery (`alerting_service.py`)
+- [x] **M9.3** (`PR #37` + `/alerts` console UI): `alerts:read`/`alerts:write` RBAC, encrypted webhook key config, `/api/v1/alerts/{rules,events,deliveries}` endpoints with `SecurityAuditLog` entries, BFF routes, and `/alerts` console page

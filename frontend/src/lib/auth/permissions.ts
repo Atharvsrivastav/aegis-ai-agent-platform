@@ -10,6 +10,8 @@ export const AEGIS_PERMISSIONS = {
   EVALUATIONS_WRITE: "evaluations:write",
   JOBS_READ: "jobs:read",
   JOBS_MANAGE: "jobs:manage",
+  ALERTS_READ: "alerts:read",
+  ALERTS_WRITE: "alerts:write",
   MEMBERS_MANAGE: "members:manage",
   ORG_ADMIN: "org:admin",
 } as const;

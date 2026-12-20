@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.orchestration.states import JobStatus
 from app.schemas.evaluation import EvaluatorConfig
 
-JobType = Literal["agent_execution", "evaluation_execution"]
+JobType = Literal[
+    "agent_execution",
+    "evaluation_execution",
+    "alert_evaluation",
+    "webhook_delivery",
+    "retention_cleanup",
+]
 
 _MAX_JOB_CONTEXT_BYTES = 16_384
 

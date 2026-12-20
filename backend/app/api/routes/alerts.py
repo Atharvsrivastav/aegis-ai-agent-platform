@@ -165,7 +165,7 @@ def create_alert_rule(
         actor_user_id=org_ctx.user_id,
         resource_type="alert_rule",
         resource_id=str(rule.id),
-        safe_metadata={
+        metadata={
             "metric_type": rule.metric_type,
             "has_webhook_secret": rule.webhook_secret_ciphertext is not None,
         },
@@ -234,7 +234,7 @@ def update_alert_rule(
         actor_user_id=org_ctx.user_id,
         resource_type="alert_rule",
         resource_id=str(rule.id),
-        safe_metadata={"is_active": rule.is_active},
+        metadata={"is_active": rule.is_active},
         commit=False,
     )
     db.commit()
@@ -265,7 +265,7 @@ def delete_alert_rule(
         actor_user_id=org_ctx.user_id,
         resource_type="alert_rule",
         resource_id=str(rule.id),
-        safe_metadata={},
+        metadata={},
         commit=False,
     )
     db.commit()

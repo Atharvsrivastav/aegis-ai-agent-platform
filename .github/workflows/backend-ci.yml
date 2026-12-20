@@ -89,6 +89,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci_compose_password
           AEGIS_API_DB_PASSWORD: ci_compose_api_db_password
+          SCHEDULER_DATABASE_URL: postgresql+psycopg://aegis_scheduler:ci_compose_sched_pw@postgres:5432/aegis
           API_KEY: ci_compose_api_key
           AEGIS_CONSOLE_ACCESS_SECRET: ci_compose_console_secret
         run: |

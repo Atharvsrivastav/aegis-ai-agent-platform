@@ -13,7 +13,7 @@ import signal
 import threading
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings, get_settings
@@ -27,6 +27,38 @@ from app.orchestration.scheduler import (
 )
 
 logger = logging.getLogger("aegis.scheduler")
+
+
+def verify_scheduler_db_role_least_privilege(engine: Engine, settings: Settings) -> None:
+    """Fail closed in staging/production if the scheduler DB role has elevated privileges."""
+    if engine.dialect.name != "postgresql":
+        return
+    if settings.environment not in {"staging", "production"}:
+        return
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                "SELECT rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+                "FROM pg_roles WHERE rolname = current_user"
+            )
+        ).one_or_none()
+    if row is None:
+        raise RuntimeError("Unable to verify scheduler PostgreSQL role attributes.")
+    rolname, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb = row
+    forbidden: list[str] = []
+    if rolsuper:
+        forbidden.append("SUPERUSER")
+    if rolbypassrls:
+        forbidden.append("BYPASSRLS")
+    if rolcreaterole:
+        forbidden.append("CREATEROLE")
+    if rolcreatedb:
+        forbidden.append("CREATEDB")
+    if forbidden:
+        raise RuntimeError(
+            f"Scheduler DB role {rolname!r} has forbidden privilege(s): {', '.join(forbidden)}. "
+            "Configure a dedicated least-privilege SCHEDULER_DATABASE_URL."
+        )
 
 
 def run_scheduler_cycle(
@@ -124,6 +156,11 @@ def main(argv: list[str] | None = None) -> int:
     settings: Settings = get_settings()
     configure_logging(settings)
     engine = create_db_engine(settings)
+    try:
+        verify_scheduler_db_role_least_privilege(engine, settings)
+    except Exception:
+        engine.dispose()
+        raise
     session_factory = create_session_factory(engine)
     try:
         if args.once:

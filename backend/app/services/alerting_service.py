@@ -322,7 +322,7 @@ def dispatch_webhook_delivery(
     previous_key_b64: str | None = None,
     previous_key_id: str | None = None,
     now: datetime | None = None,
-    sender: Callable[[str, bytes, dict[str, str]], WebhookHttpResult] = send_webhook_post,
+    sender: Callable[[str, bytes, dict[str, str]], WebhookHttpResult] | None = None,
     commit: bool = True,
 ) -> str:
     """Attempt one outbound delivery for a WebhookDelivery outbox row and record attempt."""
@@ -390,7 +390,8 @@ def dispatch_webhook_delivery(
         )
 
     attempt_number = delivery.attempt_count + 1
-    result = sender(rule.webhook_url, raw_body, headers)
+    resolved_sender = sender if sender is not None else send_webhook_post
+    result = resolved_sender(rule.webhook_url, raw_body, headers)
     delivery.attempt_count = attempt_number
 
     db.add(

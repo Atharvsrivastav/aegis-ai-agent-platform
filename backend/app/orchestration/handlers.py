@@ -24,11 +24,16 @@ from app.orchestration.schemas import (
 from app.schemas.agent import AgentRunCreateRequest, AgentRunInput
 from app.schemas.evaluation import EvaluationRunCreateRequest
 from app.services.agent_service import AgentNotFoundError
+from app.services.alerting_service import (
+    dispatch_webhook_delivery,
+    evaluate_rule_and_persist_outbox,
+)
 from app.services.evaluation_service import (
     DatasetNotFoundError,
     EvaluationRunNotFoundError,
     run_evaluation_suite,
 )
+from app.services.maintenance_service import purge_expired_auth_and_rate_limit_records
 from app.services.run_service import execute_agent_run
 
 
@@ -346,9 +351,143 @@ async def handle_evaluation_execution(
     )
 
 
+async def handle_alert_evaluation(
+    db: Session,
+    _settings: Settings,
+    job: ExecutionJob,
+) -> HandlerOutcome:
+    """Evaluate one tenant-scoped AlertRule and persist event + outbox atomically."""
+    org_err = _verify_active_organization(db, job.organization_id)
+    if org_err is not None:
+        return org_err
+
+    raw_rule_id = job.payload.get("rule_id") if isinstance(job.payload, dict) else None
+    if not raw_rule_id:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message="Missing rule_id in alert_evaluation job payload.",
+        )
+    try:
+        rule_id = uuid.UUID(str(raw_rule_id))
+    except ValueError:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message="Invalid rule_id UUID in alert_evaluation job payload.",
+        )
+
+    summary = evaluate_rule_and_persist_outbox(db, job.organization_id, rule_id)
+    return HandlerOutcome(
+        succeeded=True,
+        result_reference={
+            "rule_id": str(summary.rule_id),
+            "status": summary.status,
+            "reason": summary.reason,
+            "event_id": str(summary.event_id) if summary.event_id is not None else None,
+            "delivery_id": str(summary.delivery_id) if summary.delivery_id is not None else None,
+        },
+    )
+
+
+async def handle_webhook_delivery(
+    db: Session,
+    settings: Settings,
+    job: ExecutionJob,
+) -> HandlerOutcome:
+    """Dispatch one tenant-scoped WebhookDelivery outbox row with bounded retries."""
+    org_err = _verify_active_organization(db, job.organization_id)
+    if org_err is not None:
+        return org_err
+
+    raw_delivery_id = job.payload.get("delivery_id") if isinstance(job.payload, dict) else None
+    if not raw_delivery_id:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message="Missing delivery_id in webhook_delivery job payload.",
+        )
+    try:
+        delivery_id = uuid.UUID(str(raw_delivery_id))
+    except ValueError:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message="Invalid delivery_id UUID in webhook_delivery job payload.",
+        )
+
+    cur_key = (
+        settings.webhook_encryption_key.get_secret_value()
+        if settings.webhook_encryption_key is not None
+        else None
+    )
+    prev_key = (
+        settings.webhook_encryption_key_previous.get_secret_value()
+        if settings.webhook_encryption_key_previous is not None
+        else None
+    )
+    delivery_status = dispatch_webhook_delivery(
+        db,
+        job.organization_id,
+        delivery_id,
+        current_key_b64=cur_key,
+        current_key_id=settings.webhook_encryption_key_id,
+        previous_key_b64=prev_key,
+        previous_key_id=settings.webhook_encryption_key_previous_id,
+    )
+    if delivery_status == "retrying":
+        return HandlerOutcome(
+            succeeded=False,
+            result_reference={"delivery_id": str(delivery_id), "status": delivery_status},
+            error_category="provider_timeout",
+            error_message="Webhook delivery failed transiently and is scheduled for retry.",
+        )
+    return HandlerOutcome(
+        succeeded=True,
+        result_reference={"delivery_id": str(delivery_id), "status": delivery_status},
+    )
+
+
+async def handle_retention_cleanup(
+    db: Session,
+    _settings: Settings,
+    job: ExecutionJob,
+) -> HandlerOutcome:
+    """Purge expired auth sessions and stale rate-limit windows; never touches audit logs."""
+    org_err = _verify_active_organization(db, job.organization_id)
+    if org_err is not None:
+        return org_err
+
+    hours = 24
+    if isinstance(job.payload, dict) and job.payload.get("rate_limit_retention_hours") is not None:
+        try:
+            hours = int(job.payload["rate_limit_retention_hours"])
+        except (TypeError, ValueError):
+            return HandlerOutcome(
+                succeeded=False,
+                error_category="permanent_failure",
+                error_message="Invalid rate_limit_retention_hours in payload.",
+            )
+
+    try:
+        counts = purge_expired_auth_and_rate_limit_records(
+            db, rate_limit_retention_hours=hours, commit=True
+        )
+    except ValueError as exc:
+        return HandlerOutcome(
+            succeeded=False,
+            error_category="permanent_failure",
+            error_message=str(exc),
+        )
+    return HandlerOutcome(succeeded=True, result_reference=counts)
+
+
 JOB_HANDLERS: dict[str, JobHandlerFn] = {
     "agent_execution": handle_agent_execution,
     "evaluation_execution": handle_evaluation_execution,
+    "alert_evaluation": handle_alert_evaluation,
+    "webhook_delivery": handle_webhook_delivery,
+    "retention_cleanup": handle_retention_cleanup,
 }
 
 

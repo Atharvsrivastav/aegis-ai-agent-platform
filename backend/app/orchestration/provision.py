@@ -1,10 +1,10 @@
 """Provisioning, rotation, and revocation for database-verified worker identities (M8.2A)."""
 
 import argparse
-import os
-import sys
 import logging
+import os
 import re
+import sys
 import time
 import uuid
 from datetime import UTC, datetime

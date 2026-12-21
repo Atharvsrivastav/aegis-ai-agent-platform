@@ -71,6 +71,12 @@ def test_scheduler_least_privilege_role_enforces_exact_grants_and_rls() -> None:
             conn.execute(
                 text(f"GRANT SELECT, INSERT ON TABLE public.execution_jobs TO {sched_role}")
             )
+            conn.execute(
+                text(
+                    "GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
+                    f"TO {sched_role}"
+                )
+            )
 
             conn.execute(
                 text(
@@ -128,6 +134,12 @@ def test_scheduler_least_privilege_role_enforces_exact_grants_and_rls() -> None:
         with admin_engine.begin() as conn:
             conn.execute(
                 text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {sched_role}")
+            )
+            conn.execute(
+                text(
+                    "REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
+                    f"FROM {sched_role}"
+                )
             )
             conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
             conn.execute(text(f"DROP ROLE IF EXISTS {sched_role}"))

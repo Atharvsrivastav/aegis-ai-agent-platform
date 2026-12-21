@@ -72,6 +72,38 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
             with pytest.raises(RuntimeError, match="BYPASSRLS"):
                 provision_scheduler_identity(db, db_role=elevated_role, password=elevated_pw)
 
+        # 4. Existing role with unexpected role membership MUST fail closed
+        member_role = f"m9_sched_mem_{uuid.uuid4().hex[:10]}"
+        excess_role = f"m9_sched_exc_{uuid.uuid4().hex[:10]}"
+        try:
+            with admin_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"CREATE ROLE {member_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        f"NOBYPASSRLS NOINHERIT PASSWORD '{elevated_pw}'"
+                    )
+                )
+                conn.execute(text(f"GRANT aegis_app TO {member_role}"))
+                conn.execute(
+                    text(
+                        f"CREATE ROLE {excess_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                        f"NOBYPASSRLS NOINHERIT PASSWORD '{elevated_pw}'"
+                    )
+                )
+                conn.execute(text(f"GRANT SELECT ON TABLE public.users TO {excess_role}"))
+            with Session(admin_engine) as db:
+                with pytest.raises(RuntimeError, match="unexpected role membership"):
+                    provision_scheduler_identity(db, db_role=member_role, password=elevated_pw)
+                with pytest.raises(RuntimeError, match="excessive grant"):
+                    provision_scheduler_identity(db, db_role=excess_role, password=elevated_pw)
+        finally:
+            with admin_engine.begin() as conn:
+                conn.execute(
+                    text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {excess_role}")
+                )
+                conn.execute(text(f"DROP ROLE IF EXISTS {member_role}"))
+                conn.execute(text(f"DROP ROLE IF EXISTS {excess_role}"))
+
         sched_url = base_url.set(username=sched_role, password=sched_pw)
         sched_engine = create_engine(sched_url)
         verify_scheduler_db_role_least_privilege(sched_engine, _prod_settings(str(sched_url)))

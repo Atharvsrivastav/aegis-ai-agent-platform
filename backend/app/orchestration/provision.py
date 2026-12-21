@@ -2,7 +2,9 @@
 
 import argparse
 import logging
+import os
 import re
+import sys
 import time
 import uuid
 from datetime import UTC, datetime
@@ -1197,6 +1199,48 @@ def provision_scheduler_identity(
                 f"Existing scheduler role '{ident}' has forbidden privilege(s): "
                 f"{', '.join(forbidden)}."
             )
+        # Fail closed on unexpected role memberships
+        memberships: list[str] = list(
+            db.execute(
+                text(
+                    "SELECT r.rolname FROM pg_auth_members m "
+                    "JOIN pg_roles r ON r.oid = m.roleid "
+                    "JOIN pg_roles mem ON mem.oid = m.member "
+                    "WHERE mem.rolname = :r"
+                ),
+                {"r": ident},
+            )
+            .scalars()
+            .all()
+        )
+        if memberships:
+            raise RuntimeError(
+                f"Existing scheduler role '{ident}' has unexpected role membership(s): "
+                f"{', '.join(sorted(memberships))}."
+            )
+        # Fail closed on excessive grants to sensitive tables or DELETE privileges
+        excessive: list[str] = []
+        for tbl in ("users", "agent_runs", "execution_traces", "security_audit_logs"):
+            has_sel = bool(
+                db.execute(
+                    text("SELECT has_table_privilege(:r, :t, 'SELECT')"),
+                    {"r": ident, "t": f"public.{tbl}"},
+                ).scalar_one()
+            )
+            if has_sel:
+                excessive.append(f"SELECT on {tbl}")
+        if bool(
+            db.execute(
+                text("SELECT has_table_privilege(:r, 'public.alert_rules', 'DELETE')"),
+                {"r": ident},
+            ).scalar_one()
+        ):
+            excessive.append("DELETE on alert_rules")
+        if excessive:
+            raise RuntimeError(
+                f"Existing scheduler role '{ident}' has excessive grant(s): "
+                f"{', '.join(excessive)}."
+            )
         db.execute(
             text(
                 "SELECT set_config('aegis.tmp_pw', :pw, true)"
@@ -1253,8 +1297,10 @@ def main() -> None:
     parser.add_argument("--create-pg-roles", action="store_true")
     parser.add_argument("--api-role", default=None)
     parser.add_argument("--api-password", default=None)
+    parser.add_argument("--api-password-env", default="AEGIS_API_DB_PASSWORD")
     parser.add_argument("--scheduler-role", default=None)
     parser.add_argument("--scheduler-password", default=None)
+    parser.add_argument("--scheduler-password-env", default="AEGIS_SCHEDULER_DB_PASSWORD")
     args = parser.parse_args()
 
     if (
@@ -1273,23 +1319,45 @@ def main() -> None:
     try:
         with factory() as db:
             if args.api_role is not None:
-                if not args.api_password:
-                    parser.error("--api-password is required when --api-role is set.")
+                api_pw = args.api_password
+                if api_pw is not None:
+                    print(
+                        "WARNING: --api-password exposes secrets in process argv; "
+                        f"prefer setting {args.api_password_env}.",
+                        file=sys.stderr,
+                    )
+                else:
+                    api_pw = os.environ.get(args.api_password_env)
+                if not api_pw:
+                    parser.error(
+                        f"Set {args.api_password_env} env var (or --api-password) "
+                        "when --api-role is set."
+                    )
                 api_ident = provision_api_identity(
                     db,
                     db_role=args.api_role,
-                    password=args.api_password,
+                    password=api_pw,
                 )
                 print(f"Provisioned API role '{api_ident}' (NOBYPASSRLS, IN ROLE aegis_app).")
             if args.scheduler_role is not None:
-                if not args.scheduler_password:
+                sched_pw = args.scheduler_password
+                if sched_pw is not None:
+                    print(
+                        "WARNING: --scheduler-password exposes secrets in process argv; "
+                        f"prefer setting {args.scheduler_password_env}.",
+                        file=sys.stderr,
+                    )
+                else:
+                    sched_pw = os.environ.get(args.scheduler_password_env)
+                if not sched_pw:
                     parser.error(
-                        "--scheduler-password is required when --scheduler-role is set."
+                        f"Set {args.scheduler_password_env} env var (or --scheduler-password) "
+                        "when --scheduler-role is set."
                     )
                 sched_ident = provision_scheduler_identity(
                     db,
                     db_role=args.scheduler_role,
-                    password=args.scheduler_password,
+                    password=sched_pw,
                 )
                 print(
                     f"Provisioned scheduler role '{sched_ident}' "

@@ -35,7 +35,7 @@ services:
     command:
       - sh
       - -c
-      - alembic upgrade head && python -m app.orchestration.provision --api-role "$$AEGIS_API_DB_USER" --api-password "$$AEGIS_API_DB_PASSWORD"
+      - alembic upgrade head && python -m app.orchestration.provision --api-role "$$AEGIS_API_DB_USER"
     environment:
       ENVIRONMENT: production
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}

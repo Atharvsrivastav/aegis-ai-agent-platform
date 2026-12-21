@@ -4,7 +4,6 @@ import argparse
 import logging
 import os
 import re
-import sys
 import time
 import uuid
 from datetime import UTC, datetime
@@ -1296,10 +1295,8 @@ def main() -> None:
     parser.add_argument("--exec-password", default=None)
     parser.add_argument("--create-pg-roles", action="store_true")
     parser.add_argument("--api-role", default=None)
-    parser.add_argument("--api-password", default=None)
     parser.add_argument("--api-password-env", default="AEGIS_API_DB_PASSWORD")
     parser.add_argument("--scheduler-role", default=None)
-    parser.add_argument("--scheduler-password", default=None)
     parser.add_argument("--scheduler-password-env", default="AEGIS_SCHEDULER_DB_PASSWORD")
     args = parser.parse_args()
 
@@ -1309,8 +1306,9 @@ def main() -> None:
         and (args.worker_name is None or args.queue_role is None or args.exec_role is None)
     ):
         parser.error(
-            "Provide --api-role (with --api-password), --scheduler-role "
-            "(with --scheduler-password), and/or --worker-name, --queue-role, and --exec-role."
+            "Provide --api-role (with AEGIS_API_DB_PASSWORD), --scheduler-role "
+            "(with AEGIS_SCHEDULER_DB_PASSWORD), and/or --worker-name, "
+            "--queue-role, and --exec-role."
         )
 
     settings = get_settings()
@@ -1319,19 +1317,11 @@ def main() -> None:
     try:
         with factory() as db:
             if args.api_role is not None:
-                api_pw = args.api_password
-                if api_pw is not None:
-                    print(
-                        "WARNING: --api-password exposes secrets in process argv; "
-                        f"prefer setting {args.api_password_env}.",
-                        file=sys.stderr,
-                    )
-                else:
-                    api_pw = os.environ.get(args.api_password_env)
+                api_pw = os.environ.get(args.api_password_env)
                 if not api_pw:
                     parser.error(
-                        f"Set {args.api_password_env} env var (or --api-password) "
-                        "when --api-role is set."
+                        f"Environment variable {args.api_password_env} must be set "
+                        "when --api-role is provided."
                     )
                 api_ident = provision_api_identity(
                     db,
@@ -1340,19 +1330,11 @@ def main() -> None:
                 )
                 print(f"Provisioned API role '{api_ident}' (NOBYPASSRLS, IN ROLE aegis_app).")
             if args.scheduler_role is not None:
-                sched_pw = args.scheduler_password
-                if sched_pw is not None:
-                    print(
-                        "WARNING: --scheduler-password exposes secrets in process argv; "
-                        f"prefer setting {args.scheduler_password_env}.",
-                        file=sys.stderr,
-                    )
-                else:
-                    sched_pw = os.environ.get(args.scheduler_password_env)
+                sched_pw = os.environ.get(args.scheduler_password_env)
                 if not sched_pw:
                     parser.error(
-                        f"Set {args.scheduler_password_env} env var (or --scheduler-password) "
-                        "when --scheduler-role is set."
+                        f"Environment variable {args.scheduler_password_env} must be set "
+                        "when --scheduler-role is provided."
                     )
                 sched_ident = provision_scheduler_identity(
                     db,

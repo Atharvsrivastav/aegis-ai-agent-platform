@@ -1158,10 +1158,91 @@ def provision_api_identity(
     return ident
 
 
+def provision_scheduler_identity(
+    db: Session,
+    *,
+    db_role: str = "aegis_scheduler",
+    password: str,
+) -> str:
+    """Idempotently create or validate the least-privilege scheduler DB role.
+
+    Applies ONLY the verified minimum grants required by ``scheduler_runner.py`` while
+    preserving ``NOINHERIT``, ``NOBYPASSRLS``, and ``FORCE RLS``. Fails closed if an
+    existing role holds ``SUPERUSER``, ``BYPASSRLS``, ``CREATEROLE``, or ``CREATEDB``.
+    """
+    ident = _validate_pg_identifier(db_role)
+    if not password:
+        raise ValueError("Scheduler role password must not be empty.")
+
+    row = db.execute(
+        text(
+            "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+            "FROM pg_roles WHERE rolname = :r"
+        ),
+        {"r": ident},
+    ).one_or_none()
+    if row is not None:
+        rolsuper, rolbypassrls, rolcreaterole, rolcreatedb = row
+        forbidden: list[str] = []
+        if rolsuper:
+            forbidden.append("SUPERUSER")
+        if rolbypassrls:
+            forbidden.append("BYPASSRLS")
+        if rolcreaterole:
+            forbidden.append("CREATEROLE")
+        if rolcreatedb:
+            forbidden.append("CREATEDB")
+        if forbidden:
+            raise RuntimeError(
+                f"Existing scheduler role '{ident}' has forbidden privilege(s): "
+                f"{', '.join(forbidden)}."
+            )
+        db.execute(
+            text(
+                "SELECT set_config('aegis.tmp_pw', :pw, true)"
+            ),
+            {"pw": password},
+        )
+        db.execute(
+            text(
+                f"DO $$ BEGIN EXECUTE format("
+                f"'ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                f"NOBYPASSRLS NOINHERIT PASSWORD %L', "
+                f"'{ident}', current_setting('aegis.tmp_pw')); END $$;"
+            )
+        )
+    else:
+        db.execute(
+            text("SELECT set_config('aegis.tmp_pw', :pw, true)"),
+            {"pw": password},
+        )
+        db.execute(
+            text(
+                f"DO $$ BEGIN EXECUTE format("
+                f"'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                f"NOBYPASSRLS NOINHERIT PASSWORD %L', "
+                f"'{ident}', current_setting('aegis.tmp_pw')); END $$;"
+            )
+        )
+
+    db.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
+    db.execute(
+        text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) TO {ident}")
+    )
+    db.execute(text(f"GRANT SELECT ON TABLE public.organizations TO {ident}"))
+    db.execute(
+        text(f"GRANT SELECT, UPDATE (next_eval_at) ON TABLE public.alert_rules TO {ident}")
+    )
+    db.execute(text(f"GRANT SELECT ON TABLE public.webhook_deliveries TO {ident}"))
+    db.execute(text(f"GRANT SELECT, INSERT ON TABLE public.execution_jobs TO {ident}"))
+    db.commit()
+    return ident
+
+
 def main() -> None:
-    """CLI entrypoint for worker and API database identity provisioning."""
+    """CLI entrypoint for worker, API, and scheduler database identity provisioning."""
     parser = argparse.ArgumentParser(
-        description="Provision AEGIS worker and/or API database identities."
+        description="Provision AEGIS worker, API, and/or scheduler database identities."
     )
     parser.add_argument("--worker-name", default=None)
     parser.add_argument("--queue-role", default=None)
@@ -1172,14 +1253,18 @@ def main() -> None:
     parser.add_argument("--create-pg-roles", action="store_true")
     parser.add_argument("--api-role", default=None)
     parser.add_argument("--api-password", default=None)
+    parser.add_argument("--scheduler-role", default=None)
+    parser.add_argument("--scheduler-password", default=None)
     args = parser.parse_args()
 
-    if args.api_role is None and (
-        args.worker_name is None or args.queue_role is None or args.exec_role is None
+    if (
+        args.api_role is None
+        and args.scheduler_role is None
+        and (args.worker_name is None or args.queue_role is None or args.exec_role is None)
     ):
         parser.error(
-            "Provide --api-role (with --api-password) and/or "
-            "--worker-name, --queue-role, and --exec-role."
+            "Provide --api-role (with --api-password), --scheduler-role "
+            "(with --scheduler-password), and/or --worker-name, --queue-role, and --exec-role."
         )
 
     settings = get_settings()
@@ -1196,6 +1281,20 @@ def main() -> None:
                     password=args.api_password,
                 )
                 print(f"Provisioned API role '{api_ident}' (NOBYPASSRLS, IN ROLE aegis_app).")
+            if args.scheduler_role is not None:
+                if not args.scheduler_password:
+                    parser.error(
+                        "--scheduler-password is required when --scheduler-role is set."
+                    )
+                sched_ident = provision_scheduler_identity(
+                    db,
+                    db_role=args.scheduler_role,
+                    password=args.scheduler_password,
+                )
+                print(
+                    f"Provisioned scheduler role '{sched_ident}' "
+                    "(NOINHERIT, NOBYPASSRLS, minimum grants)."
+                )
             if args.worker_name is not None:
                 worker = provision_worker_identity(
                     db,

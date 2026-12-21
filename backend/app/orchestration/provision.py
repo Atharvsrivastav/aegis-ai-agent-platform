@@ -1307,7 +1307,8 @@ def main() -> None:
     ):
         parser.error(
             "Provide --api-role (with AEGIS_API_DB_PASSWORD), --scheduler-role "
-            "(with AEGIS_SCHEDULER_DB_PASSWORD), and/or --worker-name, --queue-role, and --exec-role."
+            "(with AEGIS_SCHEDULER_DB_PASSWORD), and/or --worker-name, "
+            "--queue-role, and --exec-role."
         )
 
     settings = get_settings()

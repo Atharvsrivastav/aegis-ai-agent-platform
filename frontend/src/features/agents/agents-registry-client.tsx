@@ -9,13 +9,22 @@ import { useToast } from "@/components/feedback/toast-provider";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
 import { formatDateTime, truncateId } from "@/lib/utils";
-import type { AgentDefinition } from "@/types/aegis";
+import type {
+  AgentDefinition,
+  ModelProvider,
+  ProviderCatalogEntry,
+  ProviderConnection,
+} from "@/types/aegis";
 
 export function AgentsRegistryClient({
   initialAgents,
+  catalog = [],
+  connections = [],
   permissions,
 }: {
   initialAgents: AgentDefinition[];
+  catalog?: ProviderCatalogEntry[];
+  connections?: ProviderConnection[];
   permissions?: readonly string[];
 }) {
   const canCreateAgent = permissions
@@ -27,10 +36,24 @@ export function AgentsRegistryClient({
   const [providerFilter, setProviderFilter] = useState("all");
   const [showCreate, setShowCreate] = useState(false);
 
+  const availableProviders = catalog.length > 0 ? catalog : [];
+  const preferredProvider =
+    availableProviders.find(
+      (p) =>
+        p.env_configured ||
+        connections.some((c) => c.provider === p.id && c.status === "healthy"),
+    ) ?? availableProviders[0];
+
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [provider, setProvider] = useState<"test" | "openai" | "anthropic">("test");
-  const [modelName, setModelName] = useState("test-model-v1");
+  const [provider, setProvider] = useState<ModelProvider>(
+    preferredProvider?.id ?? "openai",
+  );
+  const [providerConnectionId, setProviderConnectionId] = useState<string>("");
+  const [modelName, setModelName] = useState(
+    preferredProvider?.models[0]?.id ?? "gpt-4o-mini",
+  );
+  const [customModel, setCustomModel] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("You are a concise, reliable assistant.");
   const [temperature, setTemperature] = useState(0);
   const [maxTokens, setMaxTokens] = useState(512);
@@ -38,6 +61,28 @@ export function AgentsRegistryClient({
   const [maxTotalTokens, setMaxTotalTokens] = useState(4096);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const activeSpec = availableProviders.find((p) => p.id === provider);
+  const matchingConnections = connections.filter(
+    (c) => c.provider === provider && c.status !== "revoked",
+  );
+  const selectedConnection = matchingConnections.find(
+    (c) => c.id === providerConnectionId,
+  );
+  const discoveredIds = new Set(
+    (selectedConnection?.discovered_models ?? []).map((m) => m.id),
+  );
+  const catalogModels = activeSpec?.models ?? [];
+  const extraDiscovered = (selectedConnection?.discovered_models ?? []).filter(
+    (d) => !catalogModels.some((m) => m.id === d.id),
+  );
+  const effectiveModelName =
+    modelName === "__custom__" ? customModel.trim() : modelName;
+  const activeCapability = catalogModels.find((m) => m.id === effectiveModelName);
+  const hasCredentialReady =
+    provider === "test" ||
+    Boolean(selectedConnection && selectedConnection.status === "healthy") ||
+    Boolean(!providerConnectionId && activeSpec?.env_configured);
 
   const filtered = initialAgents.filter((a) => {
     const matchesSearch =
@@ -60,7 +105,8 @@ export function AgentsRegistryClient({
           name,
           description: description || null,
           model_provider: provider,
-          model_name: modelName,
+          model_name: effectiveModelName,
+          provider_connection_id: providerConnectionId || null,
           system_prompt: systemPrompt,
           configuration: {
             temperature: Number(temperature),
@@ -111,9 +157,19 @@ export function AgentsRegistryClient({
             className="rounded-md border border-zinc-800 bg-[#111114] px-2.5 py-1.5 text-xs text-zinc-200 focus:border-indigo-500 focus:outline-none"
           >
             <option value="all">All providers</option>
-            <option value="test">test</option>
-            <option value="openai">openai</option>
-            <option value="anthropic">anthropic</option>
+            {availableProviders.length > 0 ? (
+              availableProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.display_name}
+                </option>
+              ))
+            ) : (
+              <>
+                <option value="openai">OpenAI</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="google">Google Gemini</option>
+              </>
+            )}
           </select>
         </div>
         {canCreateAgent ? (
@@ -150,24 +206,87 @@ export function AgentsRegistryClient({
               <label className="block text-xs text-zinc-400">Provider</label>
               <select
                 value={provider}
-                onChange={(e) =>
-                  setProvider(e.target.value as "test" | "openai" | "anthropic")
-                }
+                onChange={(e) => {
+                  const next = e.target.value as ModelProvider;
+                  setProvider(next);
+                  setProviderConnectionId("");
+                  const spec = availableProviders.find((p) => p.id === next);
+                  setModelName(spec?.models[0]?.id ?? "");
+                  setCustomModel("");
+                }}
                 className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100"
               >
-                <option value="test">test</option>
-                <option value="openai">openai</option>
-                <option value="anthropic">anthropic</option>
+                {availableProviders.length > 0 ? (
+                  availableProviders.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.display_name}
+                    </option>
+                  ))
+                ) : (
+                  <>
+                    <option value="openai">OpenAI</option>
+                    <option value="anthropic">Anthropic</option>
+                    <option value="google">Google Gemini</option>
+                  </>
+                )}
               </select>
             </div>
             <div>
-              <label className="block text-xs text-zinc-400">Model Name</label>
-              <input
-                required
-                value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
+              <label className="block text-xs text-zinc-400">Provider Connection</label>
+              <select
+                value={providerConnectionId}
+                onChange={(e) => setProviderConnectionId(e.target.value)}
                 className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100"
-              />
+              >
+                <option value="">
+                  Central Env-Managed ({activeSpec?.env_configured ? "Ready" : "Not Configured"})
+                </option>
+                {matchingConnections.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-zinc-400">Model</label>
+              {catalogModels.length > 0 || extraDiscovered.length > 0 ? (
+                <select
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100"
+                >
+                  {catalogModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.display_name} ({m.id})
+                      {discoveredIds.has(m.id) ? " ✓" : ""}
+                    </option>
+                  ))}
+                  {extraDiscovered.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.display_name ?? d.id} (discovered)
+                    </option>
+                  ))}
+                  <option value="__custom__">Custom model ID...</option>
+                </select>
+              ) : (
+                <input
+                  required
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  placeholder="Enter model ID"
+                  className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              )}
+              {modelName === "__custom__" ? (
+                <input
+                  required
+                  value={customModel}
+                  onChange={(e) => setCustomModel(e.target.value)}
+                  placeholder="Exact provider model or deployment ID"
+                  className="mt-1.5 w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-xs text-zinc-100"
+                />
+              ) : null}
             </div>
             <div>
               <label className="block text-xs text-zinc-400">Temperature</label>
@@ -224,6 +343,46 @@ export function AgentsRegistryClient({
               />
             </div>
           </div>
+          {activeCapability || !hasCredentialReady ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-zinc-800 bg-[#09090b] px-3 py-2 text-[11px]">
+              {activeCapability ? (
+                <div className="flex flex-wrap gap-3 text-zinc-400">
+                  <span>
+                    Context:{" "}
+                    <strong className="text-zinc-200">
+                      {activeCapability.context_window?.toLocaleString() ?? "N/A"}
+                    </strong>
+                  </span>
+                  <span>
+                    Max output:{" "}
+                    <strong className="text-zinc-200">
+                      {activeCapability.max_output_tokens.toLocaleString()}
+                    </strong>
+                  </span>
+                  <span>
+                    Temperature:{" "}
+                    <strong className="text-zinc-200">
+                      {activeCapability.supports_temperature ? "Supported" : "Fixed"}
+                    </strong>
+                  </span>
+                  {activeCapability.input_cost_per_1m_usd ? (
+                    <span>
+                      Pricing: ${activeCapability.input_cost_per_1m_usd}/1M in · $
+                      {activeCapability.output_cost_per_1m_usd}/1M out
+                    </span>
+                  ) : null}
+                </div>
+              ) : (
+                <span className="text-zinc-400">Custom model selected.</span>
+              )}
+              {!hasCredentialReady ? (
+                <span className="text-amber-400">
+                  Warning: No verified credential configured for {provider}. Configure in
+                  Settings → Provider Connections before execution.
+                </span>
+              ) : null}
+            </div>
+          ) : null}
           <div>
             <label className="block text-xs text-zinc-400">System Prompt</label>
             <textarea
@@ -283,6 +442,16 @@ export function AgentsRegistryClient({
                   <td className="px-4 py-2.5 font-mono text-zinc-300">
                     <StatusBadge status={agent.model_provider} className="mr-1.5" />
                     {agent.model_name}
+                    {agent.validation_status ? (
+                      <StatusBadge
+                        status={
+                          agent.validation_status === "validated"
+                            ? "operational"
+                            : agent.validation_status
+                        }
+                        className="ml-2"
+                      />
+                    ) : null}
                   </td>
                   <td className="px-4 py-2.5 font-mono text-zinc-300">
                     {agent.configuration.max_total_tokens} tok

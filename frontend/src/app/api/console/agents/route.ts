@@ -10,13 +10,23 @@ import {
 const createAgentSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().max(2000).nullable().optional(),
-  model_provider: z.enum(["test", "openai", "anthropic"]),
+  model_provider: z.enum([
+    "openai",
+    "anthropic",
+    "google",
+    "openai_compatible",
+    "ollama",
+    "azure_openai",
+    "bedrock",
+    "test",
+  ]),
   model_name: z.string().min(1).max(120),
+  provider_connection_id: z.string().uuid().nullable().optional(),
   system_prompt: z.string().min(1).max(16000),
   configuration: z
     .object({
       temperature: z.number().min(0).max(2).default(0),
-      max_tokens: z.number().int().min(1).max(8192).default(512),
+      max_tokens: z.number().int().min(1).max(16384).default(512),
       timeout_seconds: z.number().int().min(1).max(60).default(30),
       max_total_tokens: z.number().int().min(1).max(128000).default(4096),
       test_behavior: z.string().nullable().optional(),

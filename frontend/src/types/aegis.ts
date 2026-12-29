@@ -1,4 +1,12 @@
-export type ModelProvider = "test" | "openai" | "anthropic";
+export type ModelProvider =
+  | "openai"
+  | "anthropic"
+  | "google"
+  | "openai_compatible"
+  | "ollama"
+  | "azure_openai"
+  | "bedrock"
+  | "test";
 export type RunStatus = "pending" | "running" | "completed" | "failed" | "timed_out";
 
 export interface PaginatedResponse<T> {
@@ -46,10 +54,69 @@ export interface AgentDefinition {
   description: string | null;
   model_provider: ModelProvider | string;
   model_name: string;
+  provider_connection_id?: string | null;
+  validation_status?: "validated" | "unvalidated" | "invalid" | string;
   system_prompt: string;
   configuration: AgentConfiguration;
   created_at: string;
   updated_at: string;
+}
+
+export interface ModelCapability {
+  id: string;
+  display_name: string;
+  context_window: number | null;
+  max_output_tokens: number;
+  supports_temperature: boolean;
+  supports_tools: boolean;
+  supports_structured_output: boolean;
+  input_cost_per_1m_usd: string | null;
+  output_cost_per_1m_usd: string | null;
+}
+
+export interface ProviderCatalogEntry {
+  id: ModelProvider;
+  display_name: string;
+  description: string;
+  supports_env_managed: boolean;
+  supports_byok: boolean;
+  supports_model_discovery: boolean;
+  requires_base_url: boolean;
+  env_configured: boolean;
+  config_fields: string[];
+  credential_fields: string[];
+  models: ModelCapability[];
+}
+
+export interface ProviderCatalogResponse {
+  environment: string;
+  providers: ProviderCatalogEntry[];
+}
+
+export interface ProviderConnection {
+  id: string;
+  organization_id: string;
+  name: string;
+  provider: ModelProvider | string;
+  auth_mode: "env_managed" | "byok" | string;
+  credential_hint: string | null;
+  encryption_key_id: string | null;
+  config: Record<string, unknown>;
+  status: "untested" | "healthy" | "error" | "revoked" | string;
+  last_tested_at: string | null;
+  last_error: string | null;
+  discovered_models: Array<{ id: string; display_name?: string | null }>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderConnectionTestResponse {
+  connection_id: string;
+  ok: boolean;
+  status: string;
+  message: string;
+  discovered_models: Array<{ id: string; display_name?: string | null }>;
+  tested_at: string;
 }
 
 export interface TokenUsage {

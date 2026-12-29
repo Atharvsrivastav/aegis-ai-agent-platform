@@ -17,6 +17,7 @@ from app.models.evaluation import (
 )
 from app.models.identity import Organization, OrganizationMembership, User
 from app.models.observability import ExecutionSpan, ExecutionTrace, ModelPricing
+from app.models.provider import ProviderConnection
 from app.models.rate_limit import ApiRateLimit
 from app.models.tool import ToolAuditLog, ToolPolicy
 from app.orchestration.identity_models import (
@@ -45,6 +46,7 @@ __all__ = [
     "ModelPricing",
     "Organization",
     "OrganizationMembership",
+    "ProviderConnection",
     "SecurityAuditLog",
     "TenantDbPrincipal",
     "ToolAuditLog",

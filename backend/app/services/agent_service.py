@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.agent import AgentDefinition
+from app.models.provider import ProviderConnection
 from app.runtime.schemas import AgentConfiguration
 from app.schemas.agent import AgentCreateRequest, AgentUpdateRequest
 
@@ -17,6 +18,36 @@ class AgentNameConflictError(Exception):
 
 class AgentNotFoundError(Exception):
     """Raised when an AgentDefinition cannot be found."""
+
+
+def _resolve_agent_connection_status(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    provider: str,
+    provider_connection_id: uuid.UUID | None,
+) -> str:
+    if provider_connection_id is None:
+        return "validated" if provider == "test" else "unvalidated"
+    conn = db.scalar(
+        select(ProviderConnection).where(
+            ProviderConnection.id == provider_connection_id,
+            ProviderConnection.organization_id == organization_id,
+        )
+    )
+    if conn is None:
+        raise ValueError("Selected provider connection was not found in this organization.")
+    if conn.provider != provider:
+        raise ValueError(
+            f"Provider connection '{conn.name}' is for '{conn.provider}', not '{provider}'."
+        )
+    if conn.status == "revoked":
+        raise ValueError(f"Provider connection '{conn.name}' has been revoked.")
+    if conn.status == "healthy":
+        return "validated"
+    if conn.status == "error":
+        return "invalid"
+    return "unvalidated"
 
 
 def create_agent(
@@ -35,12 +66,21 @@ def create_agent(
     if existing is not None:
         raise AgentNameConflictError(f"Agent '{payload.name}' already exists.")
 
+    validation_status = _resolve_agent_connection_status(
+        db,
+        organization_id=organization_id,
+        provider=payload.model_provider,
+        provider_connection_id=payload.provider_connection_id,
+    )
+
     agent = AgentDefinition(
         organization_id=organization_id,
         name=payload.name,
         description=payload.description,
         model_provider=payload.model_provider,
         model_name=payload.model_name,
+        provider_connection_id=payload.provider_connection_id,
+        validation_status=validation_status,
         system_prompt=payload.system_prompt,
         configuration=payload.configuration.model_dump(mode="json"),
     )
@@ -126,12 +166,27 @@ def update_agent(
             "test_behavior is only supported when model_provider is 'test'."
         )
 
+    new_conn_id = (
+        payload.provider_connection_id
+        if "provider_connection_id" in payload.model_fields_set
+        else agent.provider_connection_id
+    )
+    validation_status = _resolve_agent_connection_status(
+        db,
+        organization_id=organization_id,
+        provider=new_provider,
+        provider_connection_id=new_conn_id,
+    )
+
     if "description" in payload.model_fields_set:
         agent.description = payload.description
     if payload.model_provider is not None:
         agent.model_provider = payload.model_provider
     if payload.model_name is not None:
         agent.model_name = payload.model_name
+    if "provider_connection_id" in payload.model_fields_set:
+        agent.provider_connection_id = payload.provider_connection_id
+    agent.validation_status = validation_status
     if payload.system_prompt is not None:
         agent.system_prompt = payload.system_prompt
     if payload.configuration is not None:

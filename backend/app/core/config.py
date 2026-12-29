@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     webhook_encryption_key_previous: SecretStr | None = None
     webhook_encryption_key_previous_id: str | None = None
 
+    # Provider connection BYOK credential encryption keys (M10)
+    provider_encryption_key: SecretStr | None = None
+    provider_encryption_key_id: str = "v1"
+    provider_encryption_key_previous: SecretStr | None = None
+    provider_encryption_key_previous_id: str | None = None
+
     # Public registration & output secret redaction (M8.3)
     allow_public_registration: bool | None = None
     redact_persisted_secrets: bool = True
@@ -61,6 +67,21 @@ class Settings(BaseSettings):
     # LLM provider credentials (environment-only, never stored in DB)
     openai_api_key: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
+    google_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    groq_api_key: SecretStr | None = None
+    deepseek_api_key: SecretStr | None = None
+    mistral_api_key: SecretStr | None = None
+    openai_compatible_api_key: SecretStr | None = None
+    openai_compatible_base_url: str | None = None
+    ollama_base_url: str | None = None
+    azure_openai_api_key: SecretStr | None = None
+    azure_openai_endpoint: str | None = None
+    azure_openai_api_version: str = "2024-10-21"
+    aws_access_key_id: SecretStr | None = None
+    aws_secret_access_key: SecretStr | None = None
+    aws_session_token: SecretStr | None = None
+    aws_region: str | None = None
 
     # Execution safety limits
     default_execution_timeout_seconds: int = Field(default=30, ge=1, le=300)

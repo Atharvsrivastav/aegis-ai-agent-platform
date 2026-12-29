@@ -5,7 +5,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-ModelProvider = Literal["test", "openai", "anthropic"]
+from app.runtime.provider_registry import ProviderId
+
+ModelProvider = ProviderId
 RunStatus = Literal["pending", "running", "completed", "failed", "timed_out"]
 ErrorCategory = Literal[
     "timeout",

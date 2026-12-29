@@ -27,6 +27,7 @@ class AgentCreateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     model_provider: ModelProvider
     model_name: str = Field(min_length=1, max_length=120)
+    provider_connection_id: uuid.UUID | None = None
     system_prompt: str = Field(min_length=1, max_length=16000)
     configuration: AgentConfiguration = Field(default_factory=AgentConfiguration)
 
@@ -53,6 +54,8 @@ class AgentResponse(BaseModel):
     description: str | None
     model_provider: str
     model_name: str
+    provider_connection_id: uuid.UUID | None = None
+    validation_status: str = "unvalidated"
     system_prompt: str
     configuration: AgentConfiguration
     created_at: datetime
@@ -67,6 +70,7 @@ class AgentUpdateRequest(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     model_provider: ModelProvider | None = None
     model_name: str | None = Field(default=None, min_length=1, max_length=120)
+    provider_connection_id: uuid.UUID | None = None
     system_prompt: str | None = Field(default=None, min_length=1, max_length=16000)
     configuration: AgentConfiguration | None = None
 

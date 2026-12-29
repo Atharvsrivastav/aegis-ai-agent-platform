@@ -12,8 +12,10 @@ from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.settings import ModelSettings
 
 from app.core.config import Settings
+from app.runtime.provider_registry import get_model_capability
 from app.runtime.providers import (
     ProviderConfigurationError,
+    classify_provider_exception,
     estimate_cost_usd,
     resolve_model,
 )
@@ -80,6 +82,8 @@ class AgentExecutor:
         tool_guard: ToolGuard | None = None,
         timeout_override_seconds: float | None = None,
         max_total_tokens_override: int | None = None,
+        provider_credentials: dict[str, str] | None = None,
+        provider_config: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """Execute a single agent run with bounded duration, token limits, and spans."""
         active_tracer = tracer or ExecutionTracer()
@@ -124,10 +128,14 @@ class AgentExecutor:
             metadata={"provider": model_provider, "model": model_name},
         ) as init_meta:
             user_message = _format_user_input(prompt, context)
-            model_settings = ModelSettings(
-                temperature=config.temperature,
-                max_tokens=config.max_tokens,
-            )
+            cap = get_model_capability(model_provider, model_name)
+            if cap is not None and not cap.supports_temperature:
+                model_settings = ModelSettings(max_tokens=config.max_tokens)
+            else:
+                model_settings = ModelSettings(
+                    temperature=config.temperature,
+                    max_tokens=config.max_tokens,
+                )
             usage_limits = UsageLimits(total_tokens_limit=effective_token_budget)
             init_meta["timeout_seconds"] = effective_timeout
             init_meta["max_total_tokens"] = effective_token_budget
@@ -143,6 +151,8 @@ class AgentExecutor:
                     model_name=model_name,
                     settings=self._settings,
                     config=config,
+                    credentials=provider_credentials,
+                    connection_config=provider_config,
                 )
         except ProviderConfigurationError as exc:
             return ExecutionResult(
@@ -222,13 +232,12 @@ class AgentExecutor:
             )
         except Exception as exc:
             logger.warning("Agent execution failed with %s", type(exc).__name__)
+            known_secrets = tuple(
+                v for v in (provider_credentials or {}).values() if v
+            )
             return ExecutionResult(
                 status="failed",
-                error=RunError(
-                    category="provider_error",
-                    message=f"Provider execution failed ({type(exc).__name__}).",
-                    retryable=True,
-                ),
+                error=classify_provider_exception(exc, known_secrets=known_secrets),
             )
 
         with active_tracer.span(

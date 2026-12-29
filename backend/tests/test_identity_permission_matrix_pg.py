@@ -55,6 +55,8 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
     org_b = uuid.uuid4()
     rule_a = uuid.uuid4()
     rule_b = uuid.uuid4()
+    event_a = uuid.uuid4()
+    delivery_a = uuid.uuid4()
     agent_a = uuid.uuid4()
     agent_b = uuid.uuid4()
     run_a = uuid.uuid4()
@@ -88,6 +90,24 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     "(:rb, :b, 'Rule B', 'worker_stale', 1, now(), now(), now())"
                 ),
                 {"ra": rule_a, "rb": rule_b, "a": org_a, "b": org_b},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO alert_events "
+                    "(id, organization_id, rule_id, dedup_key, status, observed_value, "
+                    "threshold, triggered_at) "
+                    "VALUES (:ea, :a, :ra, :dk, 'firing', 2, 1, now())"
+                ),
+                {"ea": event_a, "a": org_a, "ra": rule_a, "dk": f"dk-{suffix}"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO webhook_deliveries "
+                    "(id, organization_id, event_id, notification_kind, idempotency_key, "
+                    "status, attempt_count, next_attempt_at, created_at) "
+                    "VALUES (:da, :a, :ea, 'initial', :ik, 'pending', 0, now(), now())"
+                ),
+                {"da": delivery_a, "a": org_a, "ea": event_a, "ik": f"wh-ik-{suffix}"},
             )
             conn.execute(
                 text(
@@ -270,12 +290,14 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
         sched_sf = sessionmaker(bind=sched_engine)
         counts_first = run_scheduler_cycle(sched_sf, limit=50, rate_limit_retention_hours=24)
         assert counts_first["alert_evaluations_enqueued"] >= 2
+        assert counts_first["webhook_deliveries_enqueued"] >= 1
         assert counts_first["retention_cleanups_enqueued"] >= 2
         # Repeated sweep is idempotent
         counts_second = run_scheduler_cycle(sched_sf, limit=50, rate_limit_retention_hours=24)
         assert counts_second["alert_evaluations_enqueued"] == 0
+        assert counts_second["webhook_deliveries_enqueued"] == 0
         assert counts_second["retention_cleanups_enqueued"] == 0
-        # Verify next_eval_at was actually advanced for rule_a
+        # Verify next_eval_at was actually advanced for rule_a and webhook job payload matches
         with admin_engine.begin() as conn:
             is_future = bool(
                 conn.execute(
@@ -284,6 +306,16 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 ).scalar_one()
             )
             assert is_future is True
+            wh_job = conn.execute(
+                text(
+                    "SELECT organization_id, job_type, payload FROM public.execution_jobs "
+                    "WHERE idempotency_key = :ik"
+                ),
+                {"ik": f"webhook_del:{delivery_a}:att:1"},
+            ).one()
+            assert wh_job.organization_id == org_a
+            assert wh_job.job_type == "webhook_delivery"
+            assert wh_job.payload == {"delivery_id": str(delivery_a)}
 
         # 3. Worker queue role: authorized SECURITY DEFINER RPC claims a real queued job
         wq_engine = create_engine(base_url.set(username=wq_role, password=pw))
@@ -293,10 +325,17 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             ).all()
             assert len(claimed) == 1
             row = claimed[0]._mapping
+            claimed_job_id = row["job_id"]
             assert row["organization_id"] in {org_a, org_b}
             assert row["status"] == "running"
             assert row["lease_token"]
             assert row["lease_expires_at"] is not None
+            # Second claim must not re-claim the same leased job
+            claimed_again = conn.execute(
+                text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")
+            ).all()
+            for r2 in claimed_again:
+                assert r2._mapping["job_id"] != claimed_job_id
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):

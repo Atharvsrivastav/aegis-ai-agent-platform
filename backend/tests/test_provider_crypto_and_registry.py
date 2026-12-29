@@ -93,6 +93,11 @@ def test_provider_registry_hides_test_in_staging_and_production() -> None:
         "openai",
         "anthropic",
         "google",
+        "nvidia",
+        "openrouter",
+        "groq",
+        "together",
+        "huggingface",
         "openai_compatible",
         "ollama",
         "azure_openai",
@@ -102,7 +107,7 @@ def test_provider_registry_hides_test_in_staging_and_production() -> None:
     for env in ("staging", "production"):
         prod_ids = {s.id for s in list_provider_specs(environment=env)}
         assert "test" not in prod_ids
-        assert len(prod_ids) == 7
+        assert len(prod_ids) == 12
 
     assert get_provider_spec("google") is not None
     cap = get_model_capability("openai", "gpt-4o")

@@ -547,11 +547,15 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
         adv_view_role = f"m9_reaper_view_{suffix}"
         adv_fn_role = f"m9_reaper_fn_{suffix}"
         adv_custom_fn_role = f"m9_reaper_cfn_{suffix}"
+        adv_agg_role = f"m9_reaper_agg_{suffix}"
+        adv_win_role = f"m9_reaper_win_{suffix}"
         adv_sch_role = f"m9_reaper_sch_{suffix}"
         adv_db_role = f"m9_reaper_db_{suffix}"
         adv_view_name = f"m9_reaper_v_{suffix}"
         adv_custom_fn_name = f"m9_custom_helper_{suffix}"
         adv_public_fn_name = f"m9_public_helper_{suffix}"
+        adv_agg_name = f"m9_adv_agg_{suffix}"
+        adv_win_name = f"m9_adv_win_{suffix}"
         with admin_engine.begin() as conn:
             conn.execute(text(f"CREATE ROLE {adv_rep_role} LOGIN REPLICATION PASSWORD 'badpw'"))
             for r_adv in (
@@ -560,6 +564,8 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                 adv_view_role,
                 adv_fn_role,
                 adv_custom_fn_role,
+                adv_agg_role,
+                adv_win_role,
                 adv_sch_role,
                 adv_db_role,
             ):
@@ -599,6 +605,35 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                     "RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'"
                 )
             )
+            conn.execute(
+                text(
+                    f"CREATE AGGREGATE public.{adv_agg_name}(INTEGER) "
+                    "(SFUNC = int4pl, STYPE = INTEGER)"
+                )
+            )
+            conn.execute(
+                text(f"REVOKE ALL ON FUNCTION public.{adv_agg_name}(INTEGER) FROM PUBLIC")
+            )
+            conn.execute(
+                text(
+                    f"GRANT EXECUTE ON FUNCTION public.{adv_agg_name}(INTEGER) "
+                    f"TO {adv_agg_role}"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION public.{adv_win_name}() "
+                    "RETURNS BIGINT LANGUAGE internal WINDOW STRICT AS 'window_row_number'"
+                )
+            )
+            conn.execute(
+                text(f"REVOKE ALL ON FUNCTION public.{adv_win_name}() FROM PUBLIC")
+            )
+            conn.execute(
+                text(
+                    f"GRANT EXECUTE ON FUNCTION public.{adv_win_name}() TO {adv_win_role}"
+                )
+            )
             conn.execute(text(f"GRANT CREATE ON SCHEMA public TO {adv_sch_role}"))
             db_name = base_url.database or "aegis"
             conn.execute(text(f"GRANT CREATE ON DATABASE {db_name} TO {adv_db_role}"))
@@ -612,6 +647,8 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                     adv_view_role,
                     adv_fn_role,
                     adv_custom_fn_role,
+                    adv_agg_role,
+                    adv_win_role,
                     adv_sch_role,
                     adv_db_role,
                 ):
@@ -625,6 +662,8 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                 )
         finally:
             with admin_engine.begin() as conn:
+                conn.execute(text(f"DROP AGGREGATE IF EXISTS public.{adv_agg_name}(INTEGER)"))
+                conn.execute(text(f"DROP FUNCTION IF EXISTS public.{adv_win_name}()"))
                 conn.execute(text(f"DROP FUNCTION IF EXISTS public.{adv_custom_fn_name}()"))
                 conn.execute(text(f"DROP FUNCTION IF EXISTS public.{adv_public_fn_name}()"))
                 conn.execute(text(f"DROP VIEW IF EXISTS public.{adv_view_name}"))
@@ -635,6 +674,8 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                     adv_view_role,
                     adv_fn_role,
                     adv_custom_fn_role,
+                    adv_agg_role,
+                    adv_win_role,
                     adv_sch_role,
                     adv_db_role,
                 ):

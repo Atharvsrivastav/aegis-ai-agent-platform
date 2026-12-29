@@ -60,6 +60,7 @@ def test_provider_connections_rls_isolation_pg() -> None:
 
         api_engine = create_engine(base_url.set(username=api_role, password=pw))
         with Session(api_engine) as db:
+            db.info["organization_id"] = str(org_a)
             db.execute(
                 text("SELECT set_config('app.current_organization_id', :o, true)"),
                 {"o": str(org_a)},

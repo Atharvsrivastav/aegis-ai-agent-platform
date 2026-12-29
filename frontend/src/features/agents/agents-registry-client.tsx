@@ -373,7 +373,7 @@ export function AgentsRegistryClient({
                   ) : null}
                 </div>
               ) : (
-                <span className="text-zinc-500">Custom model selected.</span>
+                <span className="text-zinc-400">Custom model selected.</span>
               )}
               {!hasCredentialReady ? (
                 <span className="text-amber-400">

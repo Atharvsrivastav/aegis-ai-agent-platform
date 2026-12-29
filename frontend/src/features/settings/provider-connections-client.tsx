@@ -205,7 +205,7 @@ export function ProviderConnectionsClient({
           >
             <div>
               <div className="font-medium text-zinc-200">{spec.display_name}</div>
-              <div className="text-[11px] text-zinc-500">
+              <div className="text-[11px] text-zinc-400">
                 {spec.models.length} catalog model{spec.models.length === 1 ? "" : "s"}
               </div>
             </div>
@@ -214,7 +214,7 @@ export function ProviderConnectionsClient({
                 <CheckCircle2 className="h-3 w-3" /> Env Ready
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-500">
+              <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
                 <AlertTriangle className="h-3 w-3" /> BYOK / Unset
               </span>
             )}
@@ -406,7 +406,7 @@ export function ProviderConnectionsClient({
                 </div>
               ) : null}
 
-              <div className="mt-2 flex flex-wrap gap-4 text-[11px] text-zinc-500">
+              <div className="mt-2 flex flex-wrap gap-4 text-[11px] text-zinc-400">
                 <span>
                   Models discovered: {conn.discovered_models?.length ?? 0}
                 </span>

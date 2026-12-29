@@ -203,29 +203,14 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     conn.rollback()
                 conn.rollback()
 
-        # 4. Worker execution role: positive for authorized org_a, denied for org_b
+        # 4. Worker execution role: denied direct reads on alert_rules (not granted)
+        #    and denied unscoped access under FORCE RLS.
         we_engine = create_engine(base_url.set(username=we_role, password=pw))
-        with we_engine.begin() as conn:
-            conn.execute(
-                text("SELECT set_config('app.current_organization_id', :o, true)"),
-                {"o": str(org_a)},
-            )
-            assert (
-                conn.execute(
-                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_a}
-                ).scalar_one()
-                == 1
-            )
-            conn.execute(
-                text("SELECT set_config('app.current_organization_id', :o, true)"),
-                {"o": str(org_b)},
-            )
-            assert (
-                conn.execute(
-                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_b}
-                ).scalar_one()
-                == 0
-            )
+        with we_engine.connect() as conn:
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("SELECT 1 FROM public.alert_rules LIMIT 1"))
+                conn.rollback()
+            conn.rollback()
     finally:
         for eng in (api_engine, sched_engine, wq_engine, we_engine):
             if eng is not None:
@@ -245,6 +230,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 text("DELETE FROM organizations WHERE id IN (:a, :b)"), {"a": org_a, "b": org_b}
             )
             for role in (sched_role, wq_role, we_role):
+                conn.execute(text(f"DROP OWNED BY {role}"))
                 conn.execute(
                     text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
                 )

@@ -62,6 +62,7 @@ def upgrade() -> None:
                     idempotency_key,
                     attempts,
                     max_attempts,
+                    cancel_requested,
                     scheduled_at,
                     created_at,
                     updated_at
@@ -76,6 +77,7 @@ def upgrade() -> None:
                     v_idem_key,
                     0,
                     3,
+                    FALSE,
                     p_now,
                     p_now,
                     p_now
@@ -136,6 +138,7 @@ def upgrade() -> None:
                     idempotency_key,
                     attempts,
                     max_attempts,
+                    cancel_requested,
                     scheduled_at,
                     created_at,
                     updated_at
@@ -150,6 +153,7 @@ def upgrade() -> None:
                     v_idem_key,
                     0,
                     1,
+                    FALSE,
                     p_now,
                     p_now,
                     p_now
@@ -203,6 +207,7 @@ def upgrade() -> None:
                     idempotency_key,
                     attempts,
                     max_attempts,
+                    cancel_requested,
                     scheduled_at,
                     created_at,
                     updated_at
@@ -220,6 +225,7 @@ def upgrade() -> None:
                     v_idem_key,
                     0,
                     2,
+                    FALSE,
                     p_now,
                     p_now,
                     p_now

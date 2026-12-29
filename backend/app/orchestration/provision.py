@@ -1550,10 +1550,10 @@ def provision_reaper_identity(
                         "SELECT EXISTS ("
                         "  SELECT 1 "
                         "  FROM pg_proc p2 "
-                        "  CROSS JOIN LATERAL "
-                        "    aclexplode(COALESCE(p2.proacl, ARRAY[]::aclitem[])) a "
+                        "  CROSS JOIN LATERAL aclexplode(p2.proacl) a "
                         "  JOIN role_tree rt ON rt.oid = a.grantee "
                         "  WHERE p2.oid::regprocedure::text = :fn "
+                        "    AND p2.proacl IS NOT NULL "
                         "    AND a.privilege_type = 'EXECUTE'"
                         ")"
                     ),

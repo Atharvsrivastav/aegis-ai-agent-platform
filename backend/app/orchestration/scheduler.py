@@ -11,7 +11,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.models.alerting import AlertRule, WebhookDelivery
@@ -38,6 +38,20 @@ def enqueue_due_alert_evaluations(
 ) -> int:
     """Enqueue alert_evaluation jobs for due active rules; safe under concurrent workers."""
     current = _ensure_utc(now)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        enqueued = int(
+            db.execute(
+                text(
+                    "SELECT public.aegis_scheduler_enqueue_due_alert_evaluations(:now, :limit)"
+                ),
+                {"now": current, "limit": limit},
+            ).scalar_one()
+        )
+        if commit:
+            db.commit()
+        if enqueued:
+            logger.info("scheduler.alert_evaluations_enqueued count=%d", enqueued)
+        return enqueued
     stmt = (
         select(AlertRule)
         .where(
@@ -88,6 +102,20 @@ def enqueue_due_webhook_deliveries(
 ) -> int:
     """Enqueue webhook_delivery jobs for due pending/retrying outbox rows."""
     current = _ensure_utc(now)
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        enqueued = int(
+            db.execute(
+                text(
+                    "SELECT public.aegis_scheduler_enqueue_due_webhook_deliveries(:now, :limit)"
+                ),
+                {"now": current, "limit": limit},
+            ).scalar_one()
+        )
+        if commit:
+            db.commit()
+        if enqueued:
+            logger.info("scheduler.webhook_deliveries_enqueued count=%d", enqueued)
+        return enqueued
     stmt = (
         select(WebhookDelivery)
         .where(

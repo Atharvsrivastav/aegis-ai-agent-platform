@@ -17,13 +17,14 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ProgrammingError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.orchestration.provision import (
     provision_api_identity,
     provision_scheduler_identity,
     provision_worker_identity,
 )
+from app.orchestration.scheduler_runner import run_scheduler_cycle
 
 POSTGRES_URL = os.environ.get("AEGIS_TEST_POSTGRES_URL")
 REQUIRE_POSTGRES = os.environ.get("AEGIS_REQUIRE_POSTGRES_TESTS") == "1"
@@ -244,10 +245,19 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 conn.rollback()
             conn.rollback()
 
-        # 2. Scheduler role: denied on sensitive tables, default-deny without tenant context
+        # 2. Scheduler role: denied direct reads on ALL tenant/sensitive tables (RPC-only)
         sched_engine = create_engine(base_url.set(username=sched_role, password=pw))
         with sched_engine.connect() as conn:
-            for denied_tbl in ("users", "agent_runs", "execution_traces", "security_audit_logs"):
+            for denied_tbl in (
+                "users",
+                "agent_runs",
+                "execution_traces",
+                "security_audit_logs",
+                "alert_rules",
+                "webhook_deliveries",
+                "execution_jobs",
+                "organizations",
+            ):
                 with pytest.raises(ProgrammingError):
                     conn.execute(text(f"SELECT 1 FROM public.{denied_tbl} LIMIT 1"))
                     conn.rollback()
@@ -256,61 +266,15 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 conn.execute(text("DELETE FROM public.alert_rules WHERE false"))
                 conn.rollback()
             conn.rollback()
-            assert (
-                conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one() == 0
-            )
-        # Scheduler role executes SELECT on alert_rules without InsufficientPrivilege
-        # and stays default-deny (0 rows) under FORCE RLS even with tenant GUC set.
-        with sched_engine.begin() as conn:
-            conn.execute(
-                text("SELECT set_config('app.current_organization_id', :o, true)"),
-                {"o": str(org_a)},
-            )
-            assert (
-                conn.execute(
-                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_a}
-                ).scalar_one()
-                == 0
-            )
-            assert (
-                conn.execute(
-                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_b}
-                ).scalar_one()
-                == 0
-            )
-        # Scheduler functional acceptance via least-privilege SECURITY DEFINER RPCs
-        with sched_engine.begin() as conn:
-            enqueued_evals = int(
-                conn.execute(
-                    text("SELECT public.aegis_scheduler_enqueue_due_alert_evaluations(now(), 50)")
-                ).scalar_one()
-            )
-            assert enqueued_evals >= 2
-            # Repeated sweep is idempotent (0 newly enqueued for already-advanced rules)
-            assert (
-                int(
-                    conn.execute(
-                        text(
-                            "SELECT public.aegis_scheduler_enqueue_due_alert_evaluations(now(), 50)"
-                        )
-                    ).scalar_one()
-                )
-                == 0
-            )
-            enqueued_ret = int(
-                conn.execute(
-                    text("SELECT public.aegis_scheduler_enqueue_retention_cleanup(now(), 24)")
-                ).scalar_one()
-            )
-            assert enqueued_ret >= 2
-            assert (
-                int(
-                    conn.execute(
-                        text("SELECT public.aegis_scheduler_enqueue_retention_cleanup(now(), 24)")
-                    ).scalar_one()
-                )
-                == 0
-            )
+        # End-to-end scheduler runtime wiring via run_scheduler_cycle()
+        sched_sf = sessionmaker(bind=sched_engine)
+        counts_first = run_scheduler_cycle(sched_sf, limit=50, rate_limit_retention_hours=24)
+        assert counts_first["alert_evaluations_enqueued"] >= 2
+        assert counts_first["retention_cleanups_enqueued"] >= 2
+        # Repeated sweep is idempotent
+        counts_second = run_scheduler_cycle(sched_sf, limit=50, rate_limit_retention_hours=24)
+        assert counts_second["alert_evaluations_enqueued"] == 0
+        assert counts_second["retention_cleanups_enqueued"] == 0
         # Verify next_eval_at was actually advanced for rule_a
         with admin_engine.begin() as conn:
             is_future = bool(
@@ -329,6 +293,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             ).all()
             assert len(claimed) == 1
             row = claimed[0]._mapping
+            assert row["organization_id"] in {org_a, org_b}
             assert row["status"] == "running"
             assert row["lease_token"]
             assert row["lease_expires_at"] is not None

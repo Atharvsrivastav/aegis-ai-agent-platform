@@ -132,14 +132,11 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
                 sconn.rollback()
             sconn.rollback()
 
-            visible_rules: int = sconn.execute(
-                text("SELECT COUNT(*) FROM public.alert_rules")
-            ).scalar_one()
-            assert visible_rules == 0
-            visible_deliveries: int = sconn.execute(
-                text("SELECT COUNT(*) FROM public.webhook_deliveries")
-            ).scalar_one()
-            assert visible_deliveries == 0
+            for rpc_only_table in ("alert_rules", "webhook_deliveries"):
+                with pytest.raises(ProgrammingError):
+                    sconn.execute(text(f"SELECT COUNT(*) FROM public.{rpc_only_table}"))
+                    sconn.rollback()
+                sconn.rollback()
     finally:
         if sched_engine is not None:
             sched_engine.dispose()

@@ -1270,15 +1270,6 @@ def provision_scheduler_identity(
 
     db.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
     db.execute(
-        text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) TO {ident}")
-    )
-    db.execute(text(f"GRANT SELECT ON TABLE public.organizations TO {ident}"))
-    db.execute(
-        text(f"GRANT SELECT, UPDATE (next_eval_at) ON TABLE public.alert_rules TO {ident}")
-    )
-    db.execute(text(f"GRANT SELECT ON TABLE public.webhook_deliveries TO {ident}"))
-    db.execute(text(f"GRANT SELECT, INSERT ON TABLE public.execution_jobs TO {ident}"))
-    db.execute(
         text(
             "GRANT EXECUTE ON FUNCTION "
             "public.aegis_scheduler_enqueue_due_alert_evaluations(TIMESTAMPTZ, INTEGER) "

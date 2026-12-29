@@ -82,24 +82,35 @@ def run_scheduler_cycle(
         counts["webhook_deliveries_enqueued"] = enqueue_due_webhook_deliveries(
             db, now=current, limit=limit
         )
-        active_org_ids = (
-            db.execute(
-                select(Organization.id).where(
-                    Organization.status == "active",
-                    Organization.is_legacy.is_(False),
-                )
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            counts["retention_cleanups_enqueued"] = int(
+                db.execute(
+                    text(
+                        "SELECT public.aegis_scheduler_enqueue_retention_cleanup(:now, :hours)"
+                    ),
+                    {"now": current, "hours": rate_limit_retention_hours},
+                ).scalar_one()
             )
-            .scalars()
-            .all()
-        )
-        for org_id in active_org_ids:
-            if enqueue_due_retention_cleanup(
-                db,
-                organization_id=org_id,
-                now=current,
-                rate_limit_retention_hours=rate_limit_retention_hours,
-            ):
-                counts["retention_cleanups_enqueued"] += 1
+            db.commit()
+        else:
+            active_org_ids = (
+                db.execute(
+                    select(Organization.id).where(
+                        Organization.status == "active",
+                        Organization.is_legacy.is_(False),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for org_id in active_org_ids:
+                if enqueue_due_retention_cleanup(
+                    db,
+                    organization_id=org_id,
+                    now=current,
+                    rate_limit_retention_hours=rate_limit_retention_hours,
+                ):
+                    counts["retention_cleanups_enqueued"] += 1
     return counts
 
 

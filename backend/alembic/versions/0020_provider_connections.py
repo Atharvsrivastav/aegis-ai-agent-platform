@@ -83,14 +83,14 @@ def upgrade() -> None:
         "agent_definitions",
         ["provider_connection_id"],
     )
-    op.create_foreign_key(
-        "fk_agent_definitions_org_provider_conn",
-        "agent_definitions",
-        "provider_connections",
-        ["organization_id", "provider_connection_id"],
-        ["organization_id", "id"],
-        ondelete="RESTRICT",
-    )
+    with op.batch_alter_table("agent_definitions") as batch_op:
+        batch_op.create_foreign_key(
+            "fk_agent_definitions_org_provider_conn",
+            "provider_connections",
+            ["organization_id", "provider_connection_id"],
+            ["organization_id", "id"],
+            ondelete="RESTRICT",
+        )
 
     if bind.dialect.name == "postgresql":
         op.execute("ALTER TABLE provider_connections ENABLE ROW LEVEL SECURITY")
@@ -123,11 +123,11 @@ def downgrade() -> None:
         op.execute(
             "DROP POLICY IF EXISTS provider_connections_tenant_isolation ON provider_connections"
         )
-    op.drop_constraint(
-        "fk_agent_definitions_org_provider_conn",
-        "agent_definitions",
-        type_="foreignkey",
-    )
+    with op.batch_alter_table("agent_definitions") as batch_op:
+        batch_op.drop_constraint(
+            "fk_agent_definitions_org_provider_conn",
+            type_="foreignkey",
+        )
     op.drop_index("ix_agent_definitions_provider_connection_id", table_name="agent_definitions")
     op.drop_column("agent_definitions", "validation_status")
     op.drop_column("agent_definitions", "provider_connection_id")

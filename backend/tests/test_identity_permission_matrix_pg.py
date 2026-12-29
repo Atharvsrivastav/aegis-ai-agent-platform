@@ -325,7 +325,8 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 text(
                     "INSERT INTO public.execution_jobs "
                     "(id, organization_id, job_type, status, priority, payload, idempotency_key, "
-                    "attempts, max_attempts, cancel_requested, scheduled_at, created_at, updated_at) "
+                    "attempts, max_attempts, cancel_requested, scheduled_at, "
+                    "created_at, updated_at) "
                     "VALUES (:id, :o, 'alert_evaluation', 'queued', 100, "
                     "jsonb_build_object('rule_id', CAST(:r AS text)), :ik, 0, 3, FALSE, "
                     "now(), now(), now())"

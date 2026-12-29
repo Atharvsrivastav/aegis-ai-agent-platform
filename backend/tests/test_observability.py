@@ -127,6 +127,11 @@ def test_trace_and_hierarchical_spans_created_on_run(client: TestClient) -> None
     assert by_trace.status_code == 200
     assert by_trace.json()["trace_id"] == trace["trace_id"]
 
+    obs_health = client.get("/api/v1/observability/health")
+    assert obs_health.status_code == 200
+    assert obs_health.json()["traces_count"] == 1
+    assert obs_health.json()["spans_count"] == len(spans)
+
 
 def test_failed_and_timeout_execution_telemetry(client: TestClient) -> None:
     """Failed and timed_out runs must persist ExecutionTraces with error_category."""

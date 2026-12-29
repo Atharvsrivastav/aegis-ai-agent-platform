@@ -249,7 +249,10 @@ def get_costs(
     summary="Check observability subsystem health",
 )
 def observability_health(
+    org_ctx: Annotated[
+        OrganizationContext, Depends(require_permission(Permission.OBSERVABILITY_READ))
+    ],
     db: Annotated[Session, Depends(get_db)],
 ) -> ObservabilityHealthResponse:
-    """Verify observability tables are operational."""
-    return check_observability_health(db)
+    """Verify observability tables are operational for the active organization."""
+    return check_observability_health(db, organization_id=org_ctx.organization_id)

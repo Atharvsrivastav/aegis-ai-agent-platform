@@ -137,8 +137,13 @@ export default async function SettingsPage() {
               cookie (<code className="text-zinc-200">aegis_console_session</code>).
             </li>
             <li>
-              • Current limitation: AEGIS uses a single-operator shared-key model without
-              multi-user identity or per-user RBAC.
+              • Multi-user organization membership and per-user RBAC (
+              <code className="text-zinc-200">owner</code>,{" "}
+              <code className="text-zinc-200">admin</code>,{" "}
+              <code className="text-zinc-200">developer</code>,{" "}
+              <code className="text-zinc-200">viewer</code>) are enforced on every
+              request alongside PostgreSQL{" "}
+              <code className="text-zinc-200">FORCE RLS</code>.
             </li>
             <li>
               • Tool permissions are enforced exclusively by backend{" "}

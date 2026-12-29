@@ -1291,8 +1291,8 @@ def main() -> None:
     parser.add_argument("--queue-role", default=None)
     parser.add_argument("--exec-role", default=None)
     parser.add_argument("--org-id", action="append", default=[], dest="org_ids")
-    parser.add_argument("--queue-password", default=None)
-    parser.add_argument("--exec-password", default=None)
+    parser.add_argument("--queue-password-env", default="AEGIS_WORKER_QUEUE_DB_PASSWORD")
+    parser.add_argument("--exec-password-env", default="AEGIS_WORKER_EXEC_DB_PASSWORD")
     parser.add_argument("--create-pg-roles", action="store_true")
     parser.add_argument("--api-role", default=None)
     parser.add_argument("--api-password-env", default="AEGIS_API_DB_PASSWORD")
@@ -1346,14 +1346,21 @@ def main() -> None:
                     "(NOINHERIT, NOBYPASSRLS, minimum grants)."
                 )
             if args.worker_name is not None:
+                queue_pw = os.environ.get(args.queue_password_env)
+                exec_pw = os.environ.get(args.exec_password_env)
+                if args.create_pg_roles and (not queue_pw or not exec_pw):
+                    parser.error(
+                        f"Environment variables {args.queue_password_env} and "
+                        f"{args.exec_password_env} must be set when --create-pg-roles is used."
+                    )
                 worker = provision_worker_identity(
                     db,
                     worker_name=args.worker_name,
                     queue_db_role=args.queue_role,
                     exec_db_role=args.exec_role,
                     organization_ids=[uuid.UUID(oid) for oid in args.org_ids],
-                    queue_password=args.queue_password,
-                    exec_password=args.exec_password,
+                    queue_password=queue_pw,
+                    exec_password=exec_pw,
                     create_pg_roles=args.create_pg_roles,
                 )
                 print(

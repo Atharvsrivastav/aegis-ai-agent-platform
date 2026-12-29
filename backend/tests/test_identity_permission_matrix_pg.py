@@ -1,11 +1,11 @@
-"""PostgreSQL 16 effective-permission matrix tests for AEGIS DB identities.
+"""PostgreSQL 16 effective-permission matrix tests for all four AEGIS DB identities.
 
-Covers:
-- API identity (``aegis_api`` member of ``aegis_app``)
-- Scheduler identity (``aegis_scheduler``, ``NOINHERIT``, minimum grants)
-- Worker queue identity (member of ``aegis_queue``, no direct domain table access)
-- Worker execution identity (``NOBYPASSRLS``, tenant-scoped)
-- ``PUBLIC`` execute denial on ``_aegis_rls_org_allowed(UUID)``
+Provisions and verifies:
+1. API identity (``provision_api_identity`` -> ``aegis_app`` member)
+2. Scheduler identity (``provision_scheduler_identity`` -> ``NOINHERIT``, minimum grants)
+3. Worker queue identity (``provision_worker_identity`` -> ``aegis_queue`` member)
+4. Worker execution identity (``provision_worker_identity`` -> tenant-scoped ``NOBYPASSRLS``)
+5. ``PUBLIC`` execute denial on ``public._aegis_rls_org_allowed(UUID)``
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.orchestration.provision import (
     provision_api_identity,
     provision_scheduler_identity,
+    provision_worker_identity,
 )
 
 POSTGRES_URL = os.environ.get("AEGIS_TEST_POSTGRES_URL")
@@ -36,35 +37,67 @@ pytestmark = [
 ]
 
 
-def test_effective_permission_matrix_across_all_identities() -> None:
+def test_effective_permission_matrix_across_all_four_identities() -> None:
     assert POSTGRES_URL is not None
     admin_engine = create_engine(POSTGRES_URL)
     base_url = make_url(POSTGRES_URL)
 
-    api_role = f"m9_mat_api_{uuid.uuid4().hex[:8]}"
-    sched_role = f"m9_mat_sch_{uuid.uuid4().hex[:8]}"
-    wq_role = f"m9_mat_wq_{uuid.uuid4().hex[:8]}"
+    suffix = uuid.uuid4().hex[:8]
+    api_role = f"m9_mat_api_{suffix}"
+    sched_role = f"m9_mat_sch_{suffix}"
+    wq_role = f"m9_mat_wq_{suffix}"
+    we_role = f"m9_mat_we_{suffix}"
+    worker_name = f"m9-mat-worker-{suffix}"
     pw = f"pw_{uuid.uuid4().hex}"
+
+    org_a = uuid.uuid4()
+    org_b = uuid.uuid4()
+    rule_a = uuid.uuid4()
+    rule_b = uuid.uuid4()
+    worker_id: uuid.UUID | None = None
 
     api_engine = None
     sched_engine = None
     wq_engine = None
+    we_engine = None
 
     try:
-        with Session(admin_engine) as db:
-            provision_api_identity(db, db_role=api_role, password=pw)
-            provision_scheduler_identity(db, db_role=sched_role, password=pw)
-
         with admin_engine.begin() as conn:
             conn.execute(
                 text(
-                    f"CREATE ROLE {wq_role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                    f"NOBYPASSRLS NOINHERIT PASSWORD '{pw}'"
-                )
+                    "INSERT INTO organizations (id, name, slug, status, created_at, updated_at) "
+                    "VALUES (:a, 'Mat Org A', :sa, 'active', now(), now()), "
+                    "(:b, 'Mat Org B', :sb, 'active', now(), now())"
+                ),
+                {"a": org_a, "b": org_b, "sa": f"mata-{suffix}", "sb": f"matb-{suffix}"},
             )
-            conn.execute(text(f"GRANT aegis_queue TO {wq_role}"))
+            conn.execute(
+                text(
+                    "INSERT INTO alert_rules "
+                    "(id, organization_id, name, metric_type, threshold, next_eval_at, "
+                    "created_at, updated_at) "
+                    "VALUES (:ra, :a, 'Rule A', 'worker_stale', 1, now(), now(), now()), "
+                    "(:rb, :b, 'Rule B', 'worker_stale', 1, now(), now(), now())"
+                ),
+                {"ra": rule_a, "rb": rule_b, "a": org_a, "b": org_b},
+            )
 
-            # Verify PUBLIC cannot execute _aegis_rls_org_allowed(UUID)
+        with Session(admin_engine) as db:
+            provision_api_identity(db, db_role=api_role, password=pw)
+            provision_scheduler_identity(db, db_role=sched_role, password=pw)
+            worker = provision_worker_identity(
+                db,
+                worker_name=worker_name,
+                queue_db_role=wq_role,
+                exec_db_role=we_role,
+                organization_ids=[org_a],
+                queue_password=pw,
+                exec_password=pw,
+                create_pg_roles=True,
+            )
+            worker_id = worker.id
+
+        with admin_engine.begin() as conn:
             pub_exec = bool(
                 conn.execute(
                     text(
@@ -75,8 +108,8 @@ def test_effective_permission_matrix_across_all_identities() -> None:
             )
             assert pub_exec is False
 
-            # Verify none of the identities hold SUPERUSER/BYPASSRLS/CREATEROLE/CREATEDB
-            for role in (api_role, sched_role, wq_role):
+            # All four roles must lack SUPERUSER / BYPASSRLS / CREATEROLE / CREATEDB
+            for role in (api_role, sched_role, wq_role, we_role):
                 attrs = conn.execute(
                     text(
                         "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
@@ -86,7 +119,6 @@ def test_effective_permission_matrix_across_all_identities() -> None:
                 ).one()
                 assert not any(attrs), f"{role} has forbidden role attribute(s): {attrs}"
 
-            # Verify exact role memberships
             api_members: set[str] = set(
                 conn.execute(
                     text(
@@ -118,18 +150,35 @@ def test_effective_permission_matrix_across_all_identities() -> None:
             )
             assert sched_members == set()
 
-        # 1. API role: default-deny without tenant context on FORCE RLS tables
+        # 1. API role: positive same-tenant read, negative cross-tenant & audit DELETE
         api_engine = create_engine(base_url.set(username=api_role, password=pw))
+        with api_engine.begin() as conn:
+            assert (
+                conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one() == 0
+            )
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :o, true)"),
+                {"o": str(org_a)},
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_a}
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_b}
+                ).scalar_one()
+                == 0
+            )
         with api_engine.connect() as conn:
-            cnt: int = conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one()
-            assert cnt == 0
-            # API role cannot drop/alter schema or modify security_audit_logs
             with pytest.raises(ProgrammingError):
                 conn.execute(text("DELETE FROM public.security_audit_logs WHERE false"))
                 conn.rollback()
             conn.rollback()
 
-        # 2. Scheduler role: allowed on exact columns/tables, denied on unrelated tables
+        # 2. Scheduler role: denied on sensitive tables, default-deny without tenant context
         sched_engine = create_engine(base_url.set(username=sched_role, password=pw))
         with sched_engine.connect() as conn:
             for denied_tbl in ("users", "agent_runs", "execution_traces", "security_audit_logs"):
@@ -137,6 +186,10 @@ def test_effective_permission_matrix_across_all_identities() -> None:
                     conn.execute(text(f"SELECT 1 FROM public.{denied_tbl} LIMIT 1"))
                     conn.rollback()
                 conn.rollback()
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("DELETE FROM public.alert_rules WHERE false"))
+                conn.rollback()
+            conn.rollback()
             assert (
                 conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one() == 0
             )
@@ -149,12 +202,35 @@ def test_effective_permission_matrix_across_all_identities() -> None:
                     conn.execute(text(f"SELECT 1 FROM public.{denied_tbl} LIMIT 1"))
                     conn.rollback()
                 conn.rollback()
+
+        # 4. Worker execution role: denied direct reads on alert_rules (not granted)
+        #    and denied unscoped access under FORCE RLS.
+        we_engine = create_engine(base_url.set(username=we_role, password=pw))
+        with we_engine.connect() as conn:
+            with pytest.raises(ProgrammingError):
+                conn.execute(text("SELECT 1 FROM public.alert_rules LIMIT 1"))
+                conn.rollback()
+            conn.rollback()
     finally:
-        for eng in (api_engine, sched_engine, wq_engine):
+        for eng in (api_engine, sched_engine, wq_engine, we_engine):
             if eng is not None:
                 eng.dispose()
         with admin_engine.begin() as conn:
-            for role in (sched_role, wq_role):
+            if worker_id is not None:
+                conn.execute(
+                    text("DELETE FROM worker_organization_scopes WHERE worker_id = :w"),
+                    {"w": worker_id},
+                )
+                conn.execute(
+                    text("DELETE FROM worker_principals WHERE worker_id = :w"),
+                    {"w": worker_id},
+                )
+                conn.execute(text("DELETE FROM workers WHERE id = :w"), {"w": worker_id})
+            conn.execute(
+                text("DELETE FROM organizations WHERE id IN (:a, :b)"), {"a": org_a, "b": org_b}
+            )
+            for role in (sched_role, wq_role, we_role):
+                conn.execute(text(f"DROP OWNED BY {role}"))
                 conn.execute(
                     text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
                 )
@@ -165,6 +241,6 @@ def test_effective_permission_matrix_across_all_identities() -> None:
                 )
             )
             conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
-            for role in (api_role, sched_role, wq_role):
+            for role in (api_role, sched_role, wq_role, we_role):
                 conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()

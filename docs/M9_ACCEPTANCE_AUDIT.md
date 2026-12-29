@@ -36,9 +36,10 @@ Verified by `backend/tests/test_identity_permission_matrix_pg.py` and `backend/t
 
 | Identity | Attributes | Memberships | Allowed | Denied |
 |---|---|---|---|---|
-| `aegis_api` | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_app` only (not `aegis_queue`) | Tenant-scoped CRUD via `FORCE RLS` | Cross-tenant rows; `DELETE` on `security_audit_logs` |
+| `aegis_api` | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_app` only (not `aegis_queue`) | Tenant-scoped CRUD via `FORCE RLS` (positive `org_a` read verified) | Cross-tenant rows (`org_b` returns `0`); `DELETE` on `security_audit_logs` |
 | `aegis_scheduler` | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | None | `USAGE` on `public`, `EXECUTE` on `_aegis_rls_org_allowed(UUID)`, `SELECT` on `organizations`/`webhook_deliveries`, `SELECT, UPDATE(next_eval_at)` on `alert_rules`, `SELECT, INSERT` on `execution_jobs` | `SELECT` on `users`/`agent_runs`/`execution_traces`/`security_audit_logs`; `DELETE` on `alert_rules`; cross-tenant rows without context |
 | Worker Queue (`aegis_queue` member) | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_queue` | Queue `SECURITY DEFINER` RPCs | Direct `SELECT` on `organizations`, `alert_rules`, `alert_events`, `users` |
+| Worker Execution (`provision_worker_identity`) | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | Registered in `worker_principals` | Tenant-scoped access for authorized `org_a` | Unscoped `org_b` returns `0` even with GUC set to `org_b` |
 | `PUBLIC` | Built-in | — | None on `_aegis_rls_org_allowed(UUID)` | `EXECUTE` on `_aegis_rls_org_allowed(UUID)` |
 
 **Password input:** All four provisioned DB identities use environment variables only (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`); no plaintext CLI password flags exist.

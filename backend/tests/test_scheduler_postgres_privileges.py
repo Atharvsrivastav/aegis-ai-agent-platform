@@ -137,6 +137,60 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
                     sconn.execute(text(f"SELECT COUNT(*) FROM public.{rpc_only_table}"))
                     sconn.rollback()
                 sconn.rollback()
+
+        # Legacy PR #54 grant reconciliation: seed old direct-table + RLS-helper grants,
+        # re-run provision_scheduler_identity(), and verify effective privileges are RPC-only.
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) TO {sched_role}")
+            )
+            conn.execute(text(f"GRANT SELECT ON TABLE public.organizations TO {sched_role}"))
+            conn.execute(
+                text(
+                    f"GRANT SELECT, UPDATE (next_eval_at) ON TABLE public.alert_rules "
+                    f"TO {sched_role}"
+                )
+            )
+            conn.execute(text(f"GRANT SELECT ON TABLE public.webhook_deliveries TO {sched_role}"))
+            conn.execute(
+                text(f"GRANT SELECT, INSERT ON TABLE public.execution_jobs TO {sched_role}")
+            )
+
+        with Session(admin_engine) as db:
+            provision_scheduler_identity(db, db_role=sched_role, password=pw)
+
+        with sched_engine.connect() as sconn:
+            for legacy_table in (
+                "organizations",
+                "alert_rules",
+                "webhook_deliveries",
+                "execution_jobs",
+            ):
+                with pytest.raises(ProgrammingError):
+                    sconn.execute(text(f"SELECT 1 FROM public.{legacy_table} LIMIT 1"))
+                    sconn.rollback()
+                sconn.rollback()
+            assert (
+                sconn.execute(
+                    text(
+                        "SELECT has_function_privilege("
+                        "current_user, 'public._aegis_rls_org_allowed(uuid)', 'EXECUTE')"
+                    )
+                ).scalar_one()
+                is False
+            )
+            for approved_rpc in (
+                "public.aegis_scheduler_enqueue_due_alert_evaluations(timestamptz, integer)",
+                "public.aegis_scheduler_enqueue_due_webhook_deliveries(timestamptz, integer)",
+                "public.aegis_scheduler_enqueue_retention_cleanup(timestamptz, integer)",
+            ):
+                assert (
+                    sconn.execute(
+                        text("SELECT has_function_privilege(current_user, :fn, 'EXECUTE')"),
+                        {"fn": approved_rpc},
+                    ).scalar_one()
+                    is True
+                )
     finally:
         if sched_engine is not None:
             sched_engine.dispose()

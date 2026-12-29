@@ -503,10 +503,21 @@ def get_cost_summary(
     )
 
 
-def check_observability_health(db: Session) -> ObservabilityHealthResponse:
+def check_observability_health(
+    db: Session,
+    *,
+    organization_id: uuid.UUID | None = None,
+) -> ObservabilityHealthResponse:
     """Verify observability tables are queryable and return current counts."""
-    traces_count: int = db.scalar(select(func.count()).select_from(ExecutionTrace)) or 0
-    spans_count: int = db.scalar(select(func.count()).select_from(ExecutionSpan)) or 0
+    trace_stmt = select(func.count()).select_from(ExecutionTrace)
+    span_stmt = select(func.count()).select_from(ExecutionSpan)
+    if organization_id is not None:
+        trace_stmt = trace_stmt.where(ExecutionTrace.organization_id == organization_id)
+        span_stmt = span_stmt.join(
+            ExecutionTrace, ExecutionSpan.trace_id == ExecutionTrace.trace_id
+        ).where(ExecutionTrace.organization_id == organization_id)
+    traces_count: int = db.scalar(trace_stmt) or 0
+    spans_count: int = db.scalar(span_stmt) or 0
     active_pricing: int = (
         db.scalar(
             select(func.count())

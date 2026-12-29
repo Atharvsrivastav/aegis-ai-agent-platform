@@ -278,12 +278,60 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 ).scalar_one()
                 == 0
             )
+        # Scheduler functional acceptance via least-privilege SECURITY DEFINER RPCs
+        with sched_engine.begin() as conn:
+            enqueued_evals = int(
+                conn.execute(
+                    text("SELECT public.aegis_scheduler_enqueue_due_alert_evaluations(now(), 50)")
+                ).scalar_one()
+            )
+            assert enqueued_evals >= 2
+            # Repeated sweep is idempotent (0 newly enqueued for already-advanced rules)
+            assert (
+                int(
+                    conn.execute(
+                        text(
+                            "SELECT public.aegis_scheduler_enqueue_due_alert_evaluations(now(), 50)"
+                        )
+                    ).scalar_one()
+                )
+                == 0
+            )
+            enqueued_ret = int(
+                conn.execute(
+                    text("SELECT public.aegis_scheduler_enqueue_retention_cleanup(now(), 24)")
+                ).scalar_one()
+            )
+            assert enqueued_ret >= 2
+            assert (
+                int(
+                    conn.execute(
+                        text("SELECT public.aegis_scheduler_enqueue_retention_cleanup(now(), 24)")
+                    ).scalar_one()
+                )
+                == 0
+            )
+        # Verify next_eval_at was actually advanced for rule_a
+        with admin_engine.begin() as conn:
+            is_future = bool(
+                conn.execute(
+                    text("SELECT next_eval_at > now() FROM public.alert_rules WHERE id = :r"),
+                    {"r": rule_a},
+                ).scalar_one()
+            )
+            assert is_future is True
 
-        # 3. Worker queue role: authorized SECURITY DEFINER RPC + denied direct table reads
+        # 3. Worker queue role: authorized SECURITY DEFINER RPC claims a real queued job
         wq_engine = create_engine(base_url.set(username=wq_role, password=pw))
         with wq_engine.begin() as conn:
-            rows = conn.execute(text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")).all()
-            assert rows == []
+            claimed = conn.execute(
+                text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")
+            ).all()
+            assert len(claimed) == 1
+            row = claimed[0]._mapping
+            assert row["status"] == "running"
+            assert row["lease_token"]
+            assert row["lease_expires_at"] is not None
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):

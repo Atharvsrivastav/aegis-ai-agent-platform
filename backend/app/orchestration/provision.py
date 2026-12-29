@@ -1278,6 +1278,27 @@ def provision_scheduler_identity(
     )
     db.execute(text(f"GRANT SELECT ON TABLE public.webhook_deliveries TO {ident}"))
     db.execute(text(f"GRANT SELECT, INSERT ON TABLE public.execution_jobs TO {ident}"))
+    db.execute(
+        text(
+            "GRANT EXECUTE ON FUNCTION "
+            "public.aegis_scheduler_enqueue_due_alert_evaluations(TIMESTAMPTZ, INTEGER) "
+            f"TO {ident}"
+        )
+    )
+    db.execute(
+        text(
+            "GRANT EXECUTE ON FUNCTION "
+            "public.aegis_scheduler_enqueue_due_webhook_deliveries(TIMESTAMPTZ, INTEGER) "
+            f"TO {ident}"
+        )
+    )
+    db.execute(
+        text(
+            "GRANT EXECUTE ON FUNCTION "
+            "public.aegis_scheduler_enqueue_retention_cleanup(TIMESTAMPTZ, INTEGER) "
+            f"TO {ident}"
+        )
+    )
     db.commit()
     return ident
 

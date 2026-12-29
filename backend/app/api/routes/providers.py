@@ -29,6 +29,7 @@ from app.services.provider_service import (
     ProviderConnectionNotFoundError,
     ProviderConnectionValidationError,
     create_provider_connection,
+    delete_provider_connection,
     list_provider_connections,
     revoke_provider_connection,
     test_provider_connection,
@@ -166,6 +167,30 @@ def patch_connection(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
         ) from exc
     return ProviderConnectionResponse.model_validate(conn)
+
+
+@router.delete(
+    "/connections/{connection_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a provider connection",
+)
+def delete_connection(
+    connection_id: uuid.UUID,
+    org_ctx: Annotated[OrganizationContext, Depends(require_permission(Permission.ORG_ADMIN))],
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """Delete an unreferenced organization provider connection."""
+    try:
+        delete_provider_connection(
+            db,
+            organization_id=org_ctx.organization_id,
+            connection_id=connection_id,
+            actor_user_id=org_ctx.user_id,
+        )
+    except ProviderConnectionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ProviderConnectionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.post(

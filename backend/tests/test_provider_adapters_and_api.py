@@ -344,3 +344,81 @@ def test_provider_api_crud_org_isolation_and_agent_binding(tmp_path: Path) -> No
             },
         )
         assert agent_b.status_code == 422
+
+        # Org B cannot delete Org A's connection
+        del_b = client.delete(
+            f"/api/v1/providers/connections/{conn_data['id']}",
+            headers=headers_b,
+        )
+        assert del_b.status_code == 404
+
+        # Cannot delete connection while referenced by an agent
+        del_conflict = client.delete(
+            f"/api/v1/providers/connections/{conn_data['id']}",
+            headers=headers_a,
+        )
+        assert del_conflict.status_code == 409
+
+        # Create & delete an unreferenced open-source provider connection (NVIDIA NIM)
+        nim_res = client.post(
+            "/api/v1/providers/connections",
+            headers=headers_a,
+            json={
+                "name": "nvidia-nim-temp",
+                "provider": "nvidia",
+                "auth_mode": "byok",
+                "credentials": {"api_key": "nvapi-test-secret-1234"},
+            },
+        )
+        assert nim_res.status_code == 201
+        nim_id = nim_res.json()["id"]
+
+        del_ok = client.delete(
+            f"/api/v1/providers/connections/{nim_id}",
+            headers=headers_a,
+        )
+        assert del_ok.status_code == 204
+
+
+def test_open_source_provider_presets_and_catalog_cost_fallback(
+    test_settings: Settings,
+) -> None:
+    """Verify NVIDIA, OpenRouter, Groq, Together, HuggingFace adapters and catalog pricing."""
+    from app.runtime.schemas import AgentConfiguration
+    from app.telemetry.pricing import calculate_cost_for_execution
+
+    for provider_id in ("nvidia", "openrouter", "groq", "together", "huggingface"):
+        model = resolve_model(
+            provider_id,
+            "test-model",
+            test_settings,
+            AgentConfiguration(),
+            credentials={"api_key": "test-key-xyz"},
+        )
+        assert isinstance(model, OpenAIChatModel)
+
+    app = create_app(test_settings)
+    with TestClient(app):
+        Base.metadata.create_all(bind=app.state.engine)
+        sf = app.state.session_factory
+        with sf() as db:
+            gem = calculate_cost_for_execution(
+                db,
+                provider="google",
+                model_name="gemini-2.5-flash",
+                input_tokens=405,
+                output_tokens=63,
+            )
+            assert gem.pricing_source == "catalog_reference"
+            assert gem.pricing_version == "catalog-v1"
+            assert gem.total_estimated_cost == Decimal("0.000099")
+
+            nim = calculate_cost_for_execution(
+                db,
+                provider="nvidia",
+                model_name="meta/llama-3.3-70b-instruct",
+                input_tokens=1000,
+                output_tokens=500,
+            )
+            assert nim.pricing_source == "catalog_reference"
+            assert nim.total_estimated_cost == Decimal("0.000000")

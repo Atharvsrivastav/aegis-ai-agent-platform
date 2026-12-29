@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { KeyRound, Plug, RefreshCw, ShieldOff, CheckCircle2, AlertTriangle } from "lucide-react";
+import { KeyRound, Plug, RefreshCw, ShieldOff, Trash2, CheckCircle2, AlertTriangle } from "lucide-react";
 import { useToast } from "@/components/feedback/toast-provider";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
@@ -42,6 +42,8 @@ export function ProviderConnectionsClient({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [rotatingId, setRotatingId] = useState<string | null>(null);
   const [rotateSecret, setRotateSecret] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const activeSpec = catalog.find((c) => c.id === provider);
 
@@ -170,6 +172,30 @@ export function ProviderConnectionsClient({
     setConnections((prev) => prev.map((c) => (c.id === conn.id ? data : c)));
     pushToast(`Connection '${conn.name}' revoked.`);
     router.refresh();
+  }
+
+  async function handleDelete(conn: ProviderConnection) {
+    setErrorMsg(null);
+    setDeletingId(conn.id);
+    try {
+      const res = await fetch(
+        `/api/console/providers/connections/${encodeURIComponent(conn.id)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { detail?: string };
+        setErrorMsg(data.detail ?? "Failed to delete connection.");
+        return;
+      }
+      setConnections((prev) => prev.filter((c) => c.id !== conn.id));
+      setConfirmDeleteId(null);
+      pushToast(`Connection '${conn.name}' deleted.`);
+      router.refresh();
+    } catch {
+      setErrorMsg("Network error while deleting connection.");
+    } finally {
+      setDeletingId(null);
+    }
   }
 
   return (
@@ -365,37 +391,70 @@ export function ProviderConnectionsClient({
                     {conn.credential_hint ? ` (${conn.credential_hint})` : ""}
                   </span>
                 </div>
-                {canManage && conn.status !== "revoked" ? (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={testingId === conn.id}
-                      onClick={() => handleTest(conn.id)}
-                      className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      {testingId === conn.id ? "Testing..." : "Test & Discover"}
-                    </button>
-                    {conn.auth_mode === "byok" ? (
+                {canManage ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {conn.status !== "revoked" ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={testingId === conn.id}
+                          onClick={() => handleTest(conn.id)}
+                          className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          {testingId === conn.id ? "Testing..." : "Test & Discover"}
+                        </button>
+                        {conn.auth_mode === "byok" ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRotatingId((cur) => (cur === conn.id ? null : conn.id))
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                          >
+                            <KeyRound className="h-3 w-3" />
+                            Rotate Key
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() => handleRevoke(conn)}
+                          className="inline-flex items-center gap-1 rounded border border-amber-800/70 bg-amber-950/30 px-2.5 py-1 text-[11px] text-amber-300 hover:bg-amber-950/60"
+                        >
+                          <ShieldOff className="h-3 w-3" />
+                          Revoke
+                        </button>
+                      </>
+                    ) : null}
+                    {confirmDeleteId === conn.id ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={deletingId === conn.id}
+                          onClick={() => handleDelete(conn)}
+                          className="inline-flex items-center gap-1 rounded border border-rose-600 bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          {deletingId === conn.id ? "Deleting..." : "Confirm Delete"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() =>
-                          setRotatingId((cur) => (cur === conn.id ? null : conn.id))
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800"
+                        onClick={() => setConfirmDeleteId(conn.id)}
+                        className="inline-flex items-center gap-1 rounded border border-rose-800/70 bg-rose-950/30 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-950/60"
                       >
-                        <KeyRound className="h-3 w-3" />
-                        Rotate Key
+                        <Trash2 className="h-3 w-3" />
+                        Delete
                       </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() => handleRevoke(conn)}
-                      className="inline-flex items-center gap-1 rounded border border-rose-800/70 bg-rose-950/30 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-950/60"
-                    >
-                      <ShieldOff className="h-3 w-3" />
-                      Revoke
-                    </button>
+                    )}
                   </div>
                 ) : null}
               </div>

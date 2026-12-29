@@ -48,3 +48,10 @@ export async function testProviderConnection(connectionId: string) {
     { method: "POST", timeoutMs: 20_000 },
   );
 }
+
+export async function deleteProviderConnection(connectionId: string) {
+  return aegisFetch<void>(
+    `/api/v1/providers/connections/${encodeURIComponent(connectionId)}`,
+    { method: "DELETE" },
+  );
+}

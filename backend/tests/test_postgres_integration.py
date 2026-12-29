@@ -143,7 +143,7 @@ def test_postgres_migration_upgrade_and_consistency(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0021_retention_cleanup_rpc"
+            assert version == "0022_seed_default_model_pricing"
         finally:
             engine.dispose()
 

@@ -64,6 +64,15 @@ def validate_provider_url(
     return cleaned
 
 
+_OPENAI_COMPAT_PRESETS: dict[str, tuple[str, str]] = {
+    "nvidia": ("https://integrate.api.nvidia.com/v1", "nvidia_api_key"),
+    "openrouter": ("https://openrouter.ai/api/v1", "openrouter_api_key"),
+    "groq": ("https://api.groq.com/openai/v1", "groq_api_key"),
+    "together": ("https://api.together.xyz/v1", "together_api_key"),
+    "huggingface": ("https://router.huggingface.co/v1", "huggingface_api_key"),
+}
+
+
 def _normalize_ollama_v1_url(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
     return cleaned if cleaned.endswith("/v1") else f"{cleaned}/v1"
@@ -89,6 +98,13 @@ def _resolve_env_credentials(
         return ({"api_key": key} if key else {}), merged_cfg
     if provider == "google":
         key = settings.google_api_key.get_secret_value() if settings.google_api_key else ""
+        return ({"api_key": key} if key else {}), merged_cfg
+    if provider in _OPENAI_COMPAT_PRESETS:
+        default_url, attr_name = _OPENAI_COMPAT_PRESETS[provider]
+        secret = getattr(settings, attr_name, None)
+        key = secret.get_secret_value() if secret else ""
+        if not merged_cfg.get("base_url"):
+            merged_cfg["base_url"] = default_url
         return ({"api_key": key} if key else {}), merged_cfg
     if provider == "openai_compatible":
         vendor = str(merged_cfg.get("vendor") or "").lower()
@@ -150,6 +166,8 @@ def has_env_credentials_for_provider(provider: str, settings: Settings) -> bool:
             and creds.get("aws_secret_access_key")
             and cfg.get("region")
         )
+    if provider in _OPENAI_COMPAT_PRESETS:
+        return bool(creds.get("api_key") and cfg.get("base_url"))
     if provider == "openai_compatible":
         return bool(creds.get("api_key") and cfg.get("base_url"))
     return bool(creds.get("api_key"))
@@ -300,16 +318,21 @@ def resolve_model(
             raise ProviderConfigurationError("GOOGLE_API_KEY is not configured.")
         return GoogleModel(model_name, provider=GoogleProvider(api_key=api_key))
 
-    if provider == "openai_compatible":
+    if provider in _OPENAI_COMPAT_PRESETS or provider == "openai_compatible":
+        default_url = (
+            _OPENAI_COMPAT_PRESETS[provider][0]
+            if provider in _OPENAI_COMPAT_PRESETS
+            else ""
+        )
         api_key = eff_creds.get("api_key", "").strip()
-        raw_base_url = str(merged_cfg.get("base_url") or "").strip()
+        raw_base_url = str(merged_cfg.get("base_url") or default_url).strip()
         if not raw_base_url:
             raise ProviderConfigurationError(
-                "OpenAI-compatible provider requires base_url."
+                f"{provider} provider requires base_url."
             )
         if not api_key:
             raise ProviderConfigurationError(
-                "OpenAI-compatible provider requires an API key."
+                f"{provider} provider requires an API key."
             )
         safe_url = validate_provider_url(raw_base_url, allow_http=allow_http)
         return OpenAIChatModel(
@@ -486,11 +509,16 @@ async def test_and_discover_provider(
                 ]
                 return True, f"Connected ({len(models)} models discovered).", models[:50]
 
-            if provider == "openai_compatible":
+            if provider in _OPENAI_COMPAT_PRESETS or provider == "openai_compatible":
+                default_url = (
+                    _OPENAI_COMPAT_PRESETS[provider][0]
+                    if provider in _OPENAI_COMPAT_PRESETS
+                    else ""
+                )
                 api_key = eff_creds.get("api_key", "").strip()
-                raw_url = str(merged_cfg.get("base_url") or "").strip()
+                raw_url = str(merged_cfg.get("base_url") or default_url).strip()
                 if not raw_url or not api_key:
-                    return False, "OpenAI-compatible provider requires base_url and api_key.", []
+                    return False, f"{provider} provider requires base_url and api_key.", []
                 safe_url = validate_provider_url(raw_url, allow_http=allow_http)
                 resp = await client.get(
                     f"{safe_url}/models",

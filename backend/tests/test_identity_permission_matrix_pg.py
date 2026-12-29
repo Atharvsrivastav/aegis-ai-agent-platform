@@ -540,14 +540,32 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
             # Idempotent repeat
             assert provision_reaper_identity(db, db_role=reaper_role, password=pw) == reaper_role
 
-        # Adversarial privilege checks: non-5-table grant, routine grant, schema CREATE
+        # Adversarial privilege checks: single unexpected privilege per role
         adv_tbl_role = f"m9_reaper_tbl_{suffix}"
+        adv_trunc_role = f"m9_reaper_trunc_{suffix}"
+        adv_view_role = f"m9_reaper_view_{suffix}"
         adv_fn_role = f"m9_reaper_fn_{suffix}"
         adv_sch_role = f"m9_reaper_sch_{suffix}"
+        adv_db_role = f"m9_reaper_db_{suffix}"
+        adv_view_name = f"m9_reaper_v_{suffix}"
         with admin_engine.begin() as conn:
-            for r_adv in (adv_tbl_role, adv_fn_role, adv_sch_role):
+            for r_adv in (
+                adv_tbl_role,
+                adv_trunc_role,
+                adv_view_role,
+                adv_fn_role,
+                adv_sch_role,
+                adv_db_role,
+            ):
                 conn.execute(text(f"CREATE ROLE {r_adv} LOGIN PASSWORD 'badpw'"))
             conn.execute(text(f"GRANT SELECT ON TABLE public.agent_definitions TO {adv_tbl_role}"))
+            conn.execute(
+                text(f"GRANT TRUNCATE ON TABLE public.agent_definitions TO {adv_trunc_role}")
+            )
+            conn.execute(text(f"CREATE VIEW public.{adv_view_name} AS SELECT 1 AS x"))
+            conn.execute(
+                text(f"GRANT SELECT ON public.{adv_view_name} TO {adv_view_role}")
+            )
             conn.execute(
                 text(
                     "GRANT EXECUTE ON FUNCTION "
@@ -555,16 +573,33 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                 )
             )
             conn.execute(text(f"GRANT CREATE ON SCHEMA public TO {adv_sch_role}"))
+            db_name = base_url.database or "aegis"
+            conn.execute(text(f"GRANT CREATE ON DATABASE {db_name} TO {adv_db_role}"))
 
         try:
             with Session(admin_engine) as db:
-                for r_adv in (adv_tbl_role, adv_fn_role, adv_sch_role):
+                for r_adv in (
+                    adv_tbl_role,
+                    adv_trunc_role,
+                    adv_view_role,
+                    adv_fn_role,
+                    adv_sch_role,
+                    adv_db_role,
+                ):
                     with pytest.raises(UnsafePostgresRoleError):
                         provision_reaper_identity(db, db_role=r_adv, password=pw)
                     db.rollback()
         finally:
             with admin_engine.begin() as conn:
-                for r_adv in (adv_tbl_role, adv_fn_role, adv_sch_role):
+                conn.execute(text(f"DROP VIEW IF EXISTS public.{adv_view_name}"))
+                for r_adv in (
+                    adv_tbl_role,
+                    adv_trunc_role,
+                    adv_view_role,
+                    adv_fn_role,
+                    adv_sch_role,
+                    adv_db_role,
+                ):
                     conn.execute(text(f"DROP OWNED BY {r_adv}"))
                     conn.execute(text(f"DROP ROLE IF EXISTS {r_adv}"))
 

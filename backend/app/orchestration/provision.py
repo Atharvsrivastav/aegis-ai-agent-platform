@@ -1382,6 +1382,57 @@ def provision_reaper_identity(
             raise UnsafePostgresRoleError(
                 f"Existing reaper role '{ident}' has CREATE privilege on schema public."
             )
+        if bool(
+            db.scalar(
+                text("SELECT has_database_privilege(:r, current_database(), 'CREATE')"),
+                {"r": ident},
+            )
+        ):
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' has CREATE privilege on current database."
+            )
+        owned_dbs: list[str] = [
+            str(r[0])
+            for r in db.execute(
+                text(
+                    "SELECT d.datname FROM pg_database d "
+                    "JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = :r"
+                ),
+                {"r": ident},
+            ).all()
+        ]
+        if owned_dbs:
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' owns database(s): {', '.join(owned_dbs)}."
+            )
+        owned_schemas: list[str] = [
+            str(r[0])
+            for r in db.execute(
+                text(
+                    "SELECT n.nspname FROM pg_namespace n "
+                    "JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = :r"
+                ),
+                {"r": ident},
+            ).all()
+        ]
+        if owned_schemas:
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' owns schema(s): {', '.join(owned_schemas)}."
+            )
+        owned_procs: list[str] = [
+            str(r[0])
+            for r in db.execute(
+                text(
+                    "SELECT p.oid::regprocedure::text FROM pg_proc p "
+                    "JOIN pg_roles r ON r.oid = p.proowner WHERE r.rolname = :r"
+                ),
+                {"r": ident},
+            ).all()
+        ]
+        if owned_procs:
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' owns routine(s): {', '.join(owned_procs)}."
+            )
         owned_objs: list[str] = [
             str(r[0])
             for r in db.execute(
@@ -1398,24 +1449,31 @@ def provision_reaper_identity(
                 f"Existing reaper role '{ident}' owns relation(s): "
                 f"{', '.join(str(o) for o in owned_objs)}."
             )
-        all_tables: list[str] = [
+        all_relations: list[str] = [
             str(r[0])
             for r in db.execute(
-                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")
+                text(
+                    "SELECT c.relname FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' "
+                    "  AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                    "ORDER BY 1"
+                )
             ).all()
         ]
-        for tbl in all_tables:
+        for rel in all_relations:
             if bool(
                 db.scalar(
                     text(
                         "SELECT has_table_privilege("
-                        ":r, :t, 'SELECT, INSERT, UPDATE, DELETE')"
+                        ":r, :t, "
+                        "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')"
                     ),
-                    {"r": ident, "t": f"public.{tbl}"},
+                    {"r": ident, "t": f"public.{rel}"},
                 )
             ):
                 raise UnsafePostgresRoleError(
-                    f"Existing reaper role '{ident}' has direct table privilege on {tbl}."
+                    f"Existing reaper role '{ident}' has direct relation privilege on {rel}."
                 )
         all_seqs: list[str] = [
             str(r[0])

@@ -66,6 +66,11 @@ def register_agent(
         )
     try:
         agent = create_agent(db, payload, organization_id=org_ctx.organization_id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
     except AgentNameConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

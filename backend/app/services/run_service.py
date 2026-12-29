@@ -4,7 +4,7 @@ import asyncio
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,10 +13,13 @@ from app.core.config import Settings
 from app.core.logging import redact_sensitive_data
 from app.models.agent import AgentRun
 from app.models.observability import ExecutionSpan, ExecutionTrace
+from app.models.provider import ProviderConnection
 from app.runtime.executor import AgentExecutor
+from app.runtime.providers import ProviderConfigurationError
 from app.runtime.schemas import AgentConfiguration, ExecutionResult, RunError
 from app.schemas.agent import AgentRunCreateRequest
 from app.services.agent_service import get_agent
+from app.services.provider_service import resolve_connection_runtime_auth
 from app.telemetry.pricing import CostBreakdown, calculate_cost_for_execution
 from app.telemetry.tracer import ExecutionTracer
 from app.tools.guard import ToolGuard
@@ -74,41 +77,82 @@ async def execute_agent_run(
         run_id=run.id,
         tracer=tracer,
     )
+    provider_credentials: dict[str, str] | None = None
+    provider_config: dict[str, Any] | None = None
+    if agent.provider_connection_id is not None:
+        conn = db.scalar(
+            select(ProviderConnection).where(
+                ProviderConnection.id == agent.provider_connection_id,
+                ProviderConnection.organization_id == agent.organization_id,
+            )
+        )
+        if conn is None:
+            result = ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="provider_auth_error",
+                    message="Configured provider connection was not found.",
+                    retryable=False,
+                ),
+            )
+            conn_error = True
+        else:
+            try:
+                provider_credentials, provider_config = resolve_connection_runtime_auth(
+                    conn, settings
+                )
+                conn_error = False
+            except ProviderConfigurationError as exc:
+                result = ExecutionResult(
+                    status="failed",
+                    error=RunError(
+                        category="provider_auth_error",
+                        message=str(exc),
+                        retryable=False,
+                    ),
+                )
+                conn_error = True
+    else:
+        conn_error = False
+
     executor = AgentExecutor(settings)
-    try:
-        result = await executor.execute(
-            model_provider=agent.model_provider,
-            model_name=agent.model_name,
-            system_prompt=agent.system_prompt,
-            config=config,
-            prompt=payload.input.prompt,
-            context=payload.input.context,
-            tracer=tracer,
-            tool_guard=tool_guard,
-            timeout_override_seconds=timeout_override_seconds,
-            max_total_tokens_override=max_total_tokens_override,
-        )
-    except asyncio.CancelledError:
-        db.rollback()
-        run.status = "failed"
-        run.error = {
-            "category": "timeout",
-            "message": "Agent execution was cancelled.",
-            "retryable": True,
-        }
-        run.completed_at = datetime.now(UTC)
-        db.commit()
-        raise
-    except Exception:
-        db.rollback()
-        result = ExecutionResult(
-            status="failed",
-            error=RunError(
-                category="internal_error",
-                message="Agent execution failed unexpectedly.",
-                retryable=False,
-            ),
-        )
+    if not conn_error:
+        try:
+            result = await executor.execute(
+                model_provider=agent.model_provider,
+                model_name=agent.model_name,
+                system_prompt=agent.system_prompt,
+                config=config,
+                prompt=payload.input.prompt,
+                context=payload.input.context,
+                tracer=tracer,
+                tool_guard=tool_guard,
+                timeout_override_seconds=timeout_override_seconds,
+                max_total_tokens_override=max_total_tokens_override,
+                provider_credentials=provider_credentials,
+                provider_config=provider_config,
+            )
+        except asyncio.CancelledError:
+            db.rollback()
+            run.status = "failed"
+            run.error = {
+                "category": "timeout",
+                "message": "Agent execution was cancelled.",
+                "retryable": True,
+            }
+            run.completed_at = datetime.now(UTC)
+            db.commit()
+            raise
+        except Exception:
+            db.rollback()
+            result = ExecutionResult(
+                status="failed",
+                error=RunError(
+                    category="internal_error",
+                    message="Agent execution failed unexpectedly.",
+                    retryable=False,
+                ),
+            )
 
     cost_breakdown = CostBreakdown()
     if result.token_usage is not None:
@@ -143,7 +187,11 @@ async def execute_agent_run(
         run.token_usage = (
             result.token_usage.model_dump(mode="json") if result.token_usage else None
         )
-        run.estimated_cost = cost_breakdown.total_estimated_cost
+        run.estimated_cost = (
+            cost_breakdown.total_estimated_cost
+            if cost_breakdown.total_estimated_cost is not None
+            else result.estimated_cost
+        )
         run.completed_at = datetime.now(UTC)
 
     root_status: Literal["ok", "error"] = (

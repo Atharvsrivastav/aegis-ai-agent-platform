@@ -56,6 +56,11 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
     rule_b = uuid.uuid4()
     agent_a = uuid.uuid4()
     agent_b = uuid.uuid4()
+    run_a = uuid.uuid4()
+    run_b = uuid.uuid4()
+    trace_a = uuid.uuid4()
+    trace_b = uuid.uuid4()
+    api_rule_a = uuid.uuid4()
     worker_id: uuid.UUID | None = None
 
     api_engine = None
@@ -92,6 +97,39 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     "(:ab, :b, 'Agent B', 'test', 'test', 'hi', '{}'::jsonb, now(), now())"
                 ),
                 {"aa": agent_a, "ab": agent_b, "a": org_a, "b": org_b},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO agent_runs "
+                    "(id, organization_id, agent_id, status, input, created_at) "
+                    "VALUES (:ra, :a, :aa, 'completed', '{}'::jsonb, now()), "
+                    "(:rb, :b, :ab, 'completed', '{}'::jsonb, now())"
+                ),
+                {"ra": run_a, "rb": run_b, "a": org_a, "b": org_b, "aa": agent_a, "ab": agent_b},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO execution_traces "
+                    "(id, organization_id, trace_id, run_id, agent_id, provider, model, status, "
+                    "started_at, duration_ms, input_tokens, output_tokens, total_tokens, "
+                    "retry_count, currency, metadata, created_at) "
+                    "VALUES (:ta, :a, :tida, :ra, :aa, 'test', 'test', 'completed', "
+                    "now(), 0.0, 0, 0, 0, 0, 'USD', '{}'::jsonb, now()), "
+                    "(:tb, :b, :tidb, :rb, :ab, 'test', 'test', 'completed', "
+                    "now(), 0.0, 0, 0, 0, 0, 'USD', '{}'::jsonb, now())"
+                ),
+                {
+                    "ta": trace_a,
+                    "tb": trace_b,
+                    "tida": f"tr-a-{suffix}",
+                    "tidb": f"tr-b-{suffix}",
+                    "ra": run_a,
+                    "rb": run_b,
+                    "a": org_a,
+                    "b": org_b,
+                    "aa": agent_a,
+                    "ab": agent_b,
+                },
             )
 
         with Session(admin_engine) as db:
@@ -184,6 +222,22 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 ).scalar_one()
                 == 0
             )
+            # Positive tenant-scoped write for API role
+            conn.execute(
+                text(
+                    "INSERT INTO public.alert_rules "
+                    "(id, organization_id, name, metric_type, threshold, next_eval_at, "
+                    "created_at, updated_at) "
+                    "VALUES (:id, :o, 'API Created Rule', 'worker_stale', 1, now(), now(), now())"
+                ),
+                {"id": api_rule_a, "o": org_a},
+            )
+            # Cross-tenant UPDATE affects 0 rows under RLS
+            updated = conn.execute(
+                text("UPDATE public.alert_rules SET name = 'Tampered' WHERE id = :r"),
+                {"r": rule_b},
+            ).rowcount
+            assert updated == 0
         with api_engine.connect() as conn:
             with pytest.raises(ProgrammingError):
                 conn.execute(text("DELETE FROM public.security_audit_logs WHERE false"))
@@ -205,9 +259,30 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             assert (
                 conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one() == 0
             )
+        # Positive authorized scheduler op: tenant-scoped read of alert_rules
+        with sched_engine.begin() as conn:
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :o, true)"),
+                {"o": str(org_a)},
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_a}
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_b}
+                ).scalar_one()
+                == 0
+            )
 
-        # 3. Worker queue role: denied direct reads on tenant domain & alerting tables
+        # 3. Worker queue role: authorized SECURITY DEFINER RPC + denied direct table reads
         wq_engine = create_engine(base_url.set(username=wq_role, password=pw))
+        with wq_engine.begin() as conn:
+            rows = conn.execute(text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")).all()
+            assert rows == []
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):
@@ -215,7 +290,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     conn.rollback()
                 conn.rollback()
 
-        # 4. Worker execution role: positive org_a & denied org_b read on agent_definitions
+        # 4. Worker execution role: positive org_a & denied org_b read on domain tables
         we_engine = create_engine(base_url.set(username=we_role, password=pw))
         with we_engine.begin() as conn:
             conn.execute(
@@ -229,6 +304,20 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 ).scalar_one()
                 == 1
             )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.agent_runs WHERE id = :id"),
+                    {"id": run_a},
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.execution_traces WHERE id = :id"),
+                    {"id": trace_a},
+                ).scalar_one()
+                == 1
+            )
             conn.execute(
                 text("SELECT set_config('app.current_organization_id', :o, true)"),
                 {"o": str(org_b)},
@@ -237,6 +326,20 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 conn.execute(
                     text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
                     {"id": agent_b},
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.agent_runs WHERE id = :id"),
+                    {"id": run_b},
+                ).scalar_one()
+                == 0
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.execution_traces WHERE id = :id"),
+                    {"id": trace_b},
                 ).scalar_one()
                 == 0
             )
@@ -260,6 +363,14 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     {"w": worker_id},
                 )
                 conn.execute(text("DELETE FROM workers WHERE id = :w"), {"w": worker_id})
+            conn.execute(
+                text("DELETE FROM execution_traces WHERE id IN (:ta, :tb)"),
+                {"ta": trace_a, "tb": trace_b},
+            )
+            conn.execute(
+                text("DELETE FROM agent_runs WHERE id IN (:ra, :rb)"),
+                {"ra": run_a, "rb": run_b},
+            )
             conn.execute(
                 text("DELETE FROM agent_definitions WHERE id IN (:aa, :ab)"),
                 {"aa": agent_a, "ab": agent_b},

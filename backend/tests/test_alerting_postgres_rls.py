@@ -45,7 +45,7 @@ def test_alerting_force_rls_enabled_and_migration_roundtrip() -> None:
     assert POSTGRES_URL is not None
     cfg = _alembic_config()
     command.downgrade(cfg, "0017_rls_default_deny_api_role")
-    command.upgrade(cfg, "0018_alerting_and_outbox")
+    command.upgrade(cfg, "head")
 
     engine = create_engine(POSTGRES_URL)
     try:

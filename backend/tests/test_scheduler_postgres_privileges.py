@@ -156,6 +156,7 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
                 )
             )
             conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
+            conn.execute(text(f"DROP OWNED BY {sched_role}"))
             conn.execute(text(f"DROP ROLE IF EXISTS {sched_role}"))
             conn.execute(text(f"DROP ROLE IF EXISTS {elevated_role}"))
         admin_engine.dispose()

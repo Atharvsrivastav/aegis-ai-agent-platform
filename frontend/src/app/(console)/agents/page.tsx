@@ -25,7 +25,7 @@ export default async function AgentsPage() {
     <div>
       <PageHeader
         title="Agent Registry"
-        description="Versioned agent definitions, provider connections, model capabilities, and tool policies."
+        description="Registered agent definitions, provider connections, model capabilities, and tool policies."
       />
       {result instanceof Error ? (
         <ErrorBanner detail={result.message} />

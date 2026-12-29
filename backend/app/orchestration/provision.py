@@ -336,7 +336,16 @@ def _validate_existing_pg_role(db: Session, *, db_role: str, role_kind: str) -> 
                 "ORDER BY 1"
             )
         ).all()
+        allowed_exec_fns = {
+            "aegis_purge_expired_auth_and_rate_limit_records(timestamp with time zone,integer)",
+            (
+                "public.aegis_purge_expired_auth_and_rate_limit_records"
+                "(timestamp with time zone,integer)"
+            ),
+        }
         for (fn_sig,) in exec_fn_rows:
+            if str(fn_sig) in allowed_exec_fns:
+                continue
             has_fn = bool(
                 db.scalar(
                     text("SELECT has_function_privilege(:rname, :fn, 'EXECUTE')"),
@@ -402,6 +411,25 @@ def _ensure_pg_role(
         if has_rls_fn:
             db.execute(
                 text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(uuid) TO {q_ident}")
+            )
+        has_purge_fn = bool(
+            db.scalar(
+                text(
+                    "SELECT 1 FROM pg_proc p "
+                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                    "WHERE ns.nspname = 'public' "
+                    "  AND p.proname = 'aegis_purge_expired_auth_and_rate_limit_records'"
+                )
+            )
+        )
+        if has_purge_fn:
+            db.execute(
+                text(
+                    "GRANT EXECUTE ON FUNCTION "
+                    "public.aegis_purge_expired_auth_and_rate_limit_records("
+                    "TIMESTAMPTZ, INTEGER) "
+                    f"TO {q_ident}"
+                )
             )
 
 

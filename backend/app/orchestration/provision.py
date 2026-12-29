@@ -1268,6 +1268,19 @@ def provision_scheduler_identity(
             )
         )
 
+    # Reconcile known legacy PR #54 direct-table and RLS-helper grants before applying
+    # the RPC-only least-privilege profile.
+    for legacy_tbl in (
+        "public.organizations",
+        "public.alert_rules",
+        "public.webhook_deliveries",
+        "public.execution_jobs",
+    ):
+        db.execute(text(f"REVOKE ALL PRIVILEGES ON TABLE {legacy_tbl} FROM {ident}"))
+    db.execute(
+        text(f"REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) FROM {ident}")
+    )
+
     db.execute(text(f"GRANT USAGE ON SCHEMA public TO {ident}"))
     db.execute(
         text(

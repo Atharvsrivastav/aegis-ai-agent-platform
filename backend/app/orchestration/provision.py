@@ -1509,8 +1509,12 @@ def provision_reaper_identity(
                 "FROM pg_proc p "
                 "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
                 "WHERE ns.nspname = 'public' "
-                "  AND p.prokind IN ('f', 'p') "
-                "  AND p.oid NOT IN (SELECT objid FROM pg_depend WHERE deptype = 'e') "
+                "  AND p.prokind IN ('f', 'p', 'a', 'w') "
+                "  AND NOT EXISTS ("
+                "    SELECT 1 FROM pg_depend d "
+                "    WHERE d.classid = 'pg_proc'::regclass "
+                "      AND d.objid = p.oid AND d.deptype = 'e'"
+                "  ) "
                 "ORDER BY 1"
             )
         ).all()

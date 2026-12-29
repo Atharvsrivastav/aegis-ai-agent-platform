@@ -4,12 +4,12 @@
 
 AEGIS is a production-oriented platform for executing AI agents, inspecting execution traces, evaluating outputs, controlling tool permissions, analyzing failures, and monitoring execution costs.
 
-> **Current Status:** Milestone 4 (Output Evaluation & Failure Analysis). Core FastAPI service, PostgreSQL/Alembic schema (migrations `0001`–`0006`), PydanticAI execution runtime, OpenTelemetry-compatible tracing, currency-safe cost accounting, default-deny tool guardrails, deterministic & tool-free LLM-as-judge evaluation suites, and `/api/v1/agents`, `/api/v1/observability`, `/api/v1/tools`, `/api/v1/evaluations` endpoints are implemented. The Next.js frontend is planned in the [Development Roadmap](docs/development-roadmap.md).
+> **Current Status:** Milestones 0–9 completed on `main` (verified in PostgreSQL 16 & Playwright CI; live cloud deployment not yet executed). Core FastAPI service, Alembic migrations `0001`–`0019`, PydanticAI execution runtime, tracing & cost intelligence, default-deny tool guardrails, evaluation suites, durable worker orchestration with separate queue/execution/reaper DB identities, Next.js 16.5.3 console, multi-tenant `FORCE RLS`, and proactive alerting/SSRF-safe webhooks are implemented. See the [Development Roadmap](docs/development-roadmap.md) and [M9 Acceptance Audit](docs/M9_ACCEPTANCE_AUDIT.md).
 
 ## Technology Stack
 
 - **Backend:** Python 3.12+, FastAPI, Pydantic v2, pydantic-settings, SQLAlchemy 2.0, Alembic, psycopg 3, Pytest
-- **Frontend (Planned):** Next.js, TypeScript, Tailwind CSS, shadcn/ui
+- **Frontend:** Next.js 16.5.3, TypeScript, Tailwind CSS, Vitest 5.1.2, Zod 4.6.7, Playwright
 - **AI Layer:** PydanticAI (`pydantic-ai-slim`), LLM provider abstraction (`test`, `openai`, `anthropic`), structured outputs
 - **Infrastructure:** Docker, Docker Compose, PostgreSQL 16, OpenTelemetry (planned), Redis (deferred until needed)
 

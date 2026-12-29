@@ -69,9 +69,30 @@ def test_worker_main_fails_closed_in_production_without_distinct_urls(
             "WORKER_EXEC_DATABASE_URL",
             "postgresql+psycopg://exec:pw@db:5432/aegis",
         )
+        monkeypatch.setenv(
+            "REAPER_DATABASE_URL",
+            "postgresql+psycopg://reaper:pw@db:5432/aegis",
+        )
         get_settings.cache_clear()
         with pytest.raises(SystemExit, match="distinct"):
             worker_main()
+
+        # Worker-only production mode succeeds in Settings without DATABASE_URL
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        monkeypatch.setenv(
+            "WORKER_QUEUE_DATABASE_URL",
+            "postgresql+psycopg://queue:pw@db:5432/aegis",
+        )
+        get_settings.cache_clear()
+        worker_only = get_settings()
+        assert worker_only.worker_queue_database_url is not None
+        assert worker_only.reaper_database_url is not None
+
+        # Missing REAPER_DATABASE_URL fails closed in production worker startup
+        monkeypatch.delenv("REAPER_DATABASE_URL", raising=False)
+        get_settings.cache_clear()
+        with pytest.raises(ValueError, match="DATABASE_URL"):
+            get_settings()
     finally:
         get_settings.cache_clear()
 

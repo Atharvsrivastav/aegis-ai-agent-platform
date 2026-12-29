@@ -94,11 +94,10 @@ services:
     environment:
       ENVIRONMENT: production
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DATABASE_URL: postgresql+psycopg://${AEGIS_API_DB_USER:-aegis_api}:${AEGIS_API_DB_PASSWORD:?AEGIS_API_DB_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
       WORKER_ID: ${WORKER_ID:-}
-      WORKER_QUEUE_DATABASE_URL: ${WORKER_QUEUE_DATABASE_URL:-}
-      WORKER_EXEC_DATABASE_URL: ${WORKER_EXEC_DATABASE_URL:-}
-      REAPER_DATABASE_URL: ${REAPER_DATABASE_URL:-}
+      WORKER_QUEUE_DATABASE_URL: ${WORKER_QUEUE_DATABASE_URL:?WORKER_QUEUE_DATABASE_URL must be set}
+      WORKER_EXEC_DATABASE_URL: ${WORKER_EXEC_DATABASE_URL:?WORKER_EXEC_DATABASE_URL must be set}
+      REAPER_DATABASE_URL: ${REAPER_DATABASE_URL:?REAPER_DATABASE_URL must be set}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
       DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
       API_KEY: ${API_KEY:?API_KEY must be set}
@@ -117,7 +116,7 @@ services:
       - aegis_internal
     stop_grace_period: 35s
     healthcheck:
-      test: ["CMD", "python", "-c", "import sys; from app.core.config import get_settings; from app.db.session import create_db_engine, check_database_connection; e=create_db_engine(get_settings()); ok=check_database_connection(e); e.dispose(); sys.exit(0 if ok else 1)"]
+      test: ["CMD", "python", "-c", "import sys; from app.core.config import get_settings; from app.db.session import create_db_engine, check_database_connection; s=get_settings(); urls=[s.worker_queue_database_url, s.worker_exec_database_url, s.reaper_database_url]; ok=all(bool(u) for u in urls) and all((lambda e: (check_database_connection(e), e.dispose())[0])(create_db_engine(s.model_copy(update={'database_url': u}))) for u in urls if u); sys.exit(0 if ok else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 10s

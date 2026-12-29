@@ -1,9 +1,9 @@
 # AEGIS Milestone 9 — Final Production Readiness & Acceptance Audit
 
-- **Audit Date:** 2026-12-21
+- **Audit Date:** 2026-12-29
 - **Repository:** `Atharvsrivastav/aegis-ai-agent-platform`
-- **Architecture:** Modular monolith (FastAPI + SQLAlchemy 2.0 + PostgreSQL 16 + Alembic `0018_alerting_and_outbox` + PydanticAI + Next.js 16.5.3 + Vitest 5.1.2 + Zod 4.6.7 + Playwright)
-- **Release-Readiness Verdict:** **`READY WITH RISKS`**
+- **Architecture:** Modular monolith (FastAPI + SQLAlchemy 2.0 + PostgreSQL 16 + Alembic `0019_scheduler_rpcs` + PydanticAI + Next.js 16.5.3 + Vitest 5.1.2 + Zod 4.6.7 + Playwright)
+- **Release-Readiness Verdict:** **`READY WITH RISKS`** (CI & PG16 verified; live production deployment not executed)
 
 ---
 
@@ -18,7 +18,10 @@
 | M9.4 Durable Worker Handlers (`alert_evaluation`, `webhook_delivery`, `retention_cleanup`) | PR `#39` (`e2f9f2d`), `handlers.py`, `test_worker_alerting_handlers.py` | **VERIFIED** |
 | M9.5 Idempotent `SKIP LOCKED` Enqueue Sweeps & Strict `JobType` Payload Schemas | PR `#40` (`af8a410`), `scheduler.py`, `schemas.py` | **VERIFIED** |
 | M9.6 Control-Plane Periodic Scheduler Entrypoint (`python -m app.orchestration.scheduler_runner`) | PR `#41` (`72f9324`), `scheduler_runner.py`, `test_scheduler_runner.py` | **VERIFIED** |
-| Supervised `scheduler` Service & `WEBHOOK_ENCRYPTION_KEY*` Env Wiring in `docker-compose.prod.yml` | This PR (validated by Docker Compose CI) | **VERIFIED (CI pending merge)** |
+| Supervised `scheduler` Service & `WEBHOOK_ENCRYPTION_KEY*` Env Wiring in `docker-compose.prod.yml` | Merged & validated by Docker Compose CI | **VERIFIED (CI; not deployed)** |
+| Scheduler `SECURITY DEFINER` RPCs & RPC-Only Runtime Wiring | PR `#54` (`dd9a2e8`), PR `#55` (`04d8185`), `0019_scheduler_rpcs`, `scheduler.py`, `scheduler_runner.py` | **VERIFIED (PG16 CI)** |
+| Legacy PR `#54` Scheduler Grant Reconciliation | PR `#56` (`ad4d862`), `provision.py`, `test_scheduler_postgres_privileges.py` | **VERIFIED (PG16 CI)** |
+| Webhook End-to-End Runtime Acceptance & Non-Reclaimable Queue Lease | PR `#57` (`9746692`), `test_identity_permission_matrix_pg.py` | **VERIFIED (PG16 CI)** |
 | Frontend npm Dependency Security | `zod@4.6.7`, `vitest@5.1.2`, `next@16.5.3`, `exceptions: []`, `check-npm-audit.mjs` passes | **VERIFIED** |
 
 ---
@@ -36,10 +39,10 @@ Verified by `backend/tests/test_identity_permission_matrix_pg.py` and `backend/t
 
 | Identity | Attributes | Memberships | Allowed | Denied |
 |---|---|---|---|---|
-| `aegis_api` | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_app` only (not `aegis_queue`) | Tenant-scoped CRUD via `FORCE RLS` (positive `org_a` read verified) | Cross-tenant rows (`org_b` returns `0`); `DELETE` on `security_audit_logs` |
-| `aegis_scheduler` | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | None | `USAGE` on `public`, `EXECUTE` on `_aegis_rls_org_allowed(UUID)`, `SELECT` on `organizations`/`webhook_deliveries`, `SELECT, UPDATE(next_eval_at)` on `alert_rules`, `SELECT, INSERT` on `execution_jobs` | `SELECT` on `users`/`agent_runs`/`execution_traces`/`security_audit_logs`; `DELETE` on `alert_rules`; cross-tenant rows without context |
-| Worker Queue (`aegis_queue` member) | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_queue` | Queue `SECURITY DEFINER` RPCs | Direct `SELECT` on `organizations`, `alert_rules`, `alert_events`, `users` |
-| Worker Execution (`provision_worker_identity`) | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | Registered in `worker_principals` | Tenant-scoped access for authorized `org_a` | Unscoped `org_b` returns `0` even with GUC set to `org_b` |
+| `aegis_api` | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_app` only (not `aegis_queue`) | Tenant-scoped CRUD (`SELECT`/`INSERT` on `alert_rules` under `org_a`) | Cross-tenant `SELECT` (`0` rows) & `UPDATE` (`0` rows) on `org_b`; `DELETE` on `security_audit_logs` |
+| `aegis_scheduler` | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | None | `USAGE` on `public`; `EXECUTE` only on `aegis_scheduler_enqueue_due_alert_evaluations`, `aegis_scheduler_enqueue_due_webhook_deliveries`, `aegis_scheduler_enqueue_retention_cleanup` (verified via `run_scheduler_cycle()` incl. webhook outbox & idempotency, plus legacy PR `#54` grant revocation) | Direct `SELECT` on `users`, `agent_runs`, `execution_traces`, `security_audit_logs`, `alert_rules`, `webhook_deliveries`, `execution_jobs`, `organizations`; `DELETE` on `alert_rules`; `EXECUTE` on `_aegis_rls_org_allowed(UUID)` |
+| Worker Queue (`aegis_queue` member) | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_queue` | Queue `SECURITY DEFINER` RPCs (`aegis_claim_next_jobs(1, 30, 30)` returns `job_id`, `organization_id`, `status='running'`, `lease_token`, `lease_expires_at`; second claim cannot re-claim same `job_id`) | Direct `SELECT` on `organizations`, `alert_rules`, `alert_events`, `users` |
+| Worker Execution (`provision_worker_identity`) | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | Registered in `worker_principals` | Tenant-scoped `org_a` reads on `agent_definitions`, `agent_runs`, `execution_traces` | Unscoped `org_b` returns `0` even with GUC set to `org_b`; direct `SELECT` on `alert_rules` denied |
 | `PUBLIC` | Built-in | — | None on `_aegis_rls_org_allowed(UUID)` | `EXECUTE` on `_aegis_rls_org_allowed(UUID)` |
 
 **Password input:** All four provisioned DB identities use environment variables only (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`); no plaintext CLI password flags exist.

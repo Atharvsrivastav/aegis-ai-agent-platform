@@ -496,7 +496,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
 
 
 def test_provision_reaper_identity_and_lease_recovery() -> None:
-    """Verify least-privilege reaper role provisioning, unsafe-role rejection, and lease recovery."""
+    """Verify least-privilege reaper provisioning, unsafe-role rejection, and lease recovery."""
     assert POSTGRES_URL is not None
     admin_engine = create_engine(POSTGRES_URL)
     base_url = make_url(POSTGRES_URL)
@@ -588,7 +588,10 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
         if reaper_engine is not None:
             reaper_engine.dispose()
         with admin_engine.begin() as conn:
-            conn.execute(text("DELETE FROM public.execution_jobs WHERE id = :id"), {"id": expired_job_id})
+            conn.execute(
+                text("DELETE FROM public.execution_jobs WHERE id = :id"),
+                {"id": expired_job_id},
+            )
             conn.execute(text("DELETE FROM organizations WHERE id = :o"), {"o": org_id})
             for role in (reaper_role, bad_role):
                 exists = conn.execute(

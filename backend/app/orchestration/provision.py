@@ -1492,7 +1492,10 @@ def main() -> None:
                     db_role=args.reaper_role,
                     password=reaper_pw,
                 )
-                print(f"Provisioned reaper role '{reaper_ident}' (NOBYPASSRLS, IN ROLE aegis_reaper).")
+                print(
+                    f"Provisioned reaper role '{reaper_ident}' "
+                    "(NOBYPASSRLS, IN ROLE aegis_reaper)."
+                )
             if args.worker_name is not None:
                 queue_pw = os.environ.get(args.queue_password_env)
                 exec_pw = os.environ.get(args.exec_password_env)

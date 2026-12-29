@@ -90,11 +90,16 @@ jobs:
           POSTGRES_PASSWORD: ci_compose_password
           AEGIS_API_DB_PASSWORD: ci_compose_api_db_password
           SCHEDULER_DATABASE_URL: postgresql+psycopg://aegis_scheduler:ci_compose_sched_pw@postgres:5432/aegis
+          WORKER_QUEUE_DATABASE_URL: postgresql+psycopg://aegis_wq:ci_compose_wq_pw@postgres:5432/aegis
+          WORKER_EXEC_DATABASE_URL: postgresql+psycopg://aegis_we:ci_compose_we_pw@postgres:5432/aegis
+          REAPER_DATABASE_URL: postgresql+psycopg://aegis_reaper:ci_compose_reaper_pw@postgres:5432/aegis
           API_KEY: ci_compose_api_key
           AEGIS_CONSOLE_ACCESS_SECRET: ci_compose_console_secret
         run: |
           docker compose -f docker-compose.yml config > /dev/null
           docker compose -f docker-compose.prod.yml config > /dev/null
+          ! env -u WORKER_QUEUE_DATABASE_URL docker compose -f docker-compose.prod.yml config > /dev/null 2>&1
+          ! env -u REAPER_DATABASE_URL docker compose -f docker-compose.prod.yml config > /dev/null 2>&1
 
       - name: Build backend & frontend production Docker images
         run: |

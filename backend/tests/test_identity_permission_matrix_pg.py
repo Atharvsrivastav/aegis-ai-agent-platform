@@ -261,6 +261,10 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 )
                 conn.execute(text("DELETE FROM workers WHERE id = :w"), {"w": worker_id})
             conn.execute(
+                text("DELETE FROM agent_definitions WHERE id IN (:aa, :ab)"),
+                {"aa": agent_a, "ab": agent_b},
+            )
+            conn.execute(
                 text("DELETE FROM organizations WHERE id IN (:a, :b)"), {"a": org_a, "b": org_b}
             )
             for role in (sched_role, wq_role, we_role):

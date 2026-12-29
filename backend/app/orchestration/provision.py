@@ -1382,30 +1382,28 @@ def provision_reaper_identity(
             raise UnsafePostgresRoleError(
                 f"Existing reaper role '{ident}' has CREATE privilege on schema public."
             )
-        owned_objs = (
-            db.execute(
+        owned_objs: list[str] = [
+            str(r[0])
+            for r in db.execute(
                 text(
                     "SELECT c.relname FROM pg_class c "
                     "JOIN pg_roles r ON r.oid = c.relowner "
                     "WHERE r.rolname = :r"
                 ),
                 {"r": ident},
-            )
-            .scalars()
-            .all()
-        )
+            ).all()
+        ]
         if owned_objs:
             raise UnsafePostgresRoleError(
                 f"Existing reaper role '{ident}' owns relation(s): "
                 f"{', '.join(str(o) for o in owned_objs)}."
             )
-        all_tables = (
-            db.execute(
+        all_tables: list[str] = [
+            str(r[0])
+            for r in db.execute(
                 text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")
-            )
-            .scalars()
-            .all()
-        )
+            ).all()
+        ]
         for tbl in all_tables:
             if bool(
                 db.scalar(
@@ -1419,17 +1417,16 @@ def provision_reaper_identity(
                 raise UnsafePostgresRoleError(
                     f"Existing reaper role '{ident}' has direct table privilege on {tbl}."
                 )
-        all_seqs = (
-            db.execute(
+        all_seqs: list[str] = [
+            str(r[0])
+            for r in db.execute(
                 text(
                     "SELECT c.relname FROM pg_class c "
                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "WHERE n.nspname = 'public' AND c.relkind = 'S' ORDER BY 1"
                 )
-            )
-            .scalars()
-            .all()
-        )
+            ).all()
+        ]
         for seq in all_seqs:
             if bool(
                 db.scalar(
@@ -1444,8 +1441,9 @@ def provision_reaper_identity(
             "public.aegis_recover_expired_leases("
             "integer, double precision, double precision)"
         )
-        fn_rows = (
-            db.execute(
+        fn_rows: list[str] = [
+            str(r[0])
+            for r in db.execute(
                 text(
                     "SELECT p.oid::regprocedure::text "
                     "FROM pg_proc p "
@@ -1455,10 +1453,8 @@ def provision_reaper_identity(
                     "       OR p.proname LIKE '_aegis\\_%' ESCAPE '\\') "
                     "ORDER BY 1"
                 )
-            )
-            .scalars()
-            .all()
-        )
+            ).all()
+        ]
         for fn_sig in fn_rows:
             if str(fn_sig) == allowed_reaper_fn:
                 continue

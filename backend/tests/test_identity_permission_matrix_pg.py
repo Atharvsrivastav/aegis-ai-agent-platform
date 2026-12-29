@@ -21,7 +21,9 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.orchestration.provision import (
+    UnsafePostgresRoleError,
     provision_api_identity,
+    provision_reaper_identity,
     provision_scheduler_identity,
     provision_worker_identity,
 )
@@ -490,4 +492,109 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
             for role in (api_role, sched_role, wq_role, we_role):
                 conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
+        admin_engine.dispose()
+
+
+def test_provision_reaper_identity_and_lease_recovery() -> None:
+    """Verify least-privilege reaper role provisioning, unsafe-role rejection, and lease recovery."""
+    assert POSTGRES_URL is not None
+    admin_engine = create_engine(POSTGRES_URL)
+    base_url = make_url(POSTGRES_URL)
+    suffix = uuid.uuid4().hex[:8]
+    reaper_role = f"m9_reaper_{suffix}"
+    bad_role = f"m9_reaper_bad_{suffix}"
+    pw = f"pw_{uuid.uuid4().hex}"
+    org_id = uuid.uuid4()
+    expired_job_id = uuid.uuid4()
+    reaper_engine = None
+
+    try:
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO organizations (id, name, slug, status, created_at, updated_at) "
+                    "VALUES (:o, 'Reaper Org', :s, 'active', now(), now())"
+                ),
+                {"o": org_id, "s": f"reaper-{suffix}"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO public.execution_jobs "
+                    "(id, organization_id, job_type, status, priority, payload, idempotency_key, "
+                    "attempts, max_attempts, cancel_requested, scheduled_at, "
+                    "lease_expires_at, worker_id, created_at, updated_at) "
+                    "VALUES (:id, :o, 'alert_evaluation', 'running', 0, "
+                    "'{}'::jsonb, :ik, 1, 3, FALSE, now() - interval '10 minutes', "
+                    "now() - interval '5 minutes', 'dead-worker', now(), now())"
+                ),
+                {"id": expired_job_id, "o": org_id, "ik": f"reaper-exp-{suffix}"},
+            )
+            conn.execute(text(f"CREATE ROLE {bad_role} LOGIN SUPERUSER PASSWORD 'badpw'"))
+
+        with Session(admin_engine) as db:
+            with pytest.raises(UnsafePostgresRoleError):
+                provision_reaper_identity(db, db_role=bad_role, password=pw)
+            db.rollback()
+            provisioned = provision_reaper_identity(db, db_role=reaper_role, password=pw)
+            assert provisioned == reaper_role
+            # Idempotent repeat
+            assert provision_reaper_identity(db, db_role=reaper_role, password=pw) == reaper_role
+
+        with admin_engine.begin() as conn:
+            attrs = conn.execute(
+                text(
+                    "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+                    "FROM pg_roles WHERE rolname = :r"
+                ),
+                {"r": reaper_role},
+            ).one()
+            assert not any(attrs)
+            members = set(
+                conn.execute(
+                    text(
+                        "SELECT r.rolname FROM pg_auth_members m "
+                        "JOIN pg_roles r ON r.oid = m.roleid "
+                        "JOIN pg_roles mem ON mem.oid = m.member "
+                        "WHERE mem.rolname = :r"
+                    ),
+                    {"r": reaper_role},
+                )
+                .scalars()
+                .all()
+            )
+            assert members == {"aegis_reaper"}
+
+        reaper_engine = create_engine(base_url.set(username=reaper_role, password=pw))
+        with reaper_engine.connect() as conn:
+            for denied_tbl in ("execution_jobs", "users", "alert_rules"):
+                with pytest.raises(ProgrammingError):
+                    conn.execute(text(f"SELECT 1 FROM public.{denied_tbl} LIMIT 1"))
+                    conn.rollback()
+                conn.rollback()
+
+        with reaper_engine.begin() as conn:
+            recovered = conn.execute(
+                text("SELECT * FROM public.aegis_recover_expired_leases(10, 2.0, 60.0)")
+            ).all()
+            assert any(r._mapping["job_id"] == expired_job_id for r in recovered)
+
+        with admin_engine.begin() as conn:
+            status = conn.execute(
+                text("SELECT status FROM public.execution_jobs WHERE id = :id"),
+                {"id": expired_job_id},
+            ).scalar_one()
+            assert status == "retrying"
+    finally:
+        if reaper_engine is not None:
+            reaper_engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(text("DELETE FROM public.execution_jobs WHERE id = :id"), {"id": expired_job_id})
+            conn.execute(text("DELETE FROM organizations WHERE id = :o"), {"o": org_id})
+            for role in (reaper_role, bad_role):
+                exists = conn.execute(
+                    text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}
+                ).scalar_one_or_none()
+                if exists:
+                    conn.execute(text(f"DROP OWNED BY {role}"))
+                    conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()

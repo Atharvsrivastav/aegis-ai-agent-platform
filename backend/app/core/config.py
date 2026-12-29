@@ -101,7 +101,12 @@ class Settings(BaseSettings):
     def validate_non_dev_database_url(self) -> Self:
         """Prevent staging/production deployments from using insecure defaults."""
         if self.environment in {"staging", "production"}:
-            if self.database_url == _DEFAULT_DEV_DATABASE_URL:
+            worker_mode = bool(
+                self.worker_queue_database_url
+                and self.worker_exec_database_url
+                and self.reaper_database_url
+            )
+            if self.database_url == _DEFAULT_DEV_DATABASE_URL and not worker_mode:
                 raise ValueError(
                     "DATABASE_URL must be explicitly configured for staging and "
                     "production environments."

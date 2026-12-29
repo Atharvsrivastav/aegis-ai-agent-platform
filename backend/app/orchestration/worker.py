@@ -454,19 +454,29 @@ def main() -> None:
         "production",
     }
     if require_db_id:
-        if not settings.worker_queue_database_url or not settings.worker_exec_database_url:
-            raise SystemExit(
-                "DurableWorker startup failed: WORKER_QUEUE_DATABASE_URL and "
-                "WORKER_EXEC_DATABASE_URL must be explicitly configured."
-            )
         if (
-            settings.worker_queue_database_url == settings.database_url
-            or settings.worker_exec_database_url == settings.database_url
-            or settings.worker_queue_database_url == settings.worker_exec_database_url
+            not settings.worker_queue_database_url
+            or not settings.worker_exec_database_url
+            or not settings.reaper_database_url
         ):
             raise SystemExit(
-                "DurableWorker startup failed: worker queue and execution database URLs "
-                "must be distinct from DATABASE_URL and from each other."
+                "DurableWorker startup failed: WORKER_QUEUE_DATABASE_URL, "
+                "WORKER_EXEC_DATABASE_URL, and REAPER_DATABASE_URL must be explicitly configured."
+            )
+        worker_urls = {
+            settings.worker_queue_database_url,
+            settings.worker_exec_database_url,
+            settings.reaper_database_url,
+        }
+        if len(worker_urls) < 3:
+            raise SystemExit(
+                "DurableWorker startup failed: worker queue, execution, and reaper "
+                "database URLs must use distinct database identities."
+            )
+        if settings.database_url in worker_urls:
+            raise SystemExit(
+                "DurableWorker startup failed: worker queue, execution, and reaper "
+                "database URLs must be distinct from DATABASE_URL."
             )
 
     use_db_principal = bool(settings.worker_queue_database_url)

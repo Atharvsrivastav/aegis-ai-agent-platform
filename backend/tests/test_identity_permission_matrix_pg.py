@@ -87,9 +87,9 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 text(
                     "INSERT INTO agent_definitions "
                     "(id, organization_id, name, model_provider, model_name, system_prompt, "
-                    "is_active, created_at, updated_at) "
-                    "VALUES (:aa, :a, 'Agent A', 'test', 'test', 'hi', true, now(), now()), "
-                    "(:ab, :b, 'Agent B', 'test', 'test', 'hi', true, now(), now())"
+                    "configuration, created_at, updated_at) "
+                    "VALUES (:aa, :a, 'Agent A', 'test', 'test', 'hi', '{}'::jsonb, now(), now()), "
+                    "(:ab, :b, 'Agent B', 'test', 'test', 'hi', '{}'::jsonb, now(), now())"
                 ),
                 {"aa": agent_a, "ab": agent_b, "a": org_a, "b": org_b},
             )
@@ -264,17 +264,25 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 text("DELETE FROM organizations WHERE id IN (:a, :b)"), {"a": org_a, "b": org_b}
             )
             for role in (sched_role, wq_role, we_role):
-                conn.execute(text(f"DROP OWNED BY {role}"))
+                exists = conn.execute(
+                    text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}
+                ).scalar_one_or_none()
+                if exists:
+                    conn.execute(text(f"DROP OWNED BY {role}"))
+                    conn.execute(
+                        text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
+                    )
+            sched_exists = conn.execute(
+                text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": sched_role}
+            ).scalar_one_or_none()
+            if sched_exists:
                 conn.execute(
-                    text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
+                    text(
+                        "REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
+                        f"FROM {sched_role}"
+                    )
                 )
-            conn.execute(
-                text(
-                    "REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
-                    f"FROM {sched_role}"
-                )
-            )
-            conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
+                conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
             for role in (api_role, sched_role, wq_role, we_role):
                 conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()

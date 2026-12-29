@@ -1177,13 +1177,13 @@ def provision_scheduler_identity(
 
     row = db.execute(
         text(
-            "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+            "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
             "FROM pg_roles WHERE rolname = :r"
         ),
         {"r": ident},
     ).one_or_none()
     if row is not None:
-        rolsuper, rolbypassrls, rolcreaterole, rolcreatedb = row
+        rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication = row
         forbidden: list[str] = []
         if rolsuper:
             forbidden.append("SUPERUSER")
@@ -1193,6 +1193,8 @@ def provision_scheduler_identity(
             forbidden.append("CREATEROLE")
         if rolcreatedb:
             forbidden.append("CREATEDB")
+        if rolreplication:
+            forbidden.append("REPLICATION")
         if forbidden:
             raise RuntimeError(
                 f"Existing scheduler role '{ident}' has forbidden privilege(s): "
@@ -1327,13 +1329,13 @@ def provision_reaper_identity(
 
     row = db.execute(
         text(
-            "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+            "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
             "FROM pg_roles WHERE rolname = :r"
         ),
         {"r": ident},
     ).one_or_none()
     if row is not None:
-        rolsuper, rolbypassrls, rolcreaterole, rolcreatedb = row
+        rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication = row
         forbidden: list[str] = []
         if rolsuper:
             forbidden.append("SUPERUSER")
@@ -1343,6 +1345,8 @@ def provision_reaper_identity(
             forbidden.append("CREATEROLE")
         if rolcreatedb:
             forbidden.append("CREATEDB")
+        if rolreplication:
+            forbidden.append("REPLICATION")
         if forbidden:
             raise UnsafePostgresRoleError(
                 f"Existing reaper role '{ident}' has forbidden privilege(s): "
@@ -1499,38 +1503,73 @@ def provision_reaper_identity(
             "aegis_recover_expired_leases(integer,double precision,double precision)",
             "public.aegis_recover_expired_leases(integer,double precision,double precision)",
         }
-        fn_rows: list[str] = [
-            str(r[0])
-            for r in db.execute(
-                text(
-                    "SELECT p.oid::regprocedure::text "
-                    "FROM pg_proc p "
-                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
-                    "WHERE ns.nspname = 'public' "
-                    "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
-                    "       OR p.proname LIKE '_aegis\\_%' ESCAPE '\\') "
-                    "ORDER BY 1"
-                )
-            ).all()
-        ]
-        for fn_sig in fn_rows:
-            if str(fn_sig) in allowed_reaper_fns:
+        fn_rows = db.execute(
+            text(
+                "SELECT p.oid::regprocedure::text, p.proname "
+                "FROM pg_proc p "
+                "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                "WHERE ns.nspname = 'public' "
+                "  AND p.prokind IN ('f', 'p') "
+                "  AND p.oid NOT IN (SELECT objid FROM pg_depend WHERE deptype = 'e') "
+                "ORDER BY 1"
+            )
+        ).all()
+        for fn_sig, proname in fn_rows:
+            fn_sig_str = str(fn_sig)
+            if fn_sig_str in allowed_reaper_fns:
                 continue
-            if bool(
+            proname_str = str(proname)
+            has_exec = bool(
                 db.scalar(
                     text("SELECT has_function_privilege(:r, :fn, 'EXECUTE')"),
-                    {"r": ident, "fn": str(fn_sig)},
+                    {"r": ident, "fn": fn_sig_str},
                 )
-            ):
+            )
+            if not has_exec:
+                continue
+            if proname_str.startswith("aegis_") or proname_str.startswith("_aegis_"):
                 raise UnsafePostgresRoleError(
-                    f"Existing reaper role '{ident}' has EXECUTE privilege on {fn_sig}."
+                    f"Existing reaper role '{ident}' has EXECUTE privilege on {fn_sig_str}."
+                )
+            via_public = bool(
+                db.scalar(
+                    text("SELECT has_function_privilege('public', :fn, 'EXECUTE')"),
+                    {"fn": fn_sig_str},
+                )
+            )
+            has_explicit_grant = bool(
+                db.scalar(
+                    text(
+                        "WITH RECURSIVE role_tree AS ("
+                        "  SELECT oid FROM pg_roles WHERE rolname = :r "
+                        "  UNION "
+                        "  SELECT m.roleid AS oid "
+                        "  FROM pg_auth_members m "
+                        "  JOIN role_tree rt ON rt.oid = m.member"
+                        ") "
+                        "SELECT EXISTS ("
+                        "  SELECT 1 "
+                        "  FROM pg_proc p2 "
+                        "  CROSS JOIN LATERAL "
+                        "    aclexplode(COALESCE(p2.proacl, ARRAY[]::aclitem[])) a "
+                        "  JOIN role_tree rt ON rt.oid = a.grantee "
+                        "  WHERE p2.oid::regprocedure::text = :fn "
+                        "    AND a.privilege_type = 'EXECUTE'"
+                        ")"
+                    ),
+                    {"r": ident, "fn": fn_sig_str},
+                )
+            )
+            if not via_public or has_explicit_grant:
+                raise UnsafePostgresRoleError(
+                    f"Existing reaper role '{ident}' has EXECUTE privilege on {fn_sig_str}."
                 )
         db.execute(text("SELECT set_config('aegis.tmp_pw', :pw, true)"), {"pw": password})
         db.execute(
             text(
                 f"DO $$ BEGIN EXECUTE format("
                 f"'ALTER ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                f"NOBYPASSRLS INHERIT PASSWORD %L', "
+                f"NOBYPASSRLS NOREPLICATION INHERIT PASSWORD %L', "
                 f"'{ident}', current_setting('aegis.tmp_pw')); END $$;"
             )
         )
@@ -1540,7 +1579,7 @@ def provision_reaper_identity(
             text(
                 f"DO $$ BEGIN EXECUTE format("
                 f"'CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                f"NOBYPASSRLS INHERIT PASSWORD %L', "
+                f"NOBYPASSRLS NOREPLICATION INHERIT PASSWORD %L', "
                 f"'{ident}', current_setting('aegis.tmp_pw')); END $$;"
             )
         )

@@ -541,19 +541,25 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
             assert provision_reaper_identity(db, db_role=reaper_role, password=pw) == reaper_role
 
         # Adversarial privilege checks: single unexpected privilege per role
+        adv_rep_role = f"m9_reaper_rep_{suffix}"
         adv_tbl_role = f"m9_reaper_tbl_{suffix}"
         adv_trunc_role = f"m9_reaper_trunc_{suffix}"
         adv_view_role = f"m9_reaper_view_{suffix}"
         adv_fn_role = f"m9_reaper_fn_{suffix}"
+        adv_custom_fn_role = f"m9_reaper_cfn_{suffix}"
         adv_sch_role = f"m9_reaper_sch_{suffix}"
         adv_db_role = f"m9_reaper_db_{suffix}"
         adv_view_name = f"m9_reaper_v_{suffix}"
+        adv_custom_fn_name = f"m9_custom_helper_{suffix}"
+        adv_public_fn_name = f"m9_public_helper_{suffix}"
         with admin_engine.begin() as conn:
+            conn.execute(text(f"CREATE ROLE {adv_rep_role} LOGIN REPLICATION PASSWORD 'badpw'"))
             for r_adv in (
                 adv_tbl_role,
                 adv_trunc_role,
                 adv_view_role,
                 adv_fn_role,
+                adv_custom_fn_role,
                 adv_sch_role,
                 adv_db_role,
             ):
@@ -572,6 +578,27 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                     f"public.aegis_claim_next_jobs(INTEGER, INTEGER, INTEGER) TO {adv_fn_role}"
                 )
             )
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION public.{adv_custom_fn_name}() "
+                    "RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'"
+                )
+            )
+            conn.execute(
+                text(f"REVOKE ALL ON FUNCTION public.{adv_custom_fn_name}() FROM PUBLIC")
+            )
+            conn.execute(
+                text(
+                    f"GRANT EXECUTE ON FUNCTION public.{adv_custom_fn_name}() "
+                    f"TO {adv_custom_fn_role}"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION public.{adv_public_fn_name}() "
+                    "RETURNS INTEGER LANGUAGE SQL AS 'SELECT 1'"
+                )
+            )
             conn.execute(text(f"GRANT CREATE ON SCHEMA public TO {adv_sch_role}"))
             db_name = base_url.database or "aegis"
             conn.execute(text(f"GRANT CREATE ON DATABASE {db_name} TO {adv_db_role}"))
@@ -579,24 +606,35 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
         try:
             with Session(admin_engine) as db:
                 for r_adv in (
+                    adv_rep_role,
                     adv_tbl_role,
                     adv_trunc_role,
                     adv_view_role,
                     adv_fn_role,
+                    adv_custom_fn_role,
                     adv_sch_role,
                     adv_db_role,
                 ):
                     with pytest.raises(UnsafePostgresRoleError):
                         provision_reaper_identity(db, db_role=r_adv, password=pw)
                     db.rollback()
+                # Default PUBLIC EXECUTE on a non-AEGIS routine does not break reaper provisioning
+                assert (
+                    provision_reaper_identity(db, db_role=reaper_role, password=pw)
+                    == reaper_role
+                )
         finally:
             with admin_engine.begin() as conn:
+                conn.execute(text(f"DROP FUNCTION IF EXISTS public.{adv_custom_fn_name}()"))
+                conn.execute(text(f"DROP FUNCTION IF EXISTS public.{adv_public_fn_name}()"))
                 conn.execute(text(f"DROP VIEW IF EXISTS public.{adv_view_name}"))
                 for r_adv in (
+                    adv_rep_role,
                     adv_tbl_role,
                     adv_trunc_role,
                     adv_view_role,
                     adv_fn_role,
+                    adv_custom_fn_role,
                     adv_sch_role,
                     adv_db_role,
                 ):
@@ -606,7 +644,7 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
         with admin_engine.begin() as conn:
             attrs = conn.execute(
                 text(
-                    "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+                    "SELECT rolsuper, rolbypassrls, rolcreaterole, rolcreatedb, rolreplication "
                     "FROM pg_roles WHERE rolname = :r"
                 ),
                 {"r": reaper_role},

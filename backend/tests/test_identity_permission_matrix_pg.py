@@ -368,7 +368,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             ).one()
             assert persisted.status == "running"
             assert persisted.unexpired is True
-            assert persisted.worker_id == worker_id
+            assert persisted.worker_id == worker_name
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):

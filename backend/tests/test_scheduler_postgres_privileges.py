@@ -142,7 +142,10 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
         # re-run provision_scheduler_identity(), and verify effective privileges are RPC-only.
         with admin_engine.begin() as conn:
             conn.execute(
-                text(f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) TO {sched_role}")
+                text(
+                    f"GRANT EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
+                    f"TO {sched_role}"
+                )
             )
             conn.execute(text(f"GRANT SELECT ON TABLE public.organizations TO {sched_role}"))
             conn.execute(
@@ -157,7 +160,7 @@ def test_provision_scheduler_identity_idempotent_and_least_privilege() -> None:
             )
 
         with Session(admin_engine) as db:
-            provision_scheduler_identity(db, db_role=sched_role, password=pw)
+            provision_scheduler_identity(db, db_role=sched_role, password=sched_pw)
 
         with sched_engine.connect() as sconn:
             for legacy_table in (

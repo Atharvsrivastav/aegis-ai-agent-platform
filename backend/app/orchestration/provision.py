@@ -1349,8 +1349,8 @@ def provision_reaper_identity(
                 f"{', '.join(forbidden)}."
             )
         memberships: set[str] = {
-            str(m)
-            for m in db.execute(
+            str(m_row[0])
+            for m_row in db.execute(
                 text(
                     "SELECT r.rolname FROM pg_auth_members m "
                     "JOIN pg_roles r ON r.oid = m.roleid "
@@ -1358,9 +1358,7 @@ def provision_reaper_identity(
                     "WHERE mem.rolname = :r"
                 ),
                 {"r": ident},
-            )
-            .scalars()
-            .all()
+            ).all()
         }
         unexpected = memberships - {"aegis_reaper"}
         if unexpected:

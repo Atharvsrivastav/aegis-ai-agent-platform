@@ -9,7 +9,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from app.auth.passwords import (
@@ -247,6 +247,17 @@ def build_auth_session_response(
     )
 
 
+def _set_transaction_tenant_context(db: Session, organization_id: uuid.UUID) -> None:
+    """Bind transaction-local PostgreSQL tenant context for FORCE RLS audit writes."""
+    org_id_str = str(organization_id)
+    db.info["organization_id"] = org_id_str
+    if db.in_transaction() and db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(
+            text("SELECT set_config('app.current_organization_id', :org_id, true)"),
+            {"org_id": org_id_str},
+        )
+
+
 def register_user_and_organization(
     db: Session,
     settings: Settings,
@@ -301,6 +312,7 @@ def register_user_and_organization(
     )
     db.add(membership)
     db.flush()
+    _set_transaction_tenant_context(db, org.id)
     record_security_audit_event(
         db,
         organization_id=org.id,
@@ -370,6 +382,7 @@ def login_user(
     )
     db.add(session)
     if active_org is not None:
+        _set_transaction_tenant_context(db, active_org.id)
         record_security_audit_event(
             db,
             organization_id=active_org.id,
@@ -442,6 +455,7 @@ def revoke_user_session(db: Session, *, session_id_hash: str) -> bool:
     if session.revoked_at is None:
         session.revoked_at = now
         if session.active_organization_id is not None:
+            _set_transaction_tenant_context(db, session.active_organization_id)
             record_security_audit_event(
                 db,
                 organization_id=session.active_organization_id,
@@ -465,6 +479,7 @@ def switch_active_organization(
     for membership, org in ctx.all_memberships:
         if org.id == organization_id:
             ctx.session.active_organization_id = org.id
+            _set_transaction_tenant_context(db, org.id)
             record_security_audit_event(
                 db,
                 organization_id=org.id,
@@ -519,6 +534,7 @@ def change_user_password(
     for s in other_sessions:
         s.revoked_at = now
     if ctx.active_organization is not None:
+        _set_transaction_tenant_context(db, ctx.active_organization.id)
         record_security_audit_event(
             db,
             organization_id=ctx.active_organization.id,
@@ -641,6 +657,7 @@ def bootstrap_initial_owner(
     )
     db.add(membership)
     db.flush()
+    _set_transaction_tenant_context(db, org.id)
     record_security_audit_event(
         db,
         organization_id=org.id,

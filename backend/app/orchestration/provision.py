@@ -1348,7 +1348,7 @@ def provision_reaper_identity(
                 f"Existing reaper role '{ident}' has forbidden privilege(s): "
                 f"{', '.join(forbidden)}."
             )
-        memberships = {
+        memberships: set[str] = {
             str(m)
             for m in db.execute(
                 text(

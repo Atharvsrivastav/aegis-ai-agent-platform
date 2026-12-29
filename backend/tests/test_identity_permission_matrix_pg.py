@@ -549,7 +549,7 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
                 {"r": reaper_role},
             ).one()
             assert not any(attrs)
-            members = set(
+            members: set[str] = set(
                 conn.execute(
                     text(
                         "SELECT r.rolname FROM pg_auth_members m "
@@ -579,11 +579,13 @@ def test_provision_reaper_identity_and_lease_recovery() -> None:
             assert any(r._mapping["job_id"] == expired_job_id for r in recovered)
 
         with admin_engine.begin() as conn:
-            status = conn.execute(
-                text("SELECT status FROM public.execution_jobs WHERE id = :id"),
-                {"id": expired_job_id},
-            ).scalar_one()
-            assert status == "retrying"
+            job_status = str(
+                conn.execute(
+                    text("SELECT status FROM public.execution_jobs WHERE id = :id"),
+                    {"id": expired_job_id},
+                ).scalar_one()
+            )
+            assert job_status == "retrying"
     finally:
         if reaper_engine is not None:
             reaper_engine.dispose()

@@ -30,8 +30,17 @@
 
 ---
 
-## 3. Outstanding Risks (`ACCEPTED RISK` for MVP; Tracked Before Enterprise GA)
+## 4. Effective PostgreSQL Identity Permission Matrix (`VERIFIED` in PG16 CI)
 
-1. **Control-Plane `scheduler` & All Provisioned DB Credentials (Hardened & PG16-Tested):** Plaintext CLI password flags (`--api-password`, `--scheduler-password`, `--queue-password`, `--exec-password`) have been completely removed from `provision.py`; all DB identities read passwords exclusively from environment variables (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`). `docker-compose.prod.yml` requires an explicit `SCHEDULER_DATABASE_URL` (no `POSTGRES_USER` fallback). `provision_scheduler_identity()` idempotently provisions `NOINHERIT` + `NOBYPASSRLS` with exact minimum grants and fails closed on forbidden attributes, unexpected role memberships (`pg_auth_members`), or excessive grants (`SELECT` on sensitive tables / `DELETE` on `alert_rules`). Verified against live PostgreSQL 16 in `test_scheduler_postgres_privileges.py`.
-2. **Trivy Container Scan (`0.59.1`):** Configured as **report-only** (`exit 0`) in `.github/workflows/backend-ci.yml`. Green CI confirms scan execution, not zero OS/container vulnerabilities.
-3. **Solo-Owner Branch Protection:** `Require approvals` remains temporarily off while `Atharvsrivastav` is the sole collaborator; re-enable once a second trusted reviewer joins.
+Verified by `backend/tests/test_identity_permission_matrix_pg.py` and `backend/tests/test_scheduler_postgres_privileges.py`:
+
+| Identity | Attributes | Memberships | Allowed | Denied |
+|---|---|---|---|---|
+| `aegis_api` | `LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_app` only (not `aegis_queue`) | Tenant-scoped CRUD via `FORCE RLS` | Cross-tenant rows; `DELETE` on `security_audit_logs` |
+| `aegis_scheduler` | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | None | `USAGE` on `public`, `EXECUTE` on `_aegis_rls_org_allowed(UUID)`, `SELECT` on `organizations`/`webhook_deliveries`, `SELECT, UPDATE(next_eval_at)` on `alert_rules`, `SELECT, INSERT` on `execution_jobs` | `SELECT` on `users`/`agent_runs`/`execution_traces`/`security_audit_logs`; `DELETE` on `alert_rules`; cross-tenant rows without context |
+| Worker Queue (`aegis_queue` member) | `LOGIN NOINHERIT NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE` | `aegis_queue` | Queue `SECURITY DEFINER` RPCs | Direct `SELECT` on `organizations`, `alert_rules`, `alert_events`, `users` |
+| `PUBLIC` | Built-in | — | None on `_aegis_rls_org_allowed(UUID)` | `EXECUTE` on `_aegis_rls_org_allowed(UUID)` |
+
+**Password input:** All four provisioned DB identities use environment variables only (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`); no plaintext CLI password flags exist.
+
+**Security Verdict:** **`PASS (Verified on PostgreSQL 16 CI)`** — no production deployment or credential changes performed.

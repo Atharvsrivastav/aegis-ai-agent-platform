@@ -30,7 +30,11 @@ Copy `.env.example` to `.env` and configure all required values:
 
 ## Step 1: Run Migrations & Provision Least-Privilege Identities
 
-Run migrations with `MIGRATION_DATABASE_URL` and provision all five least-privilege DB identities (`aegis_api`, `aegis_scheduler`, worker queue, tenant-scoped worker execution, and `aegis_reaper` login) via `python -m app.orchestration.provision` using env-var passwords (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`, `AEGIS_REAPER_DB_PASSWORD`).
+Run migrations with `MIGRATION_DATABASE_URL` and provision all five least-privilege DB identities (`aegis_api`, `aegis_scheduler`, `aegis_reaper_svc`, worker queue, and tenant-scoped worker execution) via the one-shot `migrate` profile (or `python -m app.orchestration.provision`) using env-var passwords (`AEGIS_API_DB_PASSWORD`, `AEGIS_SCHEDULER_DB_PASSWORD`, `AEGIS_REAPER_DB_PASSWORD`, `AEGIS_WORKER_QUEUE_DB_PASSWORD`, `AEGIS_WORKER_EXEC_DB_PASSWORD`). Specify explicit worker organization scopes via `AEGIS_WORKER_ORG_IDS` (comma-separated UUIDs) or `--org-id`; workers are never granted access to all tenants by default.
+
+```bash
+docker compose -f docker-compose.prod.yml --profile migrate run --rm migrate
+```
 
 ## Step 2: Start PostgreSQL, API, and Worker via Docker Compose
 

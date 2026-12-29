@@ -1352,10 +1352,17 @@ def provision_reaper_identity(
             str(m_row[0])
             for m_row in db.execute(
                 text(
-                    "SELECT r.rolname FROM pg_auth_members m "
-                    "JOIN pg_roles r ON r.oid = m.roleid "
-                    "JOIN pg_roles mem ON mem.oid = m.member "
-                    "WHERE mem.rolname = :r"
+                    "WITH RECURSIVE role_tree AS ("
+                    "  SELECT m.roleid "
+                    "  FROM pg_auth_members m "
+                    "  JOIN pg_roles u ON u.oid = m.member "
+                    "  WHERE u.rolname = :r "
+                    "  UNION "
+                    "  SELECT m.roleid "
+                    "  FROM pg_auth_members m "
+                    "  JOIN role_tree rt ON rt.roleid = m.member"
+                    ") "
+                    "SELECT r.rolname FROM pg_roles r JOIN role_tree rt ON rt.roleid = r.oid"
                 ),
                 {"r": ident},
             ).all()
@@ -1366,13 +1373,40 @@ def provision_reaper_identity(
                 f"Existing reaper role '{ident}' has unexpected role membership(s): "
                 f"{', '.join(sorted(unexpected))}."
             )
-        for tbl in (
-            "execution_jobs",
-            "users",
-            "organizations",
-            "alert_rules",
-            "security_audit_logs",
+        if bool(
+            db.scalar(
+                text("SELECT has_schema_privilege(:r, 'public', 'CREATE')"),
+                {"r": ident},
+            )
         ):
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' has CREATE privilege on schema public."
+            )
+        owned_objs = (
+            db.execute(
+                text(
+                    "SELECT c.relname FROM pg_class c "
+                    "JOIN pg_roles r ON r.oid = c.relowner "
+                    "WHERE r.rolname = :r"
+                ),
+                {"r": ident},
+            )
+            .scalars()
+            .all()
+        )
+        if owned_objs:
+            raise UnsafePostgresRoleError(
+                f"Existing reaper role '{ident}' owns relation(s): "
+                f"{', '.join(str(o) for o in owned_objs)}."
+            )
+        all_tables = (
+            db.execute(
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")
+            )
+            .scalars()
+            .all()
+        )
+        for tbl in all_tables:
             if bool(
                 db.scalar(
                     text(
@@ -1384,6 +1418,58 @@ def provision_reaper_identity(
             ):
                 raise UnsafePostgresRoleError(
                     f"Existing reaper role '{ident}' has direct table privilege on {tbl}."
+                )
+        all_seqs = (
+            db.execute(
+                text(
+                    "SELECT c.relname FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND c.relkind = 'S' ORDER BY 1"
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for seq in all_seqs:
+            if bool(
+                db.scalar(
+                    text("SELECT has_sequence_privilege(:r, :s, 'USAGE, SELECT, UPDATE')"),
+                    {"r": ident, "s": f"public.{seq}"},
+                )
+            ):
+                raise UnsafePostgresRoleError(
+                    f"Existing reaper role '{ident}' has sequence privilege on {seq}."
+                )
+        allowed_reaper_fn = (
+            "public.aegis_recover_expired_leases("
+            "integer, double precision, double precision)"
+        )
+        fn_rows = (
+            db.execute(
+                text(
+                    "SELECT p.oid::regprocedure::text "
+                    "FROM pg_proc p "
+                    "JOIN pg_namespace ns ON ns.oid = p.pronamespace "
+                    "WHERE ns.nspname = 'public' "
+                    "  AND (p.proname LIKE 'aegis\\_%' ESCAPE '\\' "
+                    "       OR p.proname LIKE '_aegis\\_%' ESCAPE '\\') "
+                    "ORDER BY 1"
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for fn_sig in fn_rows:
+            if str(fn_sig) == allowed_reaper_fn:
+                continue
+            if bool(
+                db.scalar(
+                    text("SELECT has_function_privilege(:r, :fn, 'EXECUTE')"),
+                    {"r": ident, "fn": str(fn_sig)},
+                )
+            ):
+                raise UnsafePostgresRoleError(
+                    f"Existing reaper role '{ident}' has EXECUTE privilege on {fn_sig}."
                 )
         db.execute(text("SELECT set_config('aegis.tmp_pw', :pw, true)"), {"pw": password})
         db.execute(
@@ -1444,31 +1530,55 @@ def main() -> None:
             "--queue-role, and --exec-role."
         )
 
+    # Validate all required password environment variables BEFORE provisioning anything
+    api_pw = os.environ.get(args.api_password_env) if args.api_role is not None else None
+    if args.api_role is not None and not api_pw:
+        parser.error(
+            f"Environment variable {args.api_password_env} must be set when --api-role is provided."
+        )
+    sched_pw = (
+        os.environ.get(args.scheduler_password_env) if args.scheduler_role is not None else None
+    )
+    if args.scheduler_role is not None and not sched_pw:
+        parser.error(
+            f"Environment variable {args.scheduler_password_env} must be set "
+            "when --scheduler-role is provided."
+        )
+    reaper_pw = os.environ.get(args.reaper_password_env) if args.reaper_role is not None else None
+    if args.reaper_role is not None and not reaper_pw:
+        parser.error(
+            f"Environment variable {args.reaper_password_env} must be set "
+            "when --reaper-role is provided."
+        )
+    queue_pw = os.environ.get(args.queue_password_env) if args.worker_name is not None else None
+    exec_pw = os.environ.get(args.exec_password_env) if args.worker_name is not None else None
+    if args.worker_name is not None and args.create_pg_roles and (not queue_pw or not exec_pw):
+        parser.error(
+            f"Environment variables {args.queue_password_env} and "
+            f"{args.exec_password_env} must be set when --create-pg-roles is used."
+        )
+
+    raw_org_ids = list(args.org_ids)
+    if not raw_org_ids and os.environ.get("AEGIS_WORKER_ORG_IDS"):
+        raw_org_ids = [
+            item.strip()
+            for item in os.environ["AEGIS_WORKER_ORG_IDS"].split(",")
+            if item.strip()
+        ]
+
     settings = get_settings()
     engine = create_db_engine(settings)
     factory = create_session_factory(engine)
     try:
         with factory() as db:
-            if args.api_role is not None:
-                api_pw = os.environ.get(args.api_password_env)
-                if not api_pw:
-                    parser.error(
-                        f"Environment variable {args.api_password_env} must be set "
-                        "when --api-role is provided."
-                    )
+            if args.api_role is not None and api_pw is not None:
                 api_ident = provision_api_identity(
                     db,
                     db_role=args.api_role,
                     password=api_pw,
                 )
                 print(f"Provisioned API role '{api_ident}' (NOBYPASSRLS, IN ROLE aegis_app).")
-            if args.scheduler_role is not None:
-                sched_pw = os.environ.get(args.scheduler_password_env)
-                if not sched_pw:
-                    parser.error(
-                        f"Environment variable {args.scheduler_password_env} must be set "
-                        "when --scheduler-role is provided."
-                    )
+            if args.scheduler_role is not None and sched_pw is not None:
                 sched_ident = provision_scheduler_identity(
                     db,
                     db_role=args.scheduler_role,
@@ -1478,13 +1588,7 @@ def main() -> None:
                     f"Provisioned scheduler role '{sched_ident}' "
                     "(NOINHERIT, NOBYPASSRLS, minimum grants)."
                 )
-            if args.reaper_role is not None:
-                reaper_pw = os.environ.get(args.reaper_password_env)
-                if not reaper_pw:
-                    parser.error(
-                        f"Environment variable {args.reaper_password_env} must be set "
-                        "when --reaper-role is provided."
-                    )
+            if args.reaper_role is not None and reaper_pw is not None:
                 reaper_ident = provision_reaper_identity(
                     db,
                     db_role=args.reaper_role,
@@ -1495,19 +1599,12 @@ def main() -> None:
                     "(NOBYPASSRLS, IN ROLE aegis_reaper)."
                 )
             if args.worker_name is not None:
-                queue_pw = os.environ.get(args.queue_password_env)
-                exec_pw = os.environ.get(args.exec_password_env)
-                if args.create_pg_roles and (not queue_pw or not exec_pw):
-                    parser.error(
-                        f"Environment variables {args.queue_password_env} and "
-                        f"{args.exec_password_env} must be set when --create-pg-roles is used."
-                    )
                 worker = provision_worker_identity(
                     db,
                     worker_name=args.worker_name,
                     queue_db_role=args.queue_role,
                     exec_db_role=args.exec_role,
-                    organization_ids=[uuid.UUID(oid) for oid in args.org_ids],
+                    organization_ids=[uuid.UUID(oid) for oid in raw_org_ids],
                     queue_password=queue_pw,
                     exec_password=exec_pw,
                     create_pg_roles=args.create_pg_roles,

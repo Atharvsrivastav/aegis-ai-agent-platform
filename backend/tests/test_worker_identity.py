@@ -97,6 +97,50 @@ def test_worker_main_fails_closed_in_production_without_distinct_urls(
         get_settings.cache_clear()
 
 
+@pytest.mark.parametrize("failing_role", ["queue", "execution", "reaper"])
+def test_worker_startup_fails_when_any_db_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_role: str,
+) -> None:
+    """Verify worker startup fails cleanly and disposes all engines if any DB is unreachable."""
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("API_KEY", "test-key")
+    monkeypatch.setenv("WORKER_QUEUE_DATABASE_URL", "postgresql+psycopg://q:pw@db:5432/aegis")
+    monkeypatch.setenv("WORKER_EXEC_DATABASE_URL", "postgresql+psycopg://e:pw@db:5432/aegis")
+    monkeypatch.setenv("REAPER_DATABASE_URL", "postgresql+psycopg://r:pw@db:5432/aegis")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    get_settings.cache_clear()
+
+    disposed: list[str] = []
+
+    class _FakeEngine:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def dispose(self) -> None:
+            disposed.append(self.label)
+
+    def _fake_create_engine(s: object) -> _FakeEngine:
+        url = str(getattr(s, "database_url", ""))
+        if "q:pw@" in url:
+            return _FakeEngine("queue")
+        if "e:pw@" in url:
+            return _FakeEngine("execution")
+        return _FakeEngine("reaper")
+
+    def _fake_check(eng: _FakeEngine) -> bool:
+        return eng.label != failing_role
+
+    monkeypatch.setattr("app.orchestration.worker.create_db_engine", _fake_create_engine)
+    monkeypatch.setattr("app.orchestration.worker.check_database_connection", _fake_check)
+    try:
+        with pytest.raises(SystemExit, match=failing_role):
+            worker_main()
+        assert set(disposed) == {"queue", "execution", "reaper"}
+    finally:
+        get_settings.cache_clear()
+
+
 def test_provision_rotate_and_revoke_worker_identity(tmp_path: Path) -> None:
     """Verify worker provisioning, principal rotation, org-scope revocation, and lease clearing."""
     sf = _make_sqlite_session_factory(tmp_path)

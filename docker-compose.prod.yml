@@ -35,13 +35,23 @@ services:
     command:
       - sh
       - -c
-      - alembic upgrade head && python -m app.orchestration.provision --api-role "$$AEGIS_API_DB_USER"
+      - alembic upgrade head && python -m app.orchestration.provision --api-role "$$AEGIS_API_DB_USER" --scheduler-role "$$AEGIS_SCHEDULER_DB_USER" --reaper-role "$$AEGIS_REAPER_DB_USER" --worker-name "$$AEGIS_WORKER_NAME" --queue-role "$$AEGIS_WORKER_QUEUE_DB_USER" --exec-role "$$AEGIS_WORKER_EXEC_DB_USER" --create-pg-roles
     environment:
       ENVIRONMENT: production
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-aegis}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-aegis}
       MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
       AEGIS_API_DB_USER: ${AEGIS_API_DB_USER:-aegis_api}
       AEGIS_API_DB_PASSWORD: ${AEGIS_API_DB_PASSWORD:?AEGIS_API_DB_PASSWORD must be set}
+      AEGIS_SCHEDULER_DB_USER: ${AEGIS_SCHEDULER_DB_USER:-aegis_scheduler}
+      AEGIS_SCHEDULER_DB_PASSWORD: ${AEGIS_SCHEDULER_DB_PASSWORD:?AEGIS_SCHEDULER_DB_PASSWORD must be set}
+      AEGIS_REAPER_DB_USER: ${AEGIS_REAPER_DB_USER:-aegis_reaper_svc}
+      AEGIS_REAPER_DB_PASSWORD: ${AEGIS_REAPER_DB_PASSWORD:?AEGIS_REAPER_DB_PASSWORD must be set}
+      AEGIS_WORKER_NAME: ${AEGIS_WORKER_NAME:-aegis-worker-1}
+      AEGIS_WORKER_QUEUE_DB_USER: ${AEGIS_WORKER_QUEUE_DB_USER:-aegis_worker_queue}
+      AEGIS_WORKER_QUEUE_DB_PASSWORD: ${AEGIS_WORKER_QUEUE_DB_PASSWORD:?AEGIS_WORKER_QUEUE_DB_PASSWORD must be set}
+      AEGIS_WORKER_EXEC_DB_USER: ${AEGIS_WORKER_EXEC_DB_USER:-aegis_worker_exec}
+      AEGIS_WORKER_EXEC_DB_PASSWORD: ${AEGIS_WORKER_EXEC_DB_PASSWORD:?AEGIS_WORKER_EXEC_DB_PASSWORD must be set}
+      AEGIS_WORKER_ORG_IDS: ${AEGIS_WORKER_ORG_IDS:-}
       API_KEY: ${API_KEY:?API_KEY must be set}
     networks:
       - aegis_internal

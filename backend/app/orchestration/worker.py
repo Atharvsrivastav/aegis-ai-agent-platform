@@ -504,13 +504,23 @@ def main() -> None:
         else None
     )
 
-    if not check_database_connection(queue_engine) or not check_database_connection(exec_engine):
+    unreachable: list[str] = []
+    if not check_database_connection(queue_engine):
+        unreachable.append("queue")
+    if exec_engine is not queue_engine and not check_database_connection(exec_engine):
+        unreachable.append("execution")
+    if reaper_engine is not None and not check_database_connection(reaper_engine):
+        unreachable.append("reaper")
+    if unreachable:
         queue_engine.dispose()
         if exec_engine is not queue_engine:
             exec_engine.dispose()
         if reaper_engine is not None:
             reaper_engine.dispose()
-        raise SystemExit("DurableWorker startup failed: PostgreSQL database is unreachable.")
+        raise SystemExit(
+            f"DurableWorker startup failed: PostgreSQL database unreachable "
+            f"({', '.join(unreachable)})."
+        )
 
     queue_factory = create_session_factory(queue_engine)
     exec_factory = (

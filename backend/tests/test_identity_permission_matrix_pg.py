@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -317,7 +318,25 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             assert wh_job.job_type == "webhook_delivery"
             assert wh_job.payload == {"delivery_id": str(delivery_a)}
 
-        # 3. Worker queue role: authorized SECURITY DEFINER RPC claims a real queued job
+        # 3. Worker queue role: authorized SECURITY DEFINER RPC claims exact seeded job
+        expected_job_id = uuid.uuid4()
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO public.execution_jobs "
+                    "(id, organization_id, job_type, status, priority, payload, idempotency_key, "
+                    "attempts, max_attempts, cancel_requested, scheduled_at, created_at, updated_at) "
+                    "VALUES (:id, :o, 'alert_evaluation', 'queued', 100, "
+                    "jsonb_build_object('rule_id', CAST(:r AS text)), :ik, 0, 3, FALSE, "
+                    "now(), now(), now())"
+                ),
+                {
+                    "id": expected_job_id,
+                    "o": org_a,
+                    "r": str(rule_a),
+                    "ik": f"queue_claim_exact:{suffix}",
+                },
+            )
         wq_engine = create_engine(base_url.set(username=wq_role, password=pw))
         with wq_engine.begin() as conn:
             claimed = conn.execute(
@@ -325,17 +344,30 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             ).all()
             assert len(claimed) == 1
             row = claimed[0]._mapping
-            claimed_job_id = row["job_id"]
-            assert row["organization_id"] in {org_a, org_b}
+            assert row["job_id"] == expected_job_id
+            assert row["organization_id"] == org_a
+            assert row["job_type"] == "alert_evaluation"
             assert row["status"] == "running"
             assert row["lease_token"]
-            assert row["lease_expires_at"] is not None
+            assert row["lease_expires_at"] > datetime.now(UTC)
             # Second claim must not re-claim the same leased job
             claimed_again = conn.execute(
                 text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")
             ).all()
             for r2 in claimed_again:
-                assert r2._mapping["job_id"] != claimed_job_id
+                assert r2._mapping["job_id"] != expected_job_id
+        # Verify persisted state & lease owner via privileged test connection
+        with admin_engine.begin() as conn:
+            persisted = conn.execute(
+                text(
+                    "SELECT status, lease_expires_at > now() AS unexpired, worker_id "
+                    "FROM public.execution_jobs WHERE id = :id"
+                ),
+                {"id": expected_job_id},
+            ).one()
+            assert persisted.status == "running"
+            assert persisted.unexpired is True
+            assert persisted.worker_id == worker_id
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):

@@ -89,6 +89,10 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci_compose_password
           AEGIS_API_DB_PASSWORD: ci_compose_api_db_password
+          AEGIS_SCHEDULER_DB_PASSWORD: ci_compose_sched_pw
+          AEGIS_REAPER_DB_PASSWORD: ci_compose_reaper_pw
+          AEGIS_WORKER_QUEUE_DB_PASSWORD: ci_compose_wq_pw
+          AEGIS_WORKER_EXEC_DB_PASSWORD: ci_compose_we_pw
           SCHEDULER_DATABASE_URL: postgresql+psycopg://aegis_scheduler:ci_compose_sched_pw@postgres:5432/aegis
           WORKER_QUEUE_DATABASE_URL: postgresql+psycopg://aegis_wq:ci_compose_wq_pw@postgres:5432/aegis
           WORKER_EXEC_DATABASE_URL: postgresql+psycopg://aegis_we:ci_compose_we_pw@postgres:5432/aegis
@@ -152,10 +156,10 @@ jobs:
 
           DB_URL="postgresql+psycopg://aegis:ci_pg_pw@aegis_ci_pg:5432/aegis"
 
-          # Controlled one-shot migration + M8.2A/M8.2B worker, reaper & least-privilege API identity provisioning
+          # Controlled one-shot migration + all five least-privilege identities provisioning
           docker run --rm --network aegis_ci_net \
-            -e ENVIRONMENT=production -e MIGRATION_DATABASE_URL="$DB_URL" -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key -e AEGIS_API_DB_PASSWORD=ci_api_db_pw -e AEGIS_WORKER_QUEUE_DB_PASSWORD=ci_wq_pw -e AEGIS_WORKER_EXEC_DB_PASSWORD=ci_we_pw -e AEGIS_REAPER_DB_PASSWORD=ci_reaper_pw \
-            aegis-backend:ci sh -c "alembic upgrade head && alembic check && python -m app.orchestration.provision --api-role aegis_ci_api --reaper-role aegis_ci_reaper --worker-name ci-worker-1 --queue-role aegis_ci_wq --exec-role aegis_ci_we --create-pg-roles"
+            -e ENVIRONMENT=production -e MIGRATION_DATABASE_URL="$DB_URL" -e DATABASE_URL="$DB_URL" -e API_KEY=ci_api_key -e AEGIS_API_DB_PASSWORD=ci_api_db_pw -e AEGIS_SCHEDULER_DB_PASSWORD=ci_sched_pw -e AEGIS_WORKER_QUEUE_DB_PASSWORD=ci_wq_pw -e AEGIS_WORKER_EXEC_DB_PASSWORD=ci_we_pw -e AEGIS_REAPER_DB_PASSWORD=ci_reaper_pw \
+            aegis-backend:ci sh -c "alembic upgrade head && alembic check && python -m app.orchestration.provision --api-role aegis_ci_api --scheduler-role aegis_ci_sched --reaper-role aegis_ci_reaper --worker-name ci-worker-1 --queue-role aegis_ci_wq --exec-role aegis_ci_we --create-pg-roles"
 
           API_DB_URL="postgresql+psycopg://aegis_ci_api:ci_api_db_pw@aegis_ci_pg:5432/aegis"
           WQ_URL="postgresql+psycopg://aegis_ci_wq:ci_wq_pw@aegis_ci_pg:5432/aegis"

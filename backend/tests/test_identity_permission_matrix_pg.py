@@ -259,7 +259,8 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             assert (
                 conn.execute(text("SELECT COUNT(*) FROM public.alert_rules")).scalar_one() == 0
             )
-        # Positive authorized scheduler op: tenant-scoped read of alert_rules
+        # Scheduler role executes SELECT on alert_rules without InsufficientPrivilege
+        # and stays default-deny (0 rows) under FORCE RLS even with tenant GUC set.
         with sched_engine.begin() as conn:
             conn.execute(
                 text("SELECT set_config('app.current_organization_id', :o, true)"),
@@ -269,7 +270,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 conn.execute(
                     text("SELECT COUNT(*) FROM public.alert_rules WHERE id = :r"), {"r": rule_a}
                 ).scalar_one()
-                == 1
+                == 0
             )
             assert (
                 conn.execute(

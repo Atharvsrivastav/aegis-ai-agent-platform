@@ -2,10 +2,12 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { Play, Save, Workflow } from "lucide-react";
 import { useToast } from "@/components/feedback/toast-provider";
+import { StatusBadge } from "@/components/ui/status-badge";
 import { AEGIS_PERMISSIONS, hasPermission } from "@/lib/auth/permissions";
-import type { AgentDefinition } from "@/types/aegis";
+import type { AgentDefinition, AgentRun } from "@/types/aegis";
 
 export function AgentActionsClient({
   agent,
@@ -37,9 +39,11 @@ export function AgentActionsClient({
 
   // Run state
   const [prompt, setPrompt] = useState("");
+  const [contextJson, setContextJson] = useState("{}");
   const [runningSync, setRunningSync] = useState(false);
   const [queueingJob, setQueueingJob] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [lastRun, setLastRun] = useState<AgentRun | null>(null);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -76,6 +80,18 @@ export function AgentActionsClient({
   async function handleRunSync(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim()) return;
+    let parsedContext: Record<string, unknown> = {};
+    try {
+      const raw = JSON.parse(contextJson || "{}");
+      if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+        setActionError("Context must be a JSON object.");
+        return;
+      }
+      parsedContext = raw as Record<string, unknown>;
+    } catch {
+      setActionError("Context must be valid JSON.");
+      return;
+    }
     setRunningSync(true);
     setActionError(null);
     try {
@@ -84,20 +100,18 @@ export function AgentActionsClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           agent_id: agent.id,
-          input: { prompt, context: {} },
+          input: { prompt, context: parsedContext },
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        id?: string;
-        status?: string;
+      const data = (await res.json().catch(() => ({}))) as AgentRun & {
         detail?: string;
       };
       if (!res.ok) {
         setActionError(data.detail ?? "Execution failed.");
         return;
       }
+      setLastRun(data);
       pushToast(`Run completed (${data.status ?? "done"}).`);
-      setPrompt("");
       router.refresh();
     } finally {
       setRunningSync(false);
@@ -139,7 +153,18 @@ export function AgentActionsClient({
         onSubmit={handleRunSync}
         className="space-y-3 rounded-lg border border-zinc-800/90 bg-[#111114] p-4"
       >
-        <h2 className="text-sm font-medium text-zinc-100">Execute Agent</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-medium text-zinc-100">Execute Agent</h2>
+          {agent.validation_status ? (
+            <StatusBadge
+              status={
+                agent.validation_status === "validated"
+                  ? "operational"
+                  : agent.validation_status
+              }
+            />
+          ) : null}
+        </div>
         <p className="text-xs text-zinc-400">
           Run synchronously or enqueue a durable background job for worker execution.
         </p>
@@ -151,7 +176,50 @@ export function AgentActionsClient({
           placeholder="Enter prompt to execute..."
           className="w-full rounded border border-zinc-800 bg-[#09090b] p-2.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-indigo-500 focus:outline-none"
         />
+        <div>
+          <label className="block text-[11px] text-zinc-400">
+            Execution Context (JSON)
+          </label>
+          <textarea
+            rows={2}
+            value={contextJson}
+            onChange={(e) => setContextJson(e.target.value)}
+            className="mt-1 w-full rounded border border-zinc-800 bg-[#09090b] p-2 font-mono text-[11px] text-zinc-200 focus:border-indigo-500 focus:outline-none"
+          />
+        </div>
         {actionError ? <p className="text-xs text-rose-400">{actionError}</p> : null}
+        {lastRun ? (
+          <div className="space-y-2 rounded border border-zinc-800 bg-[#09090b] p-3 text-xs">
+            <div className="flex items-center justify-between">
+              <StatusBadge status={lastRun.status} />
+              <Link
+                href={`/executions/${lastRun.id}`}
+                className="text-[11px] text-indigo-400 hover:underline"
+              >
+                Inspect Execution &amp; Trace →
+              </Link>
+            </div>
+            {lastRun.output ? (
+              <div className="space-y-1 text-zinc-300">
+                <p className="font-medium text-zinc-100">{lastRun.output.summary}</p>
+                <p className="whitespace-pre-wrap text-zinc-300">
+                  {lastRun.output.answer}
+                </p>
+              </div>
+            ) : null}
+            {lastRun.error ? (
+              <p className="text-rose-300">
+                [{lastRun.error.category}] {lastRun.error.message}
+              </p>
+            ) : null}
+            {lastRun.token_usage ? (
+              <p className="font-mono text-[11px] text-zinc-500">
+                Tokens: {lastRun.token_usage.total_tokens} · Est. Cost:{" "}
+                {lastRun.estimated_cost ?? "N/A"}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <div className="flex flex-wrap gap-2">
           {canExecute ? (
             <button

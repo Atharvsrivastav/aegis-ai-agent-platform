@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge } from "@/components/ui/status-badge";
+import { ProviderConnectionsClient } from "@/features/settings/provider-connections-client";
 import { getBackendBaseUrl } from "@/lib/api/client";
 import {
   getApiHealth,
@@ -9,6 +10,10 @@ import {
   getObservabilityHealth,
   getOrchestrationHealth,
 } from "@/lib/api/health.api";
+import {
+  getProviderCatalog,
+  listProviderConnections,
+} from "@/lib/api/providers.api";
 import { requireOperatorSession } from "@/lib/auth/session";
 
 export const metadata: Metadata = {
@@ -16,13 +21,16 @@ export const metadata: Metadata = {
 };
 
 export default async function SettingsPage() {
-  const [session, healthRes, readyRes, orchRes, obsRes] = await Promise.all([
-    requireOperatorSession(),
-    getApiHealth(),
-    getApiReadiness(),
-    getOrchestrationHealth(),
-    getObservabilityHealth().catch(() => null),
-  ]);
+  const [session, healthRes, readyRes, orchRes, obsRes, catalogRes, connRes] =
+    await Promise.all([
+      requireOperatorSession(),
+      getApiHealth(),
+      getApiReadiness(),
+      getOrchestrationHealth(),
+      getObservabilityHealth().catch(() => null),
+      getProviderCatalog().catch(() => null),
+      listProviderConnections().catch(() => null),
+    ]);
 
   return (
     <div className="space-y-6">
@@ -139,6 +147,12 @@ export default async function SettingsPage() {
           </ul>
         </div>
       </div>
+
+      <ProviderConnectionsClient
+        catalog={catalogRes?.providers ?? []}
+        initialConnections={connRes?.items ?? []}
+        permissions={session.permissions}
+      />
     </div>
   );
 }

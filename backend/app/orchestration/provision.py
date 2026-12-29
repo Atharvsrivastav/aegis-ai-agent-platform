@@ -1437,10 +1437,10 @@ def provision_reaper_identity(
                 raise UnsafePostgresRoleError(
                     f"Existing reaper role '{ident}' has sequence privilege on {seq}."
                 )
-        allowed_reaper_fn = (
-            "public.aegis_recover_expired_leases("
-            "integer, double precision, double precision)"
-        )
+        allowed_reaper_fns = {
+            "aegis_recover_expired_leases(integer,double precision,double precision)",
+            "public.aegis_recover_expired_leases(integer,double precision,double precision)",
+        }
         fn_rows: list[str] = [
             str(r[0])
             for r in db.execute(
@@ -1456,7 +1456,7 @@ def provision_reaper_identity(
             ).all()
         ]
         for fn_sig in fn_rows:
-            if str(fn_sig) == allowed_reaper_fn:
+            if str(fn_sig) in allowed_reaper_fns:
                 continue
             if bool(
                 db.scalar(

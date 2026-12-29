@@ -325,7 +325,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
             ).all()
             assert len(claimed) == 1
             row = claimed[0]._mapping
-            claimed_job_id = row["id"]
+            claimed_job_id = row["job_id"]
             assert row["organization_id"] in {org_a, org_b}
             assert row["status"] == "running"
             assert row["lease_token"]
@@ -335,7 +335,7 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 text("SELECT * FROM public.aegis_claim_next_jobs(1, 30, 30)")
             ).all()
             for r2 in claimed_again:
-                assert r2._mapping["id"] != claimed_job_id
+                assert r2._mapping["job_id"] != claimed_job_id
         with wq_engine.connect() as conn:
             for denied_tbl in ("organizations", "alert_rules", "alert_events", "users"):
                 with pytest.raises(ProgrammingError):

@@ -70,6 +70,9 @@ class Settings(BaseSettings):
     google_api_key: SecretStr | None = None
     openrouter_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
+    nvidia_api_key: SecretStr | None = None
+    together_api_key: SecretStr | None = None
+    huggingface_api_key: SecretStr | None = None
     deepseek_api_key: SecretStr | None = None
     mistral_api_key: SecretStr | None = None
     openai_compatible_api_key: SecretStr | None = None

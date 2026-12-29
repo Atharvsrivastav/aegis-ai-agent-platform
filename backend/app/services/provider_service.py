@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -17,6 +17,7 @@ from app.core.provider_crypto import (
     mask_secret_hint,
     redact_provider_secrets,
 )
+from app.models.agent import AgentDefinition
 from app.models.provider import ProviderConnection
 from app.runtime.provider_registry import get_provider_spec
 from app.runtime.providers import (
@@ -339,6 +340,50 @@ def revoke_provider_connection(
     db.commit()
     db.refresh(conn)
     return conn
+
+
+def delete_provider_connection(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    actor_user_id: uuid.UUID | None,
+) -> None:
+    """Delete a provider connection if no agents still reference it."""
+    conn = get_provider_connection(
+        db, organization_id=organization_id, connection_id=connection_id
+    )
+    ref_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(AgentDefinition)
+            .where(
+                AgentDefinition.organization_id == organization_id,
+                AgentDefinition.provider_connection_id == connection_id,
+            )
+        )
+        or 0
+    )
+    if ref_count > 0:
+        raise ProviderConnectionConflictError(
+            f"Cannot delete provider connection '{conn.name}' while {ref_count} "
+            "agent(s) reference it. Reassign or delete those agents first."
+        )
+    record_security_audit_event(
+        db,
+        organization_id=organization_id,
+        actor_user_id=actor_user_id,
+        event_type="provider.connection.deleted",
+        resource_type="provider_connection",
+        resource_id=str(conn.id),
+        metadata={
+            "provider": conn.provider,
+            "name": conn.name,
+            "previous_status": conn.status,
+        },
+    )
+    db.delete(conn)
+    db.commit()
 
 
 def resolve_connection_runtime_auth(

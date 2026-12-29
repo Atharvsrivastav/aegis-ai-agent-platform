@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.observability import ModelPricing
+from app.runtime.provider_registry import get_model_capability
 
 _QUANTIZE_6 = Decimal("0.000001")
 _ONE_MILLION = Decimal("1000000")
@@ -61,7 +62,28 @@ def calculate_cost_for_execution(
         .limit(1)
     )
     if pricing is None:
-        return CostBreakdown()
+        cap = get_model_capability(provider, model_name)
+        if (
+            cap is None
+            or cap.input_cost_per_1m_usd is None
+            or cap.output_cost_per_1m_usd is None
+        ):
+            return CostBreakdown()
+        input_cost = (
+            (Decimal(input_tokens) / _ONE_MILLION) * cap.input_cost_per_1m_usd
+        ).quantize(_QUANTIZE_6)
+        output_cost = (
+            (Decimal(output_tokens) / _ONE_MILLION) * cap.output_cost_per_1m_usd
+        ).quantize(_QUANTIZE_6)
+        total_cost = (input_cost + output_cost).quantize(_QUANTIZE_6)
+        return CostBreakdown(
+            pricing_source="catalog_reference",
+            pricing_version="catalog-v1",
+            estimated_input_cost=input_cost,
+            estimated_output_cost=output_cost,
+            total_estimated_cost=total_cost,
+            currency="USD",
+        )
 
     input_cost = (
         (Decimal(input_tokens) / _ONE_MILLION) * pricing.input_cost_per_1m_tokens

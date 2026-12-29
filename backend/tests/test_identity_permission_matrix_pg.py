@@ -54,6 +54,8 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
     org_b = uuid.uuid4()
     rule_a = uuid.uuid4()
     rule_b = uuid.uuid4()
+    agent_a = uuid.uuid4()
+    agent_b = uuid.uuid4()
     worker_id: uuid.UUID | None = None
 
     api_engine = None
@@ -80,6 +82,16 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     "(:rb, :b, 'Rule B', 'worker_stale', 1, now(), now(), now())"
                 ),
                 {"ra": rule_a, "rb": rule_b, "a": org_a, "b": org_b},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO agent_definitions "
+                    "(id, organization_id, name, model_provider, model_name, system_prompt, "
+                    "configuration, created_at, updated_at) "
+                    "VALUES (:aa, :a, 'Agent A', 'test', 'test', 'hi', '{}'::jsonb, now(), now()), "
+                    "(:ab, :b, 'Agent B', 'test', 'test', 'hi', '{}'::jsonb, now(), now())"
+                ),
+                {"aa": agent_a, "ab": agent_b, "a": org_a, "b": org_b},
             )
 
         with Session(admin_engine) as db:
@@ -203,9 +215,31 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                     conn.rollback()
                 conn.rollback()
 
-        # 4. Worker execution role: denied direct reads on alert_rules (not granted)
-        #    and denied unscoped access under FORCE RLS.
+        # 4. Worker execution role: positive org_a & denied org_b read on agent_definitions
         we_engine = create_engine(base_url.set(username=we_role, password=pw))
+        with we_engine.begin() as conn:
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :o, true)"),
+                {"o": str(org_a)},
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": agent_a},
+                ).scalar_one()
+                == 1
+            )
+            conn.execute(
+                text("SELECT set_config('app.current_organization_id', :o, true)"),
+                {"o": str(org_b)},
+            )
+            assert (
+                conn.execute(
+                    text("SELECT COUNT(*) FROM public.agent_definitions WHERE id = :id"),
+                    {"id": agent_b},
+                ).scalar_one()
+                == 0
+            )
         with we_engine.connect() as conn:
             with pytest.raises(ProgrammingError):
                 conn.execute(text("SELECT 1 FROM public.alert_rules LIMIT 1"))
@@ -227,20 +261,32 @@ def test_effective_permission_matrix_across_all_four_identities() -> None:
                 )
                 conn.execute(text("DELETE FROM workers WHERE id = :w"), {"w": worker_id})
             conn.execute(
+                text("DELETE FROM agent_definitions WHERE id IN (:aa, :ab)"),
+                {"aa": agent_a, "ab": agent_b},
+            )
+            conn.execute(
                 text("DELETE FROM organizations WHERE id IN (:a, :b)"), {"a": org_a, "b": org_b}
             )
             for role in (sched_role, wq_role, we_role):
-                conn.execute(text(f"DROP OWNED BY {role}"))
+                exists = conn.execute(
+                    text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role}
+                ).scalar_one_or_none()
+                if exists:
+                    conn.execute(text(f"DROP OWNED BY {role}"))
+                    conn.execute(
+                        text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
+                    )
+            sched_exists = conn.execute(
+                text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": sched_role}
+            ).scalar_one_or_none()
+            if sched_exists:
                 conn.execute(
-                    text(f"REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}")
+                    text(
+                        "REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
+                        f"FROM {sched_role}"
+                    )
                 )
-            conn.execute(
-                text(
-                    "REVOKE EXECUTE ON FUNCTION public._aegis_rls_org_allowed(UUID) "
-                    f"FROM {sched_role}"
-                )
-            )
-            conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
+                conn.execute(text(f"REVOKE USAGE ON SCHEMA public FROM {sched_role}"))
             for role in (api_role, sched_role, wq_role, we_role):
                 conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()

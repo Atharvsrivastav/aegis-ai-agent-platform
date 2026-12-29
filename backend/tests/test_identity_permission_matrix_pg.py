@@ -87,7 +87,7 @@ def test_effective_permission_matrix_across_all_identities() -> None:
                 assert not any(attrs), f"{role} has forbidden role attribute(s): {attrs}"
 
             # Verify exact role memberships
-            api_members = set(
+            api_members: set[str] = set(
                 conn.execute(
                     text(
                         "SELECT r.rolname FROM pg_auth_members m "
@@ -103,7 +103,7 @@ def test_effective_permission_matrix_across_all_identities() -> None:
             assert "aegis_app" in api_members
             assert "aegis_queue" not in api_members
 
-            sched_members = set(
+            sched_members: set[str] = set(
                 conn.execute(
                     text(
                         "SELECT r.rolname FROM pg_auth_members m "

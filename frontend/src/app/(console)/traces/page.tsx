@@ -76,7 +76,7 @@ export default async function TracesPage() {
         <EmptyState
           icon={GitBranch}
           title="No traces recorded"
-          description="Execute an agent to generate persisted OpenTelemetry-compatible traces and spans."
+          description="Execute an agent to generate persisted execution traces and hierarchical spans."
         />
       )}
     </div>

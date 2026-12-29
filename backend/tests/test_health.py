@@ -146,7 +146,7 @@ def test_alembic_upgrade_downgrade_and_check(
                 version: str = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-            assert version == "0020_provider_connections"
+            assert version == "0021_retention_cleanup_rpc"
         finally:
             engine.dispose()
 

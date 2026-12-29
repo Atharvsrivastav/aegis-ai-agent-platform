@@ -10,8 +10,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.orchestration.provision import provision_api_identity
+from app.orchestration.provision import provision_api_identity, provision_worker_identity
 from app.schemas.provider import ProviderConnectionCreateRequest
+from app.services.maintenance_service import purge_expired_auth_and_rate_limit_records
 from app.services.provider_service import (
     create_provider_connection,
     list_provider_connections,
@@ -105,4 +106,74 @@ def test_provider_connections_rls_isolation_pg() -> None:
             )
             conn.execute(text(f"DROP OWNED BY {api_role}"))
             conn.execute(text(f"DROP ROLE IF EXISTS {api_role}"))
+        admin_engine.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(not POSTGRES_URL, reason="AEGIS_TEST_POSTGRES_URL is not set.")
+def test_worker_exec_retention_cleanup_rpc_pg() -> None:
+    """Verify worker execution role runs retention_cleanup RPC without direct table grants."""
+    assert POSTGRES_URL is not None
+    admin_engine = create_engine(POSTGRES_URL)
+    base_url = make_url(POSTGRES_URL)
+    suffix = uuid.uuid4().hex[:8]
+    worker_name = f"m10-ret-w-{suffix}"
+    q_role = f"m10_ret_q_{suffix}"
+    e_role = f"m10_ret_e_{suffix}"
+    pw = f"pw_{uuid.uuid4().hex}"
+    org_id = uuid.uuid4()
+    exec_engine = None
+
+    try:
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO organizations (id, name, slug, status, created_at, updated_at) "
+                    "VALUES (:id, 'Retention Org', :s, 'active', now(), now())"
+                ),
+                {"id": org_id, "s": f"m10-ret-{suffix}"},
+            )
+        with Session(admin_engine) as db:
+            provision_worker_identity(
+                db,
+                worker_name=worker_name,
+                organization_ids=[org_id],
+                queue_db_role=q_role,
+                exec_db_role=e_role,
+                create_pg_roles=True,
+                queue_password=pw,
+                exec_password=pw,
+            )
+
+        exec_engine = create_engine(base_url.set(username=e_role, password=pw))
+        with Session(exec_engine) as db:
+            counts = purge_expired_auth_and_rate_limit_records(
+                db, rate_limit_retention_hours=24, commit=True
+            )
+            assert set(counts.keys()) == {
+                "console_sessions_deleted",
+                "login_rate_limits_deleted",
+                "api_rate_limits_deleted",
+            }
+    finally:
+        if exec_engine is not None:
+            exec_engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM worker_principals WHERE db_role IN (:q, :e)"
+                ),
+                {"q": q_role, "e": e_role},
+            )
+            conn.execute(
+                text(
+                    "DELETE FROM worker_organization_scopes WHERE organization_id = :o"
+                ),
+                {"o": org_id},
+            )
+            conn.execute(text("DELETE FROM workers WHERE name = :w"), {"w": worker_name})
+            conn.execute(text("DELETE FROM organizations WHERE id = :o"), {"o": org_id})
+            for role in (q_role, e_role):
+                conn.execute(text(f"DROP OWNED BY {role}"))
+                conn.execute(text(f"DROP ROLE IF EXISTS {role}"))
         admin_engine.dispose()

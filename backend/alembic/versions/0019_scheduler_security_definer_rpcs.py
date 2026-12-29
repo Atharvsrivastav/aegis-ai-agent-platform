@@ -1,6 +1,6 @@
 """Add least-privilege SECURITY DEFINER RPCs for the control-plane scheduler.
 
-Revision ID: 0019_scheduler_security_definer_rpcs
+Revision ID: 0019_scheduler_rpcs
 Revises: 0018_alerting_and_outbox
 Create Date: 2026-12-29
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0019_scheduler_security_definer_rpcs"
+revision = "0019_scheduler_rpcs"
 down_revision = "0018_alerting_and_outbox"
 branch_labels = None
 depends_on = None
